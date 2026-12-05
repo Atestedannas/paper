@@ -1,0 +1,49 @@
+# 面向 CentOS / Rocky Linux 9 Docker 生产环境的论文格式系统镜像
+# 集成：Go 1.24 后端 + 无头 LibreOffice Writer (只读导出 Tagged PDF 测量真实页码) + Python3 pypdf + 中文字体缓存
+
+FROM golang:1.24 AS builder
+WORKDIR /build
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/paper-server ./cmd/server
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/paper-migrate ./cmd/migrate
+
+FROM rockylinux:9
+ENV LANG=en_US.UTF-8 \
+    LC_ALL=en_US.UTF-8 \
+    TZ=Asia/Shanghai \
+    LIBREOFFICE_BIN=/usr/bin/soffice \
+    PDF_TEXT_PYTHON=/usr/bin/python3 \
+    LOCAL_TOC_REFRESH_ENABLED=true \
+    LOCAL_TOC_BOOKMARK_PDF_ENABLED=true
+
+# 安装无头 LibreOffice Writer、Python3 与字体配置组件（不安装桌面 GUI，保持生产容器精简稳定）
+RUN dnf install -y epel-release && \
+    dnf install -y \
+      libreoffice-writer \
+      libreoffice-langpack-zh-Hans \
+      fontconfig \
+      dejavu-serif-fonts \
+      dejavu-sans-fonts \
+      google-noto-sans-cjk-ttc-fonts \
+      google-noto-serif-cjk-ttc-fonts \
+      python3 \
+      python3-pip \
+      ca-certificates \
+      tzdata && \
+    pip3 install --no-cache-dir pypdf && \
+    mkdir -p /usr/share/fonts/chinese /app/uploads && \
+    dnf clean all && rm -rf /var/cache/dnf
+
+WORKDIR /app
+COPY --from=builder /out/paper-server /app/paper-server
+COPY --from=builder /out/paper-migrate /app/paper-migrate
+
+# 启动前自动刷新宿主机挂载的高校标准字体（simsun.ttc / simhei.ttf / simkai.ttf / simfang.ttf / times.ttf）
+RUN printf '#!/usr/bin/env bash\nset -e\nfc-cache -fv /usr/share/fonts/chinese >/dev/null 2>&1 || true\nexec "$@"\n' > /usr/local/bin/docker-entrypoint.sh && \
+    chmod +x /usr/local/bin/docker-entrypoint.sh
+
+EXPOSE 8002
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["/app/paper-server"]

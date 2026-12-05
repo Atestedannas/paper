@@ -2182,11 +2182,324 @@ func openTestPackage(t *testing.T, path string) *ooxmlpkg.DocxPackage {
 
 func paragraphContainingText(t *testing.T, document string, text string) string {
 	t.Helper()
-	for _, match := range paragraphPattern.FindAllString(document, -1) {
+	for _, match := range regexp.MustCompile(`(?s)<w:p(?:\s[^>]*)?>.*?</w:p>`).FindAllString(document, -1) {
 		if strings.Contains(match, text) {
 			return match
 		}
 	}
 	t.Fatalf("missing paragraph containing %q in %s", text, document)
 	return ""
+}
+
+func TestGeneratePreservesAnchorTextBoxWithNestedParagraphs(t *testing.T) {
+	tmpDir := t.TempDir()
+	skeletonPath := filepath.Join(tmpDir, "skeleton.docx")
+	writeTestDocx(t, skeletonPath, map[string]string{
+		"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ` +
+			`xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" ` +
+			`xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" ` +
+			`xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" ` +
+			`xmlns:v="urn:schemas-microsoft-com:vml"><w:body>` +
+			`<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor simplePos="0">` +
+			`<wp:extent cx="1000" cy="500"/>` +
+			`<wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>标注1</w:t></w:r></w:p><w:p w:rsidR="001"/></w:txbxContent></wps:txbx></wps:wsp>` +
+			`</wp:anchor></w:drawing></mc:Choice><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t>标注1</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>` +
+			`<w:p><w:r><w:t>{{content_blocks}}</w:t></w:r></w:p>` +
+			`</w:body></w:document>`,
+	})
+
+	outputPath := filepath.Join(tmpDir, "output.docx")
+	err := NewTransplanter().Generate(context.Background(), GenerateInput{
+		CompiledTemplate: &templatecompile.CompiledTemplatePackage{SkeletonPath: skeletonPath},
+		Mapping: &blockmap.MappingResult{Bindings: []blockmap.Binding{
+			{BlockID: "content_blocks", Payload: "正文段落"},
+		}},
+		OutputPath: outputPath,
+	})
+	if err != nil {
+		t.Fatalf("Generate() error = %v", err)
+	}
+
+	document := readDocxEntry(t, outputPath, "word/document.xml")
+	if err := validateXML(document); err != nil {
+		t.Fatalf("generated word/document.xml invalid: %v", err)
+	}
+	if strings.Contains(document, "<wp:inline") || strings.Contains(document, "</wp:inline>") {
+		t.Fatalf("textbox anchor must not be converted to inline: %s", document)
+	}
+	if strings.Count(document, "<wp:anchor") != 1 || strings.Count(document, "</wp:anchor>") != 1 {
+		t.Fatalf("textbox anchor tags mismatched: %s", document)
+	}
+	if strings.Contains(document, `<w:keepNext/>`) {
+		t.Fatalf("textbox paragraph should not receive image keepNext: %s", document)
+	}
+}
+
+func TestGenerateConvertsFloatingImageAnchorWhilePreservingTextboxAnchor(t *testing.T) {
+	tmpDir := t.TempDir()
+	skeletonPath := filepath.Join(tmpDir, "skeleton.docx")
+	writeTestDocx(t, skeletonPath, map[string]string{
+		"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ` +
+			`xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" ` +
+			`xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>` +
+			`<w:p><w:r><w:drawing><wp:anchor distT="0"><wp:extent cx="5000000" cy="2000000"/></wp:anchor></w:drawing></w:r></w:p>` +
+			`<w:p><w:r><w:drawing><wp:anchor distT="0"><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>文本框</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:anchor></w:drawing></w:r></w:p>` +
+			`<w:p><w:r><w:t>{{content_blocks}}</w:t></w:r></w:p>` +
+			`</w:body></w:document>`,
+	})
+
+	outputPath := filepath.Join(tmpDir, "output.docx")
+	err := NewTransplanter().Generate(context.Background(), GenerateInput{
+		CompiledTemplate: &templatecompile.CompiledTemplatePackage{SkeletonPath: skeletonPath},
+		Mapping:          &blockmap.MappingResult{},
+		OutputPath:       outputPath,
+	})
+	if err != nil {
+		t.Fatalf("Generate() error = %v", err)
+	}
+
+	document := readDocxEntry(t, outputPath, "word/document.xml")
+	if err := validateXML(document); err != nil {
+		t.Fatalf("generated word/document.xml invalid: %v", err)
+	}
+	if strings.Count(document, "<wp:inline>") != 1 || strings.Count(document, "</wp:inline>") != 1 {
+		t.Fatalf("expected exactly 1 converted inline drawing: %s", document)
+	}
+	if strings.Count(document, "<wp:anchor") != 1 || strings.Count(document, "</wp:anchor>") != 1 {
+		t.Fatalf("expected exactly 1 preserved textbox anchor: %s", document)
+	}
+	if !strings.Contains(document, `<w:keepNext/>`) || !strings.Contains(document, `<w:jc w:val="center"/>`) {
+		t.Fatalf("pure image paragraph should be centered with keepNext: %s", document)
+	}
+}
+
+func TestGenerateHandlesSelfClosingParagraphBeforeDrawingAnchor(t *testing.T) {
+	tmpDir := t.TempDir()
+	skeletonPath := filepath.Join(tmpDir, "skeleton.docx")
+	writeTestDocx(t, skeletonPath, map[string]string{
+		"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ` +
+			`xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>` +
+			`<w:p w:rsidR="00AB099E"/>` +
+			`<w:p><w:r><w:drawing><wp:anchor><wp:extent cx="4000000" cy="1500000"/></wp:anchor></w:drawing></w:r></w:p>` +
+			`<w:p><w:r><w:t>{{content_blocks}}</w:t></w:r></w:p>` +
+			`</w:body></w:document>`,
+	})
+
+	outputPath := filepath.Join(tmpDir, "output.docx")
+	err := NewTransplanter().Generate(context.Background(), GenerateInput{
+		CompiledTemplate: &templatecompile.CompiledTemplatePackage{SkeletonPath: skeletonPath},
+		Mapping:          &blockmap.MappingResult{},
+		OutputPath:       outputPath,
+	})
+	if err != nil {
+		t.Fatalf("Generate() error = %v", err)
+	}
+
+	document := readDocxEntry(t, outputPath, "word/document.xml")
+	if err := validateXML(document); err != nil {
+		t.Fatalf("generated word/document.xml invalid: %v", err)
+	}
+	if !strings.Contains(document, `<w:p w:rsidR="00AB099E"/>`) {
+		t.Fatalf("self-closing paragraph was unexpectedly altered: %s", document)
+	}
+	if strings.Contains(document, "<wp:anchor") || !strings.Contains(document, "<wp:inline>") {
+		t.Fatalf("drawing anchor following self-closing paragraph was not normalized: %s", document)
+	}
+}
+
+func TestGenerateWithRealCQIECSkeletonAndMinimalSource(t *testing.T) {
+	skeletonPath := filepath.Join("..", "..", "..", "uploads", "templates", "af53c666-6ed5-4a64-96a7-39f859c5d129", "template.docx")
+	if _, err := os.Stat(skeletonPath); err != nil {
+		t.Skipf("real template skeleton not present: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	outputPath := filepath.Join(tmpDir, "cqie-minimal-output.docx")
+	err := NewTransplanter().Generate(context.Background(), GenerateInput{
+		CompiledTemplate: &templatecompile.CompiledTemplatePackage{
+			SkeletonPath:   skeletonPath,
+			SkeletonSource: skeletonPath,
+		},
+		Mapping: &blockmap.MappingResult{
+			Bindings: []blockmap.Binding{
+				{BlockID: "cover_title", Payload: "基于Go语言的论文格式验证系统"},
+				{BlockID: "content_blocks", Payload: "1 绪论\n本文研究论文格式自动验证与移植方法。"},
+			},
+		},
+		OutputPath: outputPath,
+	})
+	if err != nil {
+		t.Fatalf("Generate() with real CQIE skeleton failed: %v", err)
+	}
+
+	docXML := readDocxEntry(t, outputPath, "word/document.xml")
+	if err := validateXML(docXML); err != nil {
+		t.Fatalf("real CQIE generated word/document.xml invalid: %v", err)
+	}
+}
+
+var paragraphPattern = regexp.MustCompile(`(?s)<w:p(?:\s[^>]*)?>.*?</w:p>`)
+
+func TestCleanCQRWSTCoverInstructionArtifactsPreservesSelfClosingParagraph(t *testing.T) {
+	input := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p w:rsidR="001"/>` +
+		`<w:p><w:r><w:t>封面格式不要调整</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>保留封面标题</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+
+	got := cleanCQRWSTCoverInstructionArtifacts(input)
+	if err := validateXML(got); err != nil {
+		t.Fatalf("cleanCQRWSTCoverInstructionArtifacts() produced invalid XML: %v\nxml=%s", err, got)
+	}
+	if !strings.Contains(got, `<w:p w:rsidR="001"/>`) {
+		t.Fatalf("preceding self-closing paragraph was unexpectedly removed: %s", got)
+	}
+	if strings.Contains(got, "封面格式不要调整") {
+		t.Fatalf("cover instruction paragraph was not removed: %s", got)
+	}
+	if !strings.Contains(got, "保留封面标题") {
+		t.Fatalf("normal cover paragraph was lost: %s", got)
+	}
+}
+
+func TestCompactCQRWSTCoverBlankParagraphsPreservesOrderAndSelfClosingParagraphs(t *testing.T) {
+	input := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p w:rsidR="001"/>` +
+		`<w:p w:rsidR="002"/>` +
+		`<w:p w:rsidR="003"><w:r><w:t>   </w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>封面正文</w:t></w:r></w:p>` +
+		`<w:p w:rsidR="004"/>` +
+		`<w:p w:rsidR="005"/>` +
+		`</w:body></w:document>`
+
+	got := compactCQRWSTCoverBlankParagraphs(input)
+	if err := validateXML(got); err != nil {
+		t.Fatalf("compactCQRWSTCoverBlankParagraphs() produced invalid XML: %v\nxml=%s", err, got)
+	}
+	if !strings.Contains(got, `<w:p w:rsidR="001"/>`) {
+		t.Fatalf("first blank self-closing paragraph should be kept in forward order: %s", got)
+	}
+	if strings.Contains(got, `002`) || strings.Contains(got, `003`) {
+		t.Fatalf("consecutive trailing blank paragraphs should be collapsed: %s", got)
+	}
+	if !strings.Contains(got, `<w:p><w:r><w:t>封面正文</w:t></w:r></w:p>`) {
+		t.Fatalf("non-blank cover paragraph was corrupted: %s", got)
+	}
+	if !strings.Contains(got, `<w:p w:rsidR="004"/>`) || strings.Contains(got, `005`) {
+		t.Fatalf("second blank run should keep first (004) and collapse second (005): %s", got)
+	}
+}
+
+func TestCompactCQRWSTCoverBlankParagraphsPreservesAdjacentEmptyTableCells(t *testing.T) {
+	input := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p w:rsidR="b1"/>` +
+		`<w:p w:rsidR="b2"/>` +
+		`<w:tbl><w:tr>` +
+		`<w:tc><w:p w:rsidR="c1"/></w:tc>` +
+		`<w:tc><w:p w:rsidR="c2"/></w:tc>` +
+		`<w:tc><w:p w:rsidR="c3a"/><w:p w:rsidR="c3b"/></w:tc>` +
+		`</w:tr></w:tbl>` +
+		`<w:p w:rsidR="b3"/>` +
+		`</w:body></w:document>`
+
+	got := compactCQRWSTCoverBlankParagraphs(input)
+	if err := validateXML(got); err != nil {
+		t.Fatalf("compactCQRWSTCoverBlankParagraphs() produced invalid XML: %v\nxml=%s", err, got)
+	}
+	if !strings.Contains(got, `<w:p w:rsidR="b1"/>`) || strings.Contains(got, `b2`) {
+		t.Fatalf("body leading blanks should keep b1 and collapse b2: %s", got)
+	}
+	if !strings.Contains(got, `<w:tc><w:p w:rsidR="c1"/></w:tc>`) {
+		t.Fatalf("first empty table cell lost its sole paragraph: %s", got)
+	}
+	if !strings.Contains(got, `<w:tc><w:p w:rsidR="c2"/></w:tc>`) {
+		t.Fatalf("second adjacent empty table cell lost its sole paragraph: %s", got)
+	}
+	if !strings.Contains(got, `<w:p w:rsidR="c3a"/>`) || strings.Contains(got, `c3b`) {
+		t.Fatalf("multi-blank table cell should keep c3a and collapse c3b: %s", got)
+	}
+	if !strings.Contains(got, `<w:p w:rsidR="b3"/>`) {
+		t.Fatalf("trailing body blank paragraph after table was unexpectedly removed: %s", got)
+	}
+}
+
+func TestTitleCaseEnglishAbstractBodiesWithSelfClosingParagraph(t *testing.T) {
+	input := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>Abstract</w:t></w:r></w:p>` +
+		`<w:p w:rsidR="001"/>` +
+		`<w:p><w:r><w:t>this paper studies automated formatting</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>Key words: docx</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+
+	got := titleCaseEnglishAbstractBodies(input)
+	if err := validateXML(got); err != nil {
+		t.Fatalf("titleCaseEnglishAbstractBodies() produced invalid XML: %v\nxml=%s", err, got)
+	}
+	if !strings.Contains(got, `<w:p w:rsidR="001"/>`) {
+		t.Fatalf("self-closing paragraph before abstract body was altered: %s", got)
+	}
+	if !strings.Contains(got, "This Paper Studies Automated Formatting") {
+		t.Fatalf("abstract body was not title-cased: %s", got)
+	}
+}
+
+func TestNormalizeFinalDOCXFooterPageCenteringWithSelfClosingParagraph(t *testing.T) {
+	tmpDir := t.TempDir()
+	path := filepath.Join(tmpDir, "footer-selfclosing.docx")
+	writeTestDocx(t, path, map[string]string{
+		"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Body</w:t></w:r></w:p></w:body></w:document>`,
+		"word/footer1.xml": `<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` +
+			`<w:p w:rsidR="00F1"/>` +
+			`<w:p><w:r><w:instrText> PAGE </w:instrText></w:r></w:p>` +
+			`</w:ftr>`,
+	})
+
+	if _, err := NormalizeFinalDOCX(path); err != nil {
+		t.Fatalf("NormalizeFinalDOCX() error = %v", err)
+	}
+	footer := readDocxEntry(t, path, "word/footer1.xml")
+	if err := validateXML(footer); err != nil {
+		t.Fatalf("footer1.xml invalid: %v\nxml=%s", err, footer)
+	}
+	if !strings.Contains(footer, `<w:p w:rsidR="00F1"/>`) {
+		t.Fatalf("self-closing paragraph in footer was altered: %s", footer)
+	}
+	if !strings.Contains(footer, `<w:jc w:val="center"/>`) {
+		t.Fatalf("PAGE footer paragraph was not centered: %s", footer)
+	}
+}
+
+func TestGenerateConvertPureImageAnchorAttrContainingGreaterThan(t *testing.T) {
+	tmpDir := t.TempDir()
+	skeletonPath := filepath.Join(tmpDir, "skeleton.docx")
+	writeTestDocx(t, skeletonPath, map[string]string{
+		"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ` +
+			`xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>` +
+			`<w:p><w:r><w:drawing><wp:anchor distT="0" custom="a>b"><wp:extent cx="4000000" cy="1500000"/></wp:anchor></w:drawing></w:r></w:p>` +
+			`<w:p><w:r><w:drawing><wp:anchor distT="0" custom='x>y"z'><wp:extent cx="3000000" cy="1200000"/></wp:anchor></w:drawing></w:r></w:p>` +
+			`<w:p><w:r><w:t>{{content_blocks}}</w:t></w:r></w:p>` +
+			`</w:body></w:document>`,
+	})
+
+	outputPath := filepath.Join(tmpDir, "output.docx")
+	err := NewTransplanter().Generate(context.Background(), GenerateInput{
+		CompiledTemplate: &templatecompile.CompiledTemplatePackage{SkeletonPath: skeletonPath},
+		Mapping:          &blockmap.MappingResult{},
+		OutputPath:       outputPath,
+	})
+	if err != nil {
+		t.Fatalf("Generate() error = %v", err)
+	}
+
+	document := readDocxEntry(t, outputPath, "word/document.xml")
+	if err := validateXML(document); err != nil {
+		t.Fatalf("generated word/document.xml invalid: %v", err)
+	}
+	if strings.Contains(document, `b">`) || strings.Contains(document, `y"z'>`) || strings.Contains(document, `custom=`) {
+		t.Fatalf("anchor attribute with '>' leaked or truncated into inline: %s", document)
+	}
+	if !strings.Contains(document, `<wp:inline><wp:extent cx="4000000" cy="1500000"/></wp:inline>`) ||
+		!strings.Contains(document, `<wp:inline><wp:extent cx="3000000" cy="1200000"/></wp:inline>`) {
+		t.Fatalf("expected clean <wp:inline> elements without injected attribute text: %s", document)
+	}
 }

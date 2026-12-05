@@ -57,6 +57,36 @@ type complexField struct {
 
 // CaptureStructure reads only the OOXML package. It does not require Word,
 // LibreOffice, rendering, or any external process.
+// HasUnsupportedAutoTransplantParts 判断学生源 DOCX 是否包含跨包合并器尚不支持无损迁移的专有部件
+// （如批注 comments、OLE 嵌入对象 embeddings、Chart 图表、SmartArt diagrams 或修订标记），
+// 而将普通的 docProps/*、customXml/*、word/media/*（图片）与脚注/尾注正常放行。
+func HasUnsupportedAutoTransplantParts(docxPath string) bool {
+	if strings.TrimSpace(docxPath) == "" {
+		return false
+	}
+	pkg, err := ooxmlpkg.Open(docxPath)
+	if err != nil {
+		return true
+	}
+	for _, name := range pkg.Names() {
+		clean := path.Clean(strings.TrimPrefix(name, "/"))
+		switch {
+		case clean == "word/comments.xml",
+			strings.HasPrefix(clean, "word/embeddings/"),
+			strings.HasPrefix(clean, "word/charts/"),
+			strings.HasPrefix(clean, "word/diagrams/"):
+			return true
+		}
+	}
+	if docRaw, ok := pkg.Get("word/document.xml"); ok {
+		s := string(docRaw)
+		if strings.Contains(s, "<w:ins ") || strings.Contains(s, "<w:del ") || strings.Contains(s, "<w:moveFrom") || strings.Contains(s, "<w:moveTo") {
+			return true
+		}
+	}
+	return false
+}
+
 func CaptureStructure(docxPath string) (StructureSnapshot, error) {
 	pkg, err := ooxmlpkg.Open(docxPath)
 	if err != nil {

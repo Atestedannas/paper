@@ -503,6 +503,124 @@ func TestGetTestConfigLoadsRepositoryDotEnv(t *testing.T) {
 	}
 }
 
+func TestPerformMigrationIdempotencyAndClosedLoopSchema(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	testDB, cleanup := openEmptyIsolatedPostgresDB(t, "test_pm_closedloop")
+	defer cleanup()
+
+	if err := testDB.Exec(`CREATE EXTENSION IF NOT EXISTS pgcrypto`).Error; err != nil {
+		t.Fatalf("create extension: %v", err)
+	}
+	// 构造不含 owner_user_id 的旧版 format_templates 与 universities 表，验证 PerformMigration 自动补齐列与闭环表
+	if err := testDB.Exec(`
+		CREATE TABLE universities (
+			id BIGSERIAL PRIMARY KEY,
+			name VARCHAR(100) NOT NULL,
+			abbr VARCHAR(50),
+			description TEXT,
+			color VARCHAR(50),
+			tags JSONB,
+			created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE UNIQUE INDEX idx_universities_name ON universities(name);
+		CREATE TABLE format_templates (
+			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+			template_id VARCHAR(100),
+			name VARCHAR(100) NOT NULL DEFAULT '',
+			university_id BIGINT,
+			document_type VARCHAR(50),
+			subject VARCHAR(20),
+			file_path VARCHAR(500),
+			source VARCHAR(50) DEFAULT 'system',
+			version VARCHAR(20) DEFAULT '1.0',
+			is_public BOOLEAN DEFAULT true,
+			is_active BOOLEAN DEFAULT true,
+			format_rules JSONB NOT NULL DEFAULT '{}',
+			created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE UNIQUE INDEX idx_format_templates_template_id ON format_templates(template_id);
+	`).Error; err != nil {
+		t.Fatalf("seed legacy tables: %v", err)
+	}
+
+	oldDB := DB
+	DB = testDB
+	defer func() { DB = oldDB }()
+
+	// 1. 首次执行 PerformMigration（验证列补齐与闭环表创建）
+	if err := PerformMigration(); err != nil {
+		t.Fatalf("first PerformMigration() failed: %v", err)
+	}
+
+	if !testDB.Migrator().HasColumn(&model.FormatTemplate{}, "owner_user_id") {
+		t.Fatal("format_templates.owner_user_id column missing after PerformMigration")
+	}
+	if !testDB.Migrator().HasTable(&model.FormatTemplateRuleRevision{}) {
+		t.Fatal("format_template_rule_revisions table missing after PerformMigration")
+	}
+	if !testDB.Migrator().HasTable(&model.DownloadGrant{}) {
+		t.Fatal("download_grants table missing after PerformMigration")
+	}
+	if !testDB.Migrator().HasColumn(&model.Paper{}, "latest_job_id") {
+		t.Fatal("papers.latest_job_id column missing after PerformMigration")
+	}
+	if !testDB.Migrator().HasColumn(&model.PaperWorkflowJob{}, "result_summary_json") {
+		t.Fatal("paper_workflow_jobs.result_summary_json column missing after PerformMigration")
+	}
+
+	state1 := getTableStructure(testDB, "format_templates")
+
+	// 2. 幂等重跑 PerformMigration 及 20261019 专项迁移
+	if err := PerformMigration(); err != nil {
+		t.Fatalf("second PerformMigration() failed: %v", err)
+	}
+	if err := (&Migration20261019V2PaperWriteback{}).Up(testDB); err != nil {
+		t.Fatalf("Migration20261019V2PaperWriteback.Up idempotency failed: %v", err)
+	}
+	if err := (&Migration20261019DownloadGrants{}).Up(testDB); err != nil {
+		t.Fatalf("Migration20261019DownloadGrants.Up idempotency failed: %v", err)
+	}
+
+	state2 := getTableStructure(testDB, "format_templates")
+	if !compareTableStructures(state1, state2) {
+		t.Fatalf("format_templates schema changed on repeat PerformMigration: before=%+v after=%+v", state1, state2)
+	}
+
+	// 3. 验证 Migration20250306AddDeletedAtToPapers 受 current_schema() 约束：
+	// 在存在同名表的另一 schema 中，不会误判当前 schema 已存在 deleted_at
+	if err := testDB.Exec(`CREATE SCHEMA alt_schema`).Error; err != nil {
+		t.Fatalf("create alt_schema: %v", err)
+	}
+	if err := testDB.Exec(`CREATE TABLE alt_schema.papers (id uuid PRIMARY KEY, title text)`).Error; err != nil {
+		t.Fatalf("create alt_schema.papers: %v", err)
+	}
+	if err := testDB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(`SET LOCAL search_path TO alt_schema, public`).Error; err != nil {
+			return err
+		}
+		return (&Migration20250306AddDeletedAtToPapers{}).Up(tx)
+	}); err != nil {
+		t.Fatalf("Migration20250306AddDeletedAtToPapers in alt_schema failed: %v", err)
+	}
+	var hasAltDeletedAt bool
+	if err := testDB.Raw(`
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = 'alt_schema' AND table_name = 'papers' AND column_name = 'deleted_at'
+		)
+	`).Scan(&hasAltDeletedAt).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !hasAltDeletedAt {
+		t.Fatal("Migration20250306AddDeletedAtToPapers skipped alt_schema.papers due to missing table_schema = current_schema() filter")
+	}
+}
+
 // 辅助函数：初始化测试配置
 func getTestConfig() *config.Config {
 	loadTestDotEnv()

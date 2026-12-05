@@ -1,8 +1,11 @@
 package handler
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -253,7 +256,7 @@ func (h *PaperWorkflowHandler) authorizePaperJob(c *gin.Context, userID uuid.UUI
 		}
 	}
 	var user model.User
-	if err := database.DB.Select("role", "is_free_user").First(&user, "id = ?", userID).Error; err == nil && (user.Role == "admin" || user.Role == "super_admin" || user.IsFreeUser) {
+	if err := database.DB.Select("role", "is_free_user").First(&user, "id = ?", userID).Error; err == nil && (user.IsFreeUser || service.UserHasAdminRole(c.Request.Context(), database.DB, userID, user.Role) || service.IsAdminRole(c.GetString("role"))) {
 		return uuid.Nil, uuid.Nil, nil
 	}
 
@@ -385,6 +388,72 @@ func (h *PaperWorkflowHandler) ConfirmJob(c *gin.Context) {
 		"job":       job,
 		"confirmed": job != nil && job.Confirmed,
 	})
+}
+
+// GetTemplateProfile 返回模板提取规则与待审核清单（缺失/冲突/低置信），用于前端确认弹窗展示。
+func (h *PaperWorkflowHandler) GetTemplateProfile(c *gin.Context) {
+	if h == nil || h.svc == nil {
+		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, "")
+		return
+	}
+	userID, ok := authenticatedUserID(c)
+	if !ok {
+		utils.ErrorResponse(c, http.StatusUnauthorized, "user not authenticated", "")
+		return
+	}
+	view, err := h.svc.GetTemplateProfileForReview(c.Request.Context(), c.Param("template_id"), userID, h.isRequestAdmin(c, userID))
+	if err != nil {
+		h.respondTemplateWorkflowError(c, err)
+		return
+	}
+	utils.SuccessResponse(c, "success", view)
+}
+
+// ConfirmTemplateProfile 保存用户核对补全后的模板权威规则，供后续论文格式化任务优先使用。
+func (h *PaperWorkflowHandler) ConfirmTemplateProfile(c *gin.Context) {
+	if h == nil || h.svc == nil {
+		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, "")
+		return
+	}
+	userID, ok := authenticatedUserID(c)
+	if !ok {
+		utils.ErrorResponse(c, http.StatusUnauthorized, "user not authenticated", "")
+		return
+	}
+	if c.Request == nil || c.Request.Body == nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, "invalid template profile confirmation payload", "request body is empty")
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
+	rawBody, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			utils.ErrorResponse(c, http.StatusRequestEntityTooLarge, "request body too large", err.Error())
+			return
+		}
+		utils.ErrorResponse(c, http.StatusBadRequest, "invalid template profile confirmation payload", err.Error())
+		return
+	}
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		utils.ErrorResponse(c, http.StatusBadRequest, "invalid template profile confirmation payload", "request body must be a non-null JSON object")
+		return
+	}
+	var req service.ConfirmTemplateProfileInput
+	if err := json.Unmarshal(trimmed, &req); err != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, "invalid template profile confirmation payload", err.Error())
+		return
+	}
+	req.TemplateID = c.Param("template_id")
+	req.UserID = userID
+	req.IsAdmin = h.isRequestAdmin(c, userID)
+	view, err := h.svc.ConfirmTemplateProfile(c.Request.Context(), req)
+	if err != nil {
+		h.respondTemplateWorkflowError(c, err)
+		return
+	}
+	utils.SuccessResponse(c, "template profile confirmed", view)
 }
 
 func (h *PaperWorkflowHandler) GetJobDiff(c *gin.Context) {
@@ -599,8 +668,20 @@ func (h *PaperWorkflowHandler) respondJobLookupError(c *gin.Context, err error) 
 	h.respondWorkflowError(c, err)
 }
 
+func (h *PaperWorkflowHandler) respondTemplateWorkflowError(c *gin.Context, err error) {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		utils.ErrorResponse(c, http.StatusNotFound, "template not found", err.Error())
+		return
+	}
+	h.respondWorkflowError(c, err)
+}
+
 func (h *PaperWorkflowHandler) respondWorkflowError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, service.ErrTemplateConfirmForbidden):
+		utils.ErrorResponse(c, http.StatusForbidden, "forbidden to confirm rules for this template", err.Error())
+	case errors.Is(err, service.ErrInvalidTemplateConfirmRules):
+		utils.ErrorResponse(c, http.StatusBadRequest, "invalid template profile confirmation rules", err.Error())
 	case errors.Is(err, service.ErrWorkflowInputsChanged):
 		utils.ErrorResponse(c, http.StatusConflict, "源稿或模板与任务绑定不一致，请使用预期文件新建任务", "")
 	case errors.Is(err, service.ErrInvalidJobID):
@@ -705,4 +786,39 @@ func pathWithinRoot(path string, root string) bool {
 		return false
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel))
+}
+
+func isWorkflowAdminRole(role string) bool {
+	return service.IsAdminRole(role)
+}
+
+func (h *PaperWorkflowHandler) isRequestAdmin(c *gin.Context, userID uuid.UUID) bool {
+	if isWorkflowAdminRole(c.GetString("role")) {
+		return true
+	}
+	if userVal, exists := c.Get("user"); exists {
+		if user, ok := userVal.(*model.User); ok && user != nil {
+			if service.IsAdminRole(user.Role) {
+				return true
+			}
+			for _, role := range user.Roles {
+				if service.IsAdminRole(role.Code) {
+					return true
+				}
+			}
+		}
+	}
+	if database.DB != nil && userID != uuid.Nil {
+		primaryRole := ""
+		if database.DB.Migrator().HasTable(&model.User{}) {
+			var user model.User
+			if err := database.DB.WithContext(c.Request.Context()).Select("role").First(&user, "id = ?", userID).Error; err == nil {
+				primaryRole = user.Role
+			}
+		}
+		if service.UserHasAdminRole(c.Request.Context(), database.DB, userID, primaryRole) {
+			return true
+		}
+	}
+	return false
 }

@@ -1,0 +1,48 @@
+name: Format accuracy regression
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  accuracy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Fixed corpus and saved DOCX workflow regressions
+        env:
+          PAPER_EVAL_REPORT: ${{ github.workspace }}/accuracy-report.json
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -p 2 ./internal/core/... ./internal/eval ./internal/service ./internal/handler ./pkg/fileprocessor -count=1 -json | tee format-regression.jsonl
+      - name: Application static checks
+        run: go vet -p 2 ./cmd/... ./internal/... ./pkg/...
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PDF evidence test dependency
+        run: python -m pip install pypdf==6.10.0
+      - name: Acceptance gate regressions (no downloads or OCR)
+        run: python -m unittest discover -s scripts -p 'test_acceptance*.py'
+      - name: Preserve accuracy report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: format-accuracy-report
+          path: |
+            accuracy-report.json
+            format-regression.jsonl
+          if-no-files-found: error

@@ -29,7 +29,6 @@ const defaultPatchTarget = "word/document.xml"
 const contentTableMaxWidth = 8640
 const longTableRowsPerPage = 20
 
-var paragraphPattern = regexp.MustCompile(`(?s)<w:p(?:\s[^>]*)?>.*?</w:p>`)
 var finalSectPrPattern = regexp.MustCompile(`(?s)<w:sectPr(?:\s[^>]*)?>.*?</w:sectPr>`)
 var tablePattern = regexp.MustCompile(`(?s)<w:tbl(?:\s[^>]*)?>.*?</w:tbl>`)
 var bracketCitationPattern = regexp.MustCompile(`\[\d+(?:-\d+)?\]`)
@@ -94,6 +93,7 @@ type GenerateInput struct {
 	CompiledTemplate *templatecompile.CompiledTemplatePackage
 	Mapping          *blockmap.MappingResult
 	OutputPath       string
+	SourcePath       string
 	RepairContract   *repaircontract.Contract
 	TemplateProfile  *templateprofile.Profile
 }
@@ -242,13 +242,27 @@ func (t *Transplanter) Generate(ctx context.Context, input GenerateInput) error 
 	}
 	usesCQRWSTNormalizers := packageUsesCQRWSTNormalizers(pkg)
 
+	// 若提供了学生源 DOCX，预先对包含无损结构（图片/公式/脚注/尾注/书签/列表编号/超链接）的 XML 块
+	// 执行跨包资源迁移与 ID 防冲突重映射。
+	bindingsForRender := append([]blockmap.Binding(nil), input.Mapping.Bindings...)
+	if strings.TrimSpace(input.SourcePath) != "" {
+		bindingsForRender, err = mergeBindingsSourceResources(input.SourcePath, pkg, bindingsForRender)
+		if err != nil {
+			return fmt.Errorf("merge source package resources: %w", err)
+		}
+	}
+
 	allowContentRewrite := input.RepairContract == nil || !input.RepairContract.Blocks("visible_content_rewrite")
-	replacements := buildReplacements(input.Mapping.Bindings, input.Mapping.HasTOC, input.CompiledTemplate.MappingContract, input.CompiledTemplate.StyleProfiles, allowContentRewrite)
+	replacements := buildReplacements(bindingsForRender, input.Mapping.HasTOC, input.CompiledTemplate.MappingContract, input.CompiledTemplate.StyleProfiles, allowContentRewrite)
 	coverFields := input.Mapping.CoverFields
 	for _, target := range patchTargets(input.CompiledTemplate.PatchTargets) {
 		log.Printf("component=transplant stage=patch target=%q", target)
 		content, ok := pkg.Get(target)
 		if !ok {
+			// 允许缺少可选的 word/settings.xml（精简上传模板可能无此部件，后续 ensureUpdateFieldsOnOpen 会自动创建）
+			if target == "word/settings.xml" {
+				continue
+			}
 			return fmt.Errorf("patch target %q not found in skeleton docx", target)
 		}
 		patched, applied := applyReplacements(string(content), replacements)
@@ -274,7 +288,7 @@ func (t *Transplanter) Generate(ctx context.Context, input GenerateInput) error 
 				patched = fillCoverTextBoxFields(patched, coverFields)
 			}
 		}
-		if target == defaultPatchTarget && !fullBodyRebuilt && strings.TrimSpace(replacements.fallbackReferences) != "" {
+		if target == defaultPatchTarget && !fullBodyRebuilt && strings.TrimSpace(replacements.fallbackReferences) != "" && !strings.Contains(string(content), "{{references}}") {
 			patched = injectParagraphsAfterHeading(patched, replacements.fallbackReferences, []string{"References", "参考文献"})
 		}
 		patched = normalizeRendererIncompatibleXML(patched)
@@ -435,18 +449,18 @@ func NormalizeFinalDOCX(path string) (int, error) {
 		updated = emptyGutterPattern.ReplaceAllString(updated, "")
 		updated = deduplicateVMLIDs(updated)
 		if name == defaultPatchTarget {
-			beforeParagraphs := len(paragraphPattern.FindAllStringIndex(updated, -1))
+			beforeParagraphs := countTopLevelParagraphs(updated)
 			updated = fallbackStartTagPattern.ReplaceAllStringFunc(updated, deduplicateStartTagAttributes)
 			logParagraphMutation(name, "fallback-attributes", beforeParagraphs, updated)
-			beforeParagraphs = len(paragraphPattern.FindAllStringIndex(updated, -1))
+			beforeParagraphs = countTopLevelParagraphs(updated)
 			updated = normalizeContentTablesStructurally(updated)
 			logParagraphMutation(name, "content-tables", beforeParagraphs, updated)
-			beforeParagraphs = len(paragraphPattern.FindAllStringIndex(updated, -1))
+			beforeParagraphs = countTopLevelParagraphs(updated)
 			updated = constrainOversizedDrawings(updated)
 			logParagraphMutation(name, "drawings", beforeParagraphs, updated)
 		}
 		if strings.HasPrefix(name, "word/footer") && strings.Contains(updated, "PAGE") {
-			updated = paragraphPattern.ReplaceAllStringFunc(updated, func(paragraph string) string {
+			updated = replaceTopLevelParagraphs(updated, func(paragraph string) string {
 				if !strings.Contains(paragraph, "PAGE") {
 					return paragraph
 				}
@@ -484,8 +498,16 @@ func isProtectedNoteOrCommentPart(name string) bool {
 		lower == "word/endnotes.xml"
 }
 
+func countTopLevelParagraphs(content string) int {
+	spans, err := topLevelElementSpans(content, "p")
+	if err != nil {
+		return 0
+	}
+	return len(spans)
+}
+
 func logParagraphMutation(name, operation string, before int, content string) {
-	after := len(paragraphPattern.FindAllStringIndex(content, -1))
+	after := countTopLevelParagraphs(content)
 	if before != after {
 		log.Printf("[内容保全] part=%s operation=%s paragraphs=%d->%d", name, operation, before, after)
 	}
@@ -553,6 +575,113 @@ func leafElementSpans(content string, localName string) ([]xmlElementSpan, error
 	}
 }
 
+func topLevelElementSpans(content string, localName string) ([]xmlElementSpan, error) {
+	decoder := xml.NewDecoder(strings.NewReader(content))
+	depth := 0
+	currentStart := -1
+	var spans []xmlElementSpan
+	for {
+		start := int(decoder.InputOffset())
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return spans, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch typed := token.(type) {
+		case xml.StartElement:
+			if typed.Name.Local == localName {
+				if depth == 0 {
+					currentStart = start
+				}
+				depth++
+			}
+		case xml.EndElement:
+			if typed.Name.Local == localName && depth > 0 {
+				depth--
+				if depth == 0 && currentStart >= 0 {
+					spans = append(spans, xmlElementSpan{
+						start: currentStart,
+						end:   int(decoder.InputOffset()),
+					})
+					currentStart = -1
+				}
+			}
+		}
+	}
+}
+
+func replaceTopLevelParagraphs(content string, transform func(string) string) string {
+	spans, err := topLevelElementSpans(content, "p")
+	if err != nil || len(spans) == 0 {
+		return content
+	}
+	updated := content
+	for index := len(spans) - 1; index >= 0; index-- {
+		span := spans[index]
+		paragraph := updated[span.start:span.end]
+		replacement := transform(paragraph)
+		if replacement != paragraph {
+			updated = updated[:span.start] + replacement + updated[span.end:]
+		}
+	}
+	return updated
+}
+
+func replaceTopLevelParagraphsForward(content string, transform func(string) string) string {
+	spans, err := topLevelElementSpans(content, "p")
+	if err != nil || len(spans) == 0 {
+		return content
+	}
+	var builder strings.Builder
+	builder.Grow(len(content))
+	cursor := 0
+	changed := false
+	for _, span := range spans {
+		if span.start > cursor {
+			builder.WriteString(content[cursor:span.start])
+		}
+		paragraph := content[span.start:span.end]
+		replacement := transform(paragraph)
+		if replacement != paragraph {
+			changed = true
+		}
+		builder.WriteString(replacement)
+		cursor = span.end
+	}
+	if !changed {
+		return content
+	}
+	if cursor < len(content) {
+		builder.WriteString(content[cursor:])
+	}
+	return builder.String()
+}
+
+func xmlOpenTagEnd(fragment string) int {
+	if !strings.HasPrefix(fragment, "<") {
+		return -1
+	}
+	var quote byte
+	for i := 1; i < len(fragment); i++ {
+		ch := fragment[i]
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			quote = ch
+		case '>':
+			return i
+		}
+	}
+	return -1
+}
+
 func isCoverLayoutTableXML(table string) bool {
 	text := xmlText(table)
 	matches := 0
@@ -602,7 +731,7 @@ func constrainOversizedDrawings(content string) string {
 	if maxWidth <= 0 {
 		return content
 	}
-	return paragraphPattern.ReplaceAllStringFunc(content, func(paragraph string) string {
+	return replaceTopLevelParagraphs(content, func(paragraph string) string {
 		match := drawingExtentPattern.FindStringSubmatch(paragraph)
 		if len(match) != 3 {
 			return paragraph
@@ -791,12 +920,44 @@ func bindingPayloads(bindings []blockmap.Binding) []string {
 
 func renderBindings(bindings []blockmap.Binding, hasTOC bool, allowContentRewrite bool, profiles ...templatecompile.StyleProfile) string {
 	metadata := make(map[string]blockmap.Binding, len(bindings))
+	metadataByIndex := make([]blockmap.Binding, len(bindings))
+	copy(metadataByIndex, bindings)
 	for _, binding := range bindings {
-		if binding.PayloadKind != "" {
+		if binding.PayloadKind != "" || binding.PayloadXML != "" {
 			metadata[strings.TrimSpace(binding.Payload)] = binding
 		}
 	}
-	return renderParagraphsWithMetadata(bindingPayloads(bindings), metadata, hasTOC, allowContentRewrite, profiles...)
+	return renderParagraphsWithLosslessSupport(bindingPayloads(bindings), metadata, metadataByIndex, hasTOC, allowContentRewrite, profiles...)
+}
+
+func mergeBindingsSourceResources(sourcePath string, dstPkg *ooxmlpkg.DocxPackage, bindings []blockmap.Binding) ([]blockmap.Binding, error) {
+	var indices []int
+	var xmlBlocks []string
+	for i, b := range bindings {
+		raw := strings.TrimSpace(b.PayloadXML)
+		if raw == "" && strings.HasPrefix(strings.TrimSpace(b.Payload), "<w:") {
+			raw = strings.TrimSpace(b.Payload)
+		}
+		if raw != "" && (BlockContainsLosslessStructures(raw) || strings.Contains(raw, "w14:paraId")) {
+			indices = append(indices, i)
+			xmlBlocks = append(xmlBlocks, raw)
+		}
+	}
+	if len(xmlBlocks) == 0 {
+		return bindings, nil
+	}
+	merged, err := MergeSourceResourcesIntoPackage(sourcePath, dstPkg, xmlBlocks)
+	if err != nil {
+		return nil, err
+	}
+	out := append([]blockmap.Binding(nil), bindings...)
+	for k, idx := range indices {
+		out[idx].PayloadXML = merged[k]
+		if strings.HasPrefix(strings.TrimSpace(out[idx].Payload), "<w:") {
+			out[idx].Payload = merged[k]
+		}
+	}
+	return out, nil
 }
 
 func escapePayloads(payloads []string) []string {
@@ -816,6 +977,53 @@ func renderParagraphsWithPolicy(payloads []string, allowContentRewrite bool, pro
 }
 
 func renderParagraphsWithMetadata(payloads []string, metadata map[string]blockmap.Binding, forceTOC bool, allowContentRewrite bool, profiles ...templatecompile.StyleProfile) string {
+	return renderParagraphsWithLosslessSupport(payloads, metadata, nil, forceTOC, allowContentRewrite, profiles...)
+}
+
+func renderParagraphsWithLosslessSupport(payloads []string, metadata map[string]blockmap.Binding, orderedBindings []blockmap.Binding, forceTOC bool, allowContentRewrite bool, profiles ...templatecompile.StyleProfile) string {
+	// 当绑定包含需要无损迁入的原生 OOXML 块时，跳过会破坏 XML 顺序的合并分支，按逐块通道处理
+	hasLosslessNative := false
+	for _, b := range orderedBindings {
+		if b.PayloadXML != "" && BlockContainsLosslessStructures(b.PayloadXML) {
+			hasLosslessNative = true
+			break
+		}
+	}
+	if hasLosslessNative && len(orderedBindings) == len(payloads) {
+		var out strings.Builder
+		for _, b := range orderedBindings {
+			rawXML := strings.TrimSpace(b.PayloadXML)
+			if rawXML != "" && BlockContainsLosslessStructures(rawXML) {
+				out.WriteString(rawXML)
+				continue
+			}
+			txt := strings.TrimSpace(b.Payload)
+			if txt == "" {
+				if rawXML != "" {
+					out.WriteString(rawXML)
+				}
+				continue
+			}
+			// 纯文本段落优先保留原段落 w14:paraId 以便后续 role_plan 跟踪并应用模板样式
+			paraID := extractParaIDAttr(rawXML)
+			var rendered string
+			if b.PayloadKind == "heading" && b.Level > 0 {
+				if style, found := compiledParagraphStyle(profiles, fmt.Sprintf("heading_%d", b.Level)); found {
+					style.HeadingLevel = minHeadingLevel(b.Level, 9)
+					rendered = paragraphWithStyle(txt, style)
+				}
+			}
+			if rendered == "" {
+				rendered = renderStyledPayloadWithPolicy(txt, allowContentRewrite, profiles...)
+			}
+			if paraID != "" && !strings.Contains(rendered, "w14:paraId=") {
+				rendered = injectParaIDAttr(rendered, paraID)
+			}
+			out.WriteString(rendered)
+		}
+		return out.String()
+	}
+
 	payloads = coalesceFragmentedTextPayloads(payloads)
 	payloads, hadSourceTOC := removeSourceTOCPayloads(payloads)
 	hadSourceTOC = hadSourceTOC || forceTOC
@@ -1379,7 +1587,7 @@ func renderFormulaTable(tableXML string) string {
 			alignment = "right"
 		}
 		start, end := cells[index][0], cells[index][1]
-		cell := paragraphPattern.ReplaceAllStringFunc(tableXML[start:end], func(paragraph string) string {
+		cell := replaceTopLevelParagraphs(tableXML[start:end], func(paragraph string) string {
 			updated, _ := ooxmlpatch.ApplyParagraphProperties(paragraph, ooxmlpatch.ParagraphPropertiesSpec{Alignment: alignment})
 			return updated
 		})
@@ -2269,7 +2477,7 @@ func replaceParagraphContainingToken(content string, token string, replacement s
 	if !strings.Contains(content, token) {
 		return content
 	}
-	return paragraphPattern.ReplaceAllStringFunc(content, func(paragraph string) string {
+	return replaceTopLevelParagraphs(content, func(paragraph string) string {
 		if strings.Contains(paragraph, token) {
 			return replacement
 		}
@@ -2299,11 +2507,15 @@ func injectParagraphsAfterHeading(content string, paragraphs string, headings []
 	if paragraphs == "" {
 		return content
 	}
-	for _, paragraph := range paragraphPattern.FindAllString(content, -1) {
-		text := strings.TrimSpace(xmlText(paragraph))
-		for _, heading := range headings {
-			if strings.EqualFold(text, heading) || strings.Contains(text, heading) {
-				return strings.Replace(content, paragraph, paragraph+paragraphs, 1)
+	spans, err := topLevelElementSpans(content, "p")
+	if err == nil {
+		for _, span := range spans {
+			paragraph := content[span.start:span.end]
+			text := strings.TrimSpace(xmlText(paragraph))
+			for _, heading := range headings {
+				if strings.EqualFold(text, heading) || strings.Contains(text, heading) {
+					return content[:span.end] + paragraphs + content[span.end:]
+				}
 			}
 		}
 	}
@@ -2348,26 +2560,48 @@ func fillCoverTextBoxFields(content string, fields map[string]string) string {
 	}
 	fields = coverFieldsWithDefaults(fields)
 	return textBoxContentPattern.ReplaceAllStringFunc(content, func(textBox string) string {
-		paragraphs := paragraphPattern.FindAllString(textBox, -1)
-		if len(paragraphs) < 2 {
+		spans, err := topLevelElementSpans(textBox, "p")
+		if err != nil || len(spans) < 2 {
 			return textBox
 		}
-		updated := textBox
-		for i := 0; i < len(paragraphs)-1; i++ {
-			label := strings.TrimSpace(xmlText(paragraphs[i]))
+		replacements := make([]string, len(spans))
+		for i, span := range spans {
+			replacements[i] = textBox[span.start:span.end]
+		}
+		changed := false
+		for i := 0; i < len(spans)-1; i++ {
+			label := strings.TrimSpace(xmlText(replacements[i]))
 			value := strings.TrimSpace(fields[label])
 			if value == "" {
 				continue
 			}
-			nextText := strings.TrimSpace(xmlText(paragraphs[i+1]))
+			nextText := strings.TrimSpace(xmlText(replacements[i+1]))
 			if !isCoverTextBoxPlaceholder(nextText) {
 				continue
 			}
-			replacement := replaceParagraphTextPreservingStyle(paragraphs[i+1], value)
-			updated = strings.Replace(updated, paragraphs[i+1], replacement, 1)
-			paragraphs[i+1] = replacement
+			replacement := replaceParagraphTextPreservingStyle(replacements[i+1], value)
+			if replacement != replacements[i+1] {
+				replacements[i+1] = replacement
+				changed = true
+			}
 		}
-		return updated
+		if !changed {
+			return textBox
+		}
+		var builder strings.Builder
+		builder.Grow(len(textBox))
+		cursor := 0
+		for i, span := range spans {
+			if span.start > cursor {
+				builder.WriteString(textBox[cursor:span.start])
+			}
+			builder.WriteString(replacements[i])
+			cursor = span.end
+		}
+		if cursor < len(textBox) {
+			builder.WriteString(textBox[cursor:])
+		}
+		return builder.String()
 	})
 }
 
@@ -2399,7 +2633,6 @@ var textBoxContentPattern = regexp.MustCompile(`(?s)<w:txbxContent>.*?</w:txbxCo
 var refreshableFieldPattern = regexp.MustCompile(`(?is)<w:instrText\b[^>]*>\s*(?:TOC|REF|PAGEREF|NOTEREF|SEQ|HYPERLINK)\b`)
 var textElementPattern = regexp.MustCompile(`(?s)<w:t(?:\s[^>]*)?>.*?</w:t>`)
 var tagPattern = regexp.MustCompile(`(?s)<[^>]+>`)
-var floatingDrawingAnchorStartPattern = regexp.MustCompile(`<wp:anchor\b[^>]*>`)
 
 func xmlText(fragment string) string {
 	texts := textElementPattern.FindAllString(fragment, -1)
@@ -2411,10 +2644,10 @@ func xmlText(fragment string) string {
 }
 
 func replaceCellText(cell string, value string) string {
-	firstParagraph := paragraphPattern.FindString(cell)
-	if firstParagraph != "" {
-		replacement := replaceParagraphTextPreservingStyle(firstParagraph, value)
-		return strings.Replace(cell, firstParagraph, replacement, 1)
+	if spans, err := topLevelElementSpans(cell, "p"); err == nil && len(spans) > 0 {
+		first := spans[0]
+		replacement := replaceParagraphTextPreservingStyle(cell[first.start:first.end], value)
+		return cell[:first.start] + replacement + cell[first.end:]
 	}
 	end := strings.LastIndex(cell, "</w:tc>")
 	if end >= 0 {
@@ -2425,9 +2658,15 @@ func replaceCellText(cell string, value string) string {
 }
 
 func replaceParagraphTextPreservingStyle(paragraph string, value string) string {
-	start := regexp.MustCompile(`<w:p(?:\s[^>]*)?>`).FindString(paragraph)
-	if start == "" {
-		start = `<w:p>`
+	start := `<w:p>`
+	if strings.HasPrefix(paragraph, "<w:p") && (len(paragraph) == 4 || paragraph[4] == '>' || paragraph[4] == '/' || paragraph[4] == ' ' || paragraph[4] == '\t' || paragraph[4] == '\r' || paragraph[4] == '\n') {
+		if openEnd := xmlOpenTagEnd(paragraph); openEnd > 0 {
+			openTag := paragraph[:openEnd+1]
+			if strings.HasSuffix(openTag, "/>") {
+				openTag = strings.TrimSuffix(openTag, "/>") + ">"
+			}
+			start = openTag
+		}
 	}
 	pPr := paragraphPropertyPattern.FindString(paragraph)
 	rPr := runPropertyPattern.FindString(paragraph)
@@ -2451,10 +2690,12 @@ func extractCQRWSTCoverPart(content string) (cqrwstCoverPart, bool) {
 		return cqrwstCoverPart{}, false
 	}
 	suffixStart := first[1]
-	for _, paragraph := range paragraphPattern.FindAllStringIndex(content, -1) {
-		if paragraph[0] <= first[0] && first[0] < paragraph[1] {
-			suffixStart = paragraph[1]
-			break
+	if spans, err := topLevelElementSpans(content, "p"); err == nil {
+		for _, span := range spans {
+			if span.start <= first[0] && first[0] < span.end {
+				suffixStart = span.end
+				break
+			}
 		}
 	}
 	prefixEnd := bodyStart + len("<w:body>")
@@ -2481,7 +2722,7 @@ func cleanCQRWSTCoverInstructionArtifacts(content string) string {
 		}
 		return pict
 	})
-	return paragraphPattern.ReplaceAllStringFunc(content, func(paragraph string) string {
+	return replaceTopLevelParagraphs(content, func(paragraph string) string {
 		text := strings.TrimSpace(xmlText(paragraph))
 		if strings.Contains(text, "封面格式不要调整") || strings.Contains(text, "选题题目一般不超过") {
 			return ""
@@ -2491,18 +2732,141 @@ func cleanCQRWSTCoverInstructionArtifacts(content string) string {
 }
 
 func compactCQRWSTCoverBlankParagraphs(content string) string {
-	blankRun := 0
-	return paragraphPattern.ReplaceAllStringFunc(content, func(paragraph string) string {
-		if !isPlainBlankCoverParagraph(paragraph) {
-			blankRun = 0
-			return paragraph
+	decoder := xml.NewDecoder(strings.NewReader(content))
+	type pOccurrence struct {
+		start int
+		end   int
+		tcID  int
+	}
+	var occurrences []pOccurrence
+	tcStack := make([]int, 0, 4)
+	nextTCID := 0
+	pDepth := 0
+	currentPStart := -1
+	currentPTC := 0
+
+	for {
+		start := int(decoder.InputOffset())
+		token, err := decoder.Token()
+		if err == io.EOF {
+			break
 		}
-		blankRun++
-		if blankRun > 1 {
-			return ""
+		if err != nil {
+			return content
 		}
-		return paragraph
-	})
+		switch typed := token.(type) {
+		case xml.StartElement:
+			switch typed.Name.Local {
+			case "tc":
+				if pDepth == 0 {
+					nextTCID++
+					tcStack = append(tcStack, nextTCID)
+				}
+			case "p":
+				if pDepth == 0 {
+					currentPStart = start
+					currentPTC = 0
+					if len(tcStack) > 0 {
+						currentPTC = tcStack[len(tcStack)-1]
+					}
+				}
+				pDepth++
+			}
+		case xml.EndElement:
+			switch typed.Name.Local {
+			case "p":
+				if pDepth > 0 {
+					pDepth--
+					if pDepth == 0 && currentPStart >= 0 {
+						occurrences = append(occurrences, pOccurrence{
+							start: currentPStart,
+							end:   int(decoder.InputOffset()),
+							tcID:  currentPTC,
+						})
+						currentPStart = -1
+						currentPTC = 0
+					}
+				}
+			case "tc":
+				if pDepth == 0 && len(tcStack) > 0 {
+					tcStack = tcStack[:len(tcStack)-1]
+				}
+			}
+		}
+	}
+	if len(occurrences) == 0 {
+		return content
+	}
+
+	tcTotalCount := map[int]int{}
+	for _, occ := range occurrences {
+		if occ.tcID > 0 {
+			tcTotalCount[occ.tcID]++
+		}
+	}
+
+	var builder strings.Builder
+	builder.Grow(len(content))
+	cursor := 0
+	changed := false
+	bodyBlankRun := 0
+	tcBlankRun := map[int]int{}
+	tcKeptCount := map[int]int{}
+	tcSeenCount := map[int]int{}
+	prevTC := -1
+
+	for _, occ := range occurrences {
+		if occ.start > cursor {
+			between := content[cursor:occ.start]
+			if occ.tcID == 0 && strings.Contains(between, "<w:tbl") {
+				bodyBlankRun = 0
+			}
+			builder.WriteString(between)
+		}
+		paragraph := content[occ.start:occ.end]
+		if occ.tcID == 0 {
+			if prevTC > 0 {
+				bodyBlankRun = 0
+			}
+			prevTC = 0
+			if !isPlainBlankCoverParagraph(paragraph) {
+				bodyBlankRun = 0
+				builder.WriteString(paragraph)
+			} else {
+				bodyBlankRun++
+				if bodyBlankRun > 1 {
+					changed = true
+				} else {
+					builder.WriteString(paragraph)
+				}
+			}
+		} else {
+			prevTC = occ.tcID
+			tcSeenCount[occ.tcID]++
+			isLastInTC := tcSeenCount[occ.tcID] == tcTotalCount[occ.tcID]
+			if !isPlainBlankCoverParagraph(paragraph) {
+				tcBlankRun[occ.tcID] = 0
+				tcKeptCount[occ.tcID]++
+				builder.WriteString(paragraph)
+			} else {
+				tcBlankRun[occ.tcID]++
+				if tcBlankRun[occ.tcID] > 1 && !(isLastInTC && tcKeptCount[occ.tcID] == 0) {
+					changed = true
+				} else {
+					tcKeptCount[occ.tcID]++
+					builder.WriteString(paragraph)
+				}
+			}
+		}
+		cursor = occ.end
+	}
+	if !changed {
+		return content
+	}
+	if cursor < len(content) {
+		builder.WriteString(content[cursor:])
+	}
+	return builder.String()
 }
 
 func isPlainBlankCoverParagraph(paragraph string) bool {
@@ -2537,20 +2901,25 @@ func fillCoverDate(content string, fields map[string]string) string {
 	if date == "" || strings.Contains(xmlText(content), date) {
 		return content
 	}
-	paragraphs := paragraphPattern.FindAllString(content, -1)
-	for i := len(paragraphs) - 1; i >= 0; i-- {
-		paragraph := paragraphs[i]
+	spans, err := topLevelElementSpans(content, "p")
+	if err != nil {
+		return content
+	}
+	for i := len(spans) - 1; i >= 0; i-- {
+		span := spans[i]
+		paragraph := content[span.start:span.end]
 		text := strings.TrimSpace(xmlText(paragraph))
 		if strings.Contains(text, "202X") || strings.Contains(text, "20XX") || looksLikeCoverDatePlaceholder(text) {
 			updated := replaceParagraphTextPreservingStyle(paragraph, date)
-			return strings.Replace(content, paragraph, updated, 1)
+			return content[:span.start] + updated + content[span.end:]
 		}
 	}
-	for i := len(paragraphs) - 1; i >= 0; i-- {
-		paragraph := paragraphs[i]
+	for i := len(spans) - 1; i >= 0; i-- {
+		span := spans[i]
+		paragraph := content[span.start:span.end]
 		if strings.TrimSpace(xmlText(paragraph)) == "" && strings.Contains(paragraph, `<w:jc w:val="center"`) {
 			updated := replaceParagraphTextPreservingStyle(paragraph, date)
-			return strings.Replace(content, paragraph, updated, 1)
+			return content[:span.start] + updated + content[span.end:]
 		}
 	}
 	return content + centerParagraphWithStyle(date, paragraphStyle{Size: 32, Bold: true, Line: 360})
@@ -2618,15 +2987,18 @@ func rebuildCQRWSTDocumentBody(content string, fields map[string]string, bodyPar
 }
 
 func splitCQRWSTFrontMatterAndBody(bodyXML string) (string, string) {
-	paragraphs := paragraphPattern.FindAllStringIndex(bodyXML, -1)
+	spans, err := topLevelElementSpans(bodyXML, "p")
+	if err != nil {
+		return bodyXML, ""
+	}
 	bodyStart := -1
 	seenBodyHeading := 0
-	for _, match := range paragraphs {
-		text := strings.Join(strings.Fields(xmlText(bodyXML[match[0]:match[1]])), " ")
+	for _, span := range spans {
+		text := strings.Join(strings.Fields(xmlText(bodyXML[span.start:span.end])), " ")
 		if templateprofile.IsBodyStartParagraph(text) || strings.HasPrefix(strings.ToLower(strings.TrimSpace(text)), "1 introduction") {
 			seenBodyHeading++
 			if seenBodyHeading >= 2 {
-				bodyStart = match[0]
+				bodyStart = span.start
 				break
 			}
 		}
@@ -2638,21 +3010,25 @@ func splitCQRWSTFrontMatterAndBody(bodyXML string) (string, string) {
 }
 
 func appendSectPrToLastParagraph(fragment string, sectPr string) string {
-	matches := paragraphPattern.FindAllStringIndex(fragment, -1)
-	if len(matches) == 0 || strings.TrimSpace(sectPr) == "" {
+	spans, err := topLevelElementSpans(fragment, "p")
+	if err != nil || len(spans) == 0 || strings.TrimSpace(sectPr) == "" {
 		return fragment + sectPr
 	}
-	last := matches[len(matches)-1]
-	paragraph := fragment[last[0]:last[1]]
+	last := spans[len(spans)-1]
+	paragraph := fragment[last.start:last.end]
 	if strings.Contains(paragraph, "<w:sectPr") {
 		return fragment
 	}
 	if end := strings.LastIndex(paragraph, "</w:pPr>"); end >= 0 {
 		paragraph = paragraph[:end] + sectPr + paragraph[end:]
-	} else if start := strings.Index(paragraph, ">"); start >= 0 {
-		paragraph = paragraph[:start+1] + `<w:pPr>` + sectPr + `</w:pPr>` + paragraph[start+1:]
+	} else if openEnd := xmlOpenTagEnd(paragraph); openEnd > 0 {
+		if paragraph[openEnd-1] == '/' {
+			paragraph = paragraph[:openEnd-1] + `><w:pPr>` + sectPr + `</w:pPr></w:p>`
+		} else {
+			paragraph = paragraph[:openEnd+1] + `<w:pPr>` + sectPr + `</w:pPr>` + paragraph[openEnd+1:]
+		}
 	}
-	return fragment[:last[0]] + paragraph + fragment[last[1]:]
+	return fragment[:last.start] + paragraph + fragment[last.end:]
 }
 
 func renderCQRWSTFrontMatterTitle(fields map[string]string) string {
@@ -2943,7 +3319,7 @@ func removeWhiteShading(content string) string {
 }
 
 func normalizeParagraphPaginationControls(content string) string {
-	return paragraphPattern.ReplaceAllStringFunc(content, func(paragraph string) string {
+	return replaceTopLevelParagraphs(content, func(paragraph string) string {
 		if strings.Contains(paragraph, "<w:sectPr") {
 			return paragraph
 		}
@@ -2982,7 +3358,7 @@ func paragraphHasPaginationControl(paragraph string) bool {
 }
 
 func promoteNavigationHeadingParagraphs(content string) string {
-	return paragraphPattern.ReplaceAllStringFunc(content, func(paragraph string) string {
+	return replaceTopLevelParagraphs(content, func(paragraph string) string {
 		text := strings.TrimSpace(xmlText(paragraph))
 		if !isNavigationHeadingText(text) {
 			return paragraph
@@ -3014,27 +3390,74 @@ func isNavigationHeadingText(text string) bool {
 	}
 }
 
+func containsTextBoxMarkup(fragment string) bool {
+	return strings.Contains(fragment, "<w:txbxContent") ||
+		strings.Contains(fragment, "<wps:txbx") ||
+		strings.Contains(fragment, "<v:textbox")
+}
+
+func isPairedWPAnchorElement(fragment string) bool {
+	if !strings.HasPrefix(fragment, "<wp:anchor") || !strings.HasSuffix(fragment, "</wp:anchor>") {
+		return false
+	}
+	if len(fragment) <= len("<wp:anchor")+len("</wp:anchor>") {
+		return false
+	}
+	next := fragment[len("<wp:anchor")]
+	return next == '>' || next == ' ' || next == '\t' || next == '\r' || next == '\n'
+}
+
+func convertPureImageAnchorsToInline(paragraph string) string {
+	if !strings.Contains(paragraph, "<wp:anchor") {
+		return paragraph
+	}
+	spans, err := topLevelElementSpans(paragraph, "anchor")
+	if err != nil || len(spans) == 0 {
+		return paragraph
+	}
+	updated := paragraph
+	for index := len(spans) - 1; index >= 0; index-- {
+		span := spans[index]
+		anchor := updated[span.start:span.end]
+		if !isPairedWPAnchorElement(anchor) || containsTextBoxMarkup(anchor) {
+			continue
+		}
+		openEnd := xmlOpenTagEnd(anchor)
+		if openEnd <= 0 || anchor[openEnd-1] == '/' {
+			continue
+		}
+		inline := "<wp:inline>" + anchor[openEnd+1:len(anchor)-len("</wp:anchor>")] + "</wp:inline>"
+		updated = updated[:span.start] + inline + updated[span.end:]
+	}
+	return updated
+}
+
 func normalizeImageParagraphs(content string) string {
-	return paragraphPattern.ReplaceAllStringFunc(content, func(paragraph string) string {
-		if !paragraphContainsNonTextObject(paragraph) || !strings.Contains(paragraph, "<w:drawing") {
+	return replaceTopLevelParagraphs(content, func(paragraph string) string {
+		if !strings.Contains(paragraph, "<w:drawing") {
 			return paragraph
 		}
-		paragraph = floatingDrawingAnchorStartPattern.ReplaceAllString(paragraph, "<wp:inline>")
-		paragraph = strings.ReplaceAll(paragraph, "</wp:anchor>", "</wp:inline>")
-		updated, ok := ooxmlpatch.ApplyParagraphProperties(paragraph, ooxmlpatch.ParagraphPropertiesSpec{
+		updated := convertPureImageAnchorsToInline(paragraph)
+		if containsTextBoxMarkup(updated) {
+			return updated
+		}
+		if !paragraphContainsNonTextObject(updated) {
+			return updated
+		}
+		styled, ok := ooxmlpatch.ApplyParagraphProperties(updated, ooxmlpatch.ParagraphPropertiesSpec{
 			Alignment: "center",
 			KeepNext:  true,
 		})
 		if !ok {
-			return paragraph
+			return updated
 		}
-		return updated
+		return styled
 	})
 }
 
 func titleCaseEnglishAbstractBodies(content string) string {
 	inEnglishAbstract := false
-	return paragraphPattern.ReplaceAllStringFunc(content, func(paragraph string) string {
+	return replaceTopLevelParagraphsForward(content, func(paragraph string) string {
 		text := strings.TrimSpace(xmlText(paragraph))
 		if text == "" {
 			return paragraph

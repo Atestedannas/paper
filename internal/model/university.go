@@ -70,10 +70,16 @@ type FormatTemplate struct {
 
 // AccessibleTo keeps student uploads private even if their public flag is set.
 func (t FormatTemplate) AccessibleTo(userID uuid.UUID) bool {
+	return t.AccessibleToWithAdmin(userID, false)
+}
+
+// AccessibleToWithAdmin allows admins to access unpublished school templates (OwnerUserID == nil),
+// while keeping student private templates (OwnerUserID != nil) restricted to their owner.
+func (t FormatTemplate) AccessibleToWithAdmin(userID uuid.UUID, isAdmin bool) bool {
 	if t.OwnerUserID != nil {
 		return userID != uuid.Nil && *t.OwnerUserID == userID
 	}
-	return t.IsPublic
+	return t.IsPublic || isAdmin
 }
 
 type FormatTemplateRuleRevision struct {

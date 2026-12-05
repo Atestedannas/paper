@@ -1,0 +1,50 @@
+{
+  "version": "authoritative-theses-v1",
+  "frozen_date": "2026-10-02",
+  "independent_documents": 2,
+  "cross_template_trials": 6,
+  "acceptance": "All three target-template trials must pass. Any unresolved/review node, missing target, validation issue or independent preservation failure fails the document. A pass additionally requires independent complete human format annotations, currently pending.",
+  "human_format_annotations": "pending",
+  "scope": "English native DOCX theses from institutional repositories; cross-school formatting compatibility, not Chinese production population",
+  "sources": [
+    {
+      "id": "rowe-2017",
+      "file": "rowe-2017-original.docx",
+      "author": "MR Rowe",
+      "institution": "University of Sheffield",
+      "year": 2017,
+      "source": "https://etheses.whiterose.ac.uk/id/eprint/18493/",
+      "download": "https://etheses.whiterose.ac.uk/id/eprint/18493/2/CORRECTED%20Max%20Rowe%20-%20MPhil%20Thesis.docx",
+      "license": "CC BY-NC-ND 2.5; local evaluation only; no redistribution of modified document",
+      "sha256": "c62a1bf511a2d13f325cc692a81fd748ec49e2d9dbeec91447156b3c37593e39"
+    },
+    {
+      "id": "bush-2020",
+      "file": "bush-2020-original.docx",
+      "author": "Justine Bush",
+      "institution": "University of Surrey",
+      "year": 2020,
+      "source": "https://openresearch.surrey.ac.uk/esploro/outputs/doctoral/Does-professional-attribution-of-blame-for/99515698302346",
+      "download": "https://openresearch.surrey.ac.uk/view/fileRedirect?download=true&filePid=13140215690002346&instCode=44SUR_INST",
+      "license": "CC BY-NC-SA 4.0; local evaluation only",
+      "sha256": "e5f9adf69643d5c8a9710d4b13d54d8506f2bc2aa6cd85223722c44d5adfcefe"
+    }
+  ],
+  "templates": [
+    {
+      "id": "cqwu",
+      "file": "output\\official-templates-20260929\\cqwu-electrical-2024.docx",
+      "sha256": "15611de6690a559dc57d45d28ebed6fdf056b4324054e77434272d6ce1c237c4"
+    },
+    {
+      "id": "sicnu",
+      "file": "output\\official-templates-20260929\\sicnu-self-study-2026.docx",
+      "sha256": "ce4e60e75b3fc4a33d708ded567200692d646dfc22729c89480013af203a5283"
+    },
+    {
+      "id": "nankai",
+      "file": "output\\public-theses-20261001\\nankai-template.docx",
+      "sha256": "954ce51e709e37b180f06c45db69d8bed086d2c9493589cca1f2bb6a2a968244"
+    }
+  ]
+}

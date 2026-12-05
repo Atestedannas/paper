@@ -478,3 +478,159 @@ func escapeText(text string) string {
 	replacer := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
 	return replacer.Replace(text)
 }
+
+// SectionHeaderFooterSpec 描述单个 OOXML 分节（按 sectionPropertiesElement 顺序索引）的页眉、页脚与页码配置。
+type SectionHeaderFooterSpec struct {
+	SectionIndex     int
+	ClearHeader      bool
+	ClearFooter      bool
+	ClearPageNumber  bool
+	DefaultHeaderXML string
+	EvenHeaderXML    string
+	FirstHeaderXML   string
+	DefaultFooterXML string
+	EvenFooterXML    string
+	FirstFooterXML   string
+	PageNumberFormat string
+	PageNumberStart  int // <= 0 表示延续上一节页码，不写入 w:start
+}
+
+// ApplySectionHeaderFooterSpecs 按节索引精细应用页眉、页脚与页码格式（支持封面无页眉页码、前置罗马、正文阿拉伯分节）。
+func ApplySectionHeaderFooterSpecs(pkg *ooxmlpkg.DocxPackage, documentTarget string, specs []SectionHeaderFooterSpec) (int, error) {
+	if pkg == nil {
+		return 0, fmt.Errorf("docx package is nil")
+	}
+	if len(specs) == 0 {
+		return 0, nil
+	}
+	if strings.TrimSpace(documentTarget) == "" {
+		documentTarget = "word/document.xml"
+	}
+	content, ok := pkg.Get(documentTarget)
+	if !ok {
+		return 0, fmt.Errorf("%s missing", documentTarget)
+	}
+	documentXML := string(content)
+	originalDocument := documentXML
+	matches := sectionPropertiesElement.FindAllStringIndex(documentXML, -1)
+	if len(matches) == 0 {
+		documentXML, _ = ApplySectionProperties(documentXML, SectionPropertiesSpec{})
+		matches = sectionPropertiesElement.FindAllStringIndex(documentXML, -1)
+	}
+	if len(matches) == 0 {
+		return 0, nil
+	}
+
+	specByIndex := make(map[int]SectionHeaderFooterSpec, len(specs))
+	needEvenOdd := false
+	for _, spec := range specs {
+		specByIndex[spec.SectionIndex] = spec
+		if spec.EvenHeaderXML != "" || spec.EvenFooterXML != "" {
+			needEvenOdd = true
+		}
+	}
+
+	changed := 0
+	partCounter := map[string]int{"header": 10, "footer": 10}
+	partByContent := map[string]string{}
+	writePart := func(kind, xmlText string) string {
+		key := kind + ":" + xmlText
+		if relID, exists := partByContent[key]; exists {
+			return relID
+		}
+		partCounter[kind]++
+		partName := fmt.Sprintf("word/%s_sec%d.xml", kind, partCounter[kind])
+		relType, contentType := headerRelationship, headerContentType
+		if kind == "footer" {
+			relType, contentType = footerRelationship, footerContentType
+		}
+		relID := ensureHeaderPart(pkg, partName, xmlText, relType, contentType)
+		partByContent[key] = relID
+		changed++
+		return relID
+	}
+
+	var updatedSections []struct {
+		start int
+		end   int
+		text  string
+	}
+	for secIdx, loc := range matches {
+		spec, ok := specByIndex[secIdx]
+		if !ok {
+			continue
+		}
+		section := normalizeSectionElement(documentXML[loc[0]:loc[1]])
+		origSection := section
+		if spec.ClearHeader {
+			section = removeSectionReference(section, "header", "default")
+			section = removeSectionReference(section, "header", "even")
+			section = removeSectionReference(section, "header", "first")
+		}
+		if spec.ClearFooter {
+			section = removeSectionReference(section, "footer", "default")
+			section = removeSectionReference(section, "footer", "even")
+			section = removeSectionReference(section, "footer", "first")
+		}
+		if spec.ClearPageNumber {
+			section = pageNumberTypeElement.ReplaceAllString(section, "")
+		}
+
+		var refs []sectionReference
+		if spec.DefaultHeaderXML != "" {
+			refs = append(refs, sectionReference{kind: "header", refType: "default", relID: writePart("header", spec.DefaultHeaderXML)})
+		}
+		if spec.EvenHeaderXML != "" {
+			refs = append(refs, sectionReference{kind: "header", refType: "even", relID: writePart("header", spec.EvenHeaderXML)})
+		}
+		if spec.FirstHeaderXML != "" {
+			refs = append(refs, sectionReference{kind: "header", refType: "first", relID: writePart("header", spec.FirstHeaderXML)})
+		}
+		if spec.DefaultFooterXML != "" {
+			refs = append(refs, sectionReference{kind: "footer", refType: "default", relID: writePart("footer", spec.DefaultFooterXML)})
+		}
+		if spec.EvenFooterXML != "" {
+			refs = append(refs, sectionReference{kind: "footer", refType: "even", relID: writePart("footer", spec.EvenFooterXML)})
+		}
+		if spec.FirstFooterXML != "" {
+			refs = append(refs, sectionReference{kind: "footer", refType: "first", relID: writePart("footer", spec.FirstFooterXML)})
+		}
+		for _, ref := range refs {
+			section = removeSectionReference(section, ref.kind, ref.refType)
+			section = insertAfterSectionStart(section, fmt.Sprintf(`<w:%sReference w:type="%s" r:id="%s"/>`, ref.kind, ref.refType, ref.relID))
+		}
+		if spec.FirstHeaderXML != "" || spec.FirstFooterXML != "" {
+			if !strings.Contains(section, "<w:titlePg") {
+				section = insertAfterSectionStart(section, `<w:titlePg/>`)
+			}
+		}
+		if spec.PageNumberFormat != "" {
+			section = pageNumberTypeElement.ReplaceAllString(section, "")
+			section = insertAfterSectionStart(section, buildPageNumberType(spec.PageNumberFormat, spec.PageNumberStart))
+		}
+		if section != origSection {
+			updatedSections = append(updatedSections, struct {
+				start int
+				end   int
+				text  string
+			}{start: loc[0], end: loc[1], text: section})
+		}
+	}
+
+	for i := len(updatedSections) - 1; i >= 0; i-- {
+		u := updatedSections[i]
+		documentXML = documentXML[:u.start] + u.text + documentXML[u.end:]
+	}
+	if needEvenOdd {
+		settingsXML := ensureSettingsXML(pkg)
+		if updated, ok := ApplySettingsProperties(settingsXML, SettingsPropertiesSpec{EvenAndOddHeaders: true}); ok {
+			pkg.Set(settingsTarget, []byte(updated))
+			changed++
+		}
+	}
+	if documentXML != originalDocument {
+		pkg.Set(documentTarget, []byte(documentXML))
+		changed++
+	}
+	return changed, nil
+}

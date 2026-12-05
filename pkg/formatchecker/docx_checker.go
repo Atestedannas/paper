@@ -2518,6 +2518,15 @@ func (c *DOCXChecker) FixDocumentDirectly(ctx context.Context, docPath string, s
 		measurement.Distance(standard.PageSetup.Gutter)*measurement.Centimeter, // 装订线/装订边距
 	)
 
+	// 应用页眉页脚格式（字体、下划线）- 使用CQIEC标准配置
+	headerConfig := CQCECHeaderFooterConfig()
+	headerConfig.HeaderDistance = standard.PageSetup.HeaderDistance
+	headerConfig.FooterDistance = standard.PageSetup.FooterDistance
+	processor := NewHeaderFooterProcessor(headerConfig)
+	if err := processor.ProcessDocument(r); err != nil {
+		fmt.Printf("警告：页眉页脚处理失败: %v\n", err)
+	}
+
 	// 修复段落格式（字体、字号、对齐、缩进、行间距）
 	c.fixParagraphFormats(r, &standard)
 

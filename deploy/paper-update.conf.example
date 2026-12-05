@@ -1,0 +1,14 @@
+# Install as /etc/paper-update.conf, root:root mode 0600.
+BACKEND_REPO=https://github.com/Atestedannas/paper.git
+BACKEND_BRANCH=main
+# Set empty to update the backend only.
+FRONTEND_REPO=https://github.com/Atestedannas/paper-front.git
+FRONTEND_BRANCH=main
+DEPLOY_DIR=/opt/paper
+SERVICE_NAME=paper.service
+SERVER_PORT=8002
+HEALTH_URL=http://127.0.0.1:8002/health
+HEALTH_RETRIES=60
+STATE_DIR=/var/lib/paper-update
+# Include server-specific Go/Node/pnpm paths if they are not installed globally.
+PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin

@@ -6,10 +6,11 @@ import (
 )
 
 type CompileOptions struct {
-	SchoolID     string `json:"school_id"`
-	TemplateName string `json:"template_name"`
-	Version      string `json:"version"`
-	OutputDir    string `json:"output_dir"`
+	SchoolID        string `json:"school_id"`
+	TemplateName    string `json:"template_name"`
+	Version         string `json:"version"`
+	OutputDir       string `json:"output_dir"`
+	PreferredSample string `json:"preferred_sample,omitempty"`
 }
 
 type CompiledTemplatePackage struct {

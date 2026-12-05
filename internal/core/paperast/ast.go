@@ -355,6 +355,7 @@ func extractDocumentXML(documentXML string, styles map[int]templateprofile.Style
 	isTemplate := documentrole.HasTemplatePlaceholders(extractText(documentXML))
 	referenceExamples := false
 	fallbackIDOccurrences := map[string]int{}
+	nativeOutlineLevels := map[int]int{}
 	pageSection := 1
 	matches := completeTextboxParagraphs(documentXML, bodyChildPattern.FindAllStringIndex(documentXML, -1))
 	declarations := declarationRegion(documentXML, matches)
@@ -416,15 +417,18 @@ func extractDocumentXML(documentXML string, styles map[int]templateprofile.Style
 				role, level, evidence = "heading", 1, []string{"regex:chinese_list_heading"}
 			}
 		}
+		outline, outlineKnown := extractOutlineLevel(raw)
+		outlineEvidence := "ooxml:outline_level"
+		if style, found := styles[index]; found {
+			value, err := strconv.Atoi(style.OutlineLevel)
+			outline, outlineKnown = value, err == nil && value >= 0 && value <= 8 && style.PropertyEvidence["OutlineLevel"].State == "resolved"
+			outlineEvidence = "ooxml:effective_outline_level"
+		}
+		if nodeType == "paragraph" && outlineKnown {
+			nativeOutlineLevels[index] = outline + 1
+		}
 		if nodeType == "paragraph" && !captionReference && (role == "body_paragraph" || role == "heading") {
-			outline, ok := extractOutlineLevel(raw)
-			outlineEvidence := "ooxml:outline_level"
-			if style, found := styles[index]; found {
-				value, err := strconv.Atoi(style.OutlineLevel)
-				outline, ok = value, err == nil && value >= 0 && value <= 8 && style.PropertyEvidence["OutlineLevel"].State == "resolved"
-				outlineEvidence = "ooxml:effective_outline_level"
-			}
-			if ok {
+			if outlineKnown {
 				role, level, evidence = "heading", outline+1, []string{outlineEvidence}
 				// A copied heading style can cover an entire prose paragraph.
 				// Keep contradictory long text for review, not automatic heading repair.
@@ -498,6 +502,9 @@ func extractDocumentXML(documentXML string, styles map[int]templateprofile.Style
 					role, evidence = "toc_entry", []string{"regex:toc_dot_leader_page"}
 				}
 			}
+		}
+		if nodeType == "paragraph" && sectionID == "toc" && role == "heading" && tocEntryPattern.MatchString(strings.TrimSpace(text)) {
+			role, evidence = "toc_entry", []string{"regex:toc_dot_leader_page"}
 		}
 		if fieldEvidence, found := tocFields[index]; found && nodeType == "paragraph" && text != "" {
 			if role != "toc_entry" {
@@ -659,7 +666,7 @@ func extractDocumentXML(documentXML string, styles map[int]templateprofile.Style
 			pageSection++
 		}
 	}
-	resolveLinkedTOCLevels(&snapshot)
+	resolveLinkedTOCLevels(&snapshot, nativeOutlineLevels)
 	annotateTOCMatches(&snapshot)
 	snapshot.Nodes = ResolveTOCTargetRelations(snapshot.Nodes)
 	snapshot.Nodes = ResolveChapterHeadingGroups(snapshot.Nodes)
@@ -778,7 +785,8 @@ func likelyCompactHeadingTitle(title string, level int) bool {
 
 func plausibleNumberedHeadingTitle(title string, level int) bool {
 	title = strings.TrimSpace(title)
-	return !strings.HasPrefix(title, ".") && !strings.HasPrefix(title, "．") && paperparse.IsPlausibleHeadingTitle(title, level)
+	return !strings.HasPrefix(title, ".") && !strings.HasPrefix(title, "．") &&
+		!strings.HasPrefix(title, ")") && !strings.HasPrefix(title, "）") && paperparse.IsPlausibleHeadingTitle(title, level)
 }
 
 func Marshal(snapshot Snapshot) string {

@@ -41,11 +41,13 @@ import (
 )
 
 var (
-	ErrInvalidJobID          = errors.New("invalid job id")
-	ErrInvalidPaperUpload    = errors.New("invalid paper upload")
-	ErrTemplateDOCXMissing   = errors.New("selected template has no readable DOCX file")
-	ErrServiceUnavailable    = errors.New("paper workflow service unavailable")
-	ErrWorkflowInputsChanged = errors.New("workflow source or template binding conflicts; create a new job with the intended files")
+	ErrInvalidJobID                = errors.New("invalid job id")
+	ErrInvalidPaperUpload          = errors.New("invalid paper upload")
+	ErrTemplateDOCXMissing         = errors.New("selected template has no readable DOCX file")
+	ErrTemplateConfirmForbidden    = errors.New("forbidden to confirm rules for this template")
+	ErrInvalidTemplateConfirmRules = errors.New("invalid template confirmation rules")
+	ErrServiceUnavailable          = errors.New("paper workflow service unavailable")
+	ErrWorkflowInputsChanged       = errors.New("workflow source or template binding conflicts; create a new job with the intended files")
 )
 
 func workflowVisualSpec(templateID string, profile *templateprofile.Profile) map[string]interface{} {
@@ -318,6 +320,10 @@ type PaperWorkflowService interface {
 	GetJobDiffForUser(id string, userID uuid.UUID, opts WorkflowDiffOptions) (*WorkflowDiffPage, error)
 	// ConfirmJob 标记任务已由用户确认，仅在确认后才允许下载修正稿。
 	ConfirmJob(id string, userID uuid.UUID, confirmed bool) (*WorkflowJobView, error)
+	// GetTemplateProfileForReview 返回模板提取规则及待确认项清单（缺失/冲突/低置信）。
+	GetTemplateProfileForReview(ctx context.Context, templateID string, userID uuid.UUID, isAdmin bool) (*TemplateProfileReviewView, error)
+	// ConfirmTemplateProfile 持久化用户审订/补全后的模板规则。
+	ConfirmTemplateProfile(ctx context.Context, input ConfirmTemplateProfileInput) (*TemplateProfileReviewView, error)
 }
 
 // WorkflowDiffOptions 差异明细的查询条件。
@@ -535,6 +541,9 @@ func (s *paperWorkflowService) CreatePaperJob(ctx context.Context, input CreateP
 		if extractErr != nil {
 			return nil, fmt.Errorf("extract selected template DOCX: %w", extractErr)
 		}
+		if applyConfirmedTemplateOverridesToProfile(formatTemplate.FormatRules, profile) {
+			log.Printf("[WORKFLOW_TEMPLATE] applied confirmed rule overrides template=%s", formatTemplate.ID)
+		}
 
 	} else {
 		// No selected template: create the job, but RunJob will stop at manual
@@ -728,6 +737,24 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		return nil, fmt.Errorf("extract selected template DOCX: %w", err)
 	}
 	fileprocessor.FormatLogPrintf(ctx, "模板规则直接读取所选 DOCX：%s", job.CompiledTemplate.SourceFilePath)
+	confirmedOverridesApplied := false
+	var confirmedFormatRulesRaw string
+	if job.Paper.SelectedTemplateID != nil && *job.Paper.SelectedTemplateID != uuid.Nil {
+		var formatTemplate model.FormatTemplate
+		if tplErr := s.db.WithContext(ctx).Select("id", "format_rules").First(&formatTemplate, "id = ?", *job.Paper.SelectedTemplateID).Error; tplErr != nil {
+			if !errors.Is(tplErr, gorm.ErrRecordNotFound) {
+				log.Printf("[WORKFLOW_TEMPLATE] load confirmed overrides failed job=%s template=%s err=%v", job.ID, *job.Paper.SelectedTemplateID, tplErr)
+				fileprocessor.FormatLogPrintf(ctx, "读取模板确认覆盖规则失败（安全降级保留原始提取结果）：%v", tplErr)
+			}
+		} else {
+			confirmedFormatRulesRaw = formatTemplate.FormatRules
+			if applyConfirmedTemplateOverridesToProfile(confirmedFormatRulesRaw, profile) {
+				confirmedOverridesApplied = true
+				log.Printf("[WORKFLOW_TEMPLATE] RunJob applied confirmed rule overrides job=%s template=%s", job.ID, formatTemplate.ID)
+				fileprocessor.FormatLogPrintf(ctx, "已应用用户确认的模板覆盖规则（v2_confirmed_profile）：template=%s", formatTemplate.ID)
+			}
+		}
+	}
 	visualProfile = profile
 	fileprocessor.FormatLogProfile(ctx, profile, "第1步：学校模板 Profile")
 	fileprocessor.DiagPrintf("========== [Node 1] Template Profile Parsed ==========\n")
@@ -815,8 +842,26 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	}
 
 	// ── 阶段 4：构建模板规则与修复合同 ──
+	// 按学生原稿章节体系自动对齐范例中的理工/文科区间，并执行浮动批注框绑定、多样本(>=70%)聚类与四级优先级裁决
+	if profile != nil && strings.TrimSpace(job.CompiledTemplate.SourceFilePath) != "" {
+		var studentHeadingSamples []string
+		for _, node := range ast.Nodes {
+			if node.SemanticRole == "heading_1" || node.SemanticRole == "heading_2" || node.SemanticRole == "body_start" {
+				studentHeadingSamples = append(studentHeadingSamples, node.Text)
+			}
+		}
+		preferredSample := templateprofile.DetectStudentPreferredSample(studentHeadingSamples)
+		templateprofile.ApplyExemplarClusterAndPrecedence(profile, job.CompiledTemplate.SourceFilePath, preferredSample)
+		if confirmedFormatRulesRaw != "" {
+			// 确保用户显式确认覆盖始终保持最高优先级（第 1 优先级）
+			_ = applyConfirmedTemplateOverridesToProfile(confirmedFormatRulesRaw, profile)
+		}
+	}
 	// rules：从 Profile 推导出的格式规则集（样式映射、区段规则）
 	rules := templatecontract.Build(profile)
+	if confirmedOverridesApplied {
+		rules.Confirmed = true
+	}
 	if err := ensureWorkflowTemplateBaseline(ctx, pythonVisualURL, job.CompiledTemplate, profile); err != nil {
 		log.Printf("[PYTHON_VISUAL] template baseline unavailable template=%s err=%v", job.CompiledTemplate.TemplateName, err)
 		fileprocessor.FormatLogPrintf(ctx, "Python 模板视觉基线不可用: %v", err)
@@ -885,26 +930,39 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	// Never silently fall back to in-place repair, because that is the path
 	// where later format passes can overwrite a previously corrected layout.
 	templateCanTransplant := templateTransplantEnabled(job.CompiledTemplate.SourceFilePath, profile)
-	requiresInPlaceRepair := structureRequiresInPlaceRepair(sourceStructure)
+	isNativeTemplateTransplant := templateUsesNativeTransplant(job.CompiledTemplate.SourceFilePath)
+	isAutoSlotTransplant := !isNativeTemplateTransplant && autoSlotTransplantEnabled(job.CompiledTemplate.SourceFilePath, profile)
+
+	var requiresInPlaceRepair bool
+	if isAutoSlotTransplant {
+		// 自动建槽配合 MergeSourcePackageResources 可无损迁入图片、公式、脚注、尾注、书签、域与超链接，
+		// 仅在包含无法安全覆盖的批注、修订或未支持嵌入对象(OLE/Chart/SmartArt)时回退就地修复。
+		requiresInPlaceRepair = structureBlocksAutoTransplantForSource(sourceStructure, job.Paper.FilePath)
+	} else {
+		requiresInPlaceRepair = structureRequiresInPlaceRepair(sourceStructure)
+	}
 	strictTransplantOnly := workflowStrictTemplateTransplantEnabled()
-	transplantEnabled := templateCanTransplant && !requiresInPlaceRepair
-	if strictTransplantOnly && !templateCanTransplant {
+	transplantEnabled := (templateCanTransplant || isAutoSlotTransplant) && !requiresInPlaceRepair
+	if strictTransplantOnly && !templateCanTransplant && !isAutoSlotTransplant {
 		fileprocessor.FormatLogPrintf(ctx, "严格模板移植不可用：模板缺少受控槽位；自动使用内容保全修复链路，不中断任务。")
 	}
 	if strictTransplantOnly && requiresInPlaceRepair {
-		fileprocessor.FormatLogPrintf(ctx, "严格模板移植暂不承载图片、书签、超链接或域；自动使用内容保全修复链路，不中断任务。")
+		fileprocessor.FormatLogPrintf(ctx, "当前文档包含批注或未支持受保护部件，自动使用内容保全修复链路，不中断任务。")
 	}
 	if !transplantEnabled {
-		fileprocessor.FormatLogPrintf(ctx, "严格模板移植未启用或当前文档无法安全迁移；保留兼容就地修复路径。启用 PAPER_TEMPLATE_TRANSPLANT_ONLY=1 后将拒绝回退。")
+		fileprocessor.FormatLogPrintf(ctx, "模板移植未启用或当前文档回退至强化就地修复路径（混排修复+三线表+多节页眉页码）。")
 	}
-	// ── 阶段 6：执行模板移植（核心步骤）──
-	// 根据 transplantEnabled 走分支 A（模板骨架重建）或分支 B（就地修复）
-	// 产物：outputPath 指向的 final.docx
-	fileprocessor.FormatLogPrintf(ctx, "模板移植决策：模板支持=%t；受保护结构需就地修复=%t；最终使用移植=%t；书签=%d；域=%d；公式=%d；图片/绘图=%d；批注引用=%d",
-		templateCanTransplant, requiresInPlaceRepair, transplantEnabled,
+	fileprocessor.FormatLogPrintf(ctx, "模板移植决策：原生槽位=%t；自动建槽=%t；需回退就地=%t；最终使用装配=%t；书签=%d；域=%d；公式=%d；图片/绘图=%d；脚注/尾注=%d",
+		isNativeTemplateTransplant, isAutoSlotTransplant, requiresInPlaceRepair, transplantEnabled,
 		len(sourceStructure.Bookmarks), len(sourceStructure.Fields), sourceStructure.Formulas,
-		sourceStructure.Drawings+sourceStructure.Pictures, sourceStructure.CommentReferences)
-	profile, err = s.buildWorkflowOutput(ctx, job.Paper.FilePath, outputPath, job.CompiledTemplate, profile, transplantEnabled)
+		sourceStructure.Drawings+sourceStructure.Pictures, sourceStructure.FootnoteReferences+sourceStructure.EndnoteReferences)
+
+	var usedAutoSlotAssembly bool
+	profile, usedAutoSlotAssembly, err = s.buildWorkflowOutputWithMode(ctx, job.Paper.FilePath, outputPath, job.CompiledTemplate, profile, transplantEnabled, isAutoSlotTransplant)
+	if transplantEnabled && !usedAutoSlotAssembly && isAutoSlotTransplant {
+		// 自动建槽装配平滑回退到了就地修复
+		transplantEnabled = false
+	}
 	if err != nil {
 		log.Printf("[WORKFLOW_FLOW] Go format stage failed job=%s err=%v", job.ID, err)
 		fileprocessor.FormatLogPrintf(ctx, "Go 格式修复阶段失败：%v", err)
@@ -961,8 +1019,9 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	// ── 阶段 8.5：内容保全备份 ──
 	// 如果修复合同涉及"可见内容重写"，在执行后续修复前先备份输出文件
 	// 用于修复失败时回滚，确保学生原文内容不丢失
+	applyInPlacePostStages := !transplantEnabled || usedAutoSlotAssembly
 	contractBackup := outputPath + ".contract-backup"
-	if !transplantEnabled && contract.Blocks("visible_content_rewrite") {
+	if applyInPlacePostStages && contract.Blocks("visible_content_rewrite") {
 		if err := copyFile(outputPath, contractBackup); err != nil {
 			return nil, err
 		}
@@ -971,7 +1030,7 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 
 	// Page setup is independent from paragraph semantics. Paragraph properties
 	// have exactly one writer below: the frozen role plan.
-	if !transplantEnabled {
+	if applyInPlacePostStages {
 		pageChanges, applyErr := templateapply.ApplyTemplateProfilePageSetup(ctx, outputPath, profile)
 		if applyErr != nil {
 			return nil, fmt.Errorf("apply selected template page setup: %w", applyErr)
@@ -989,7 +1048,29 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	// Apply the frozen semantic plan after the single profile baseline pass.
 	// No later document-wide formatter runs after this point.
 	var numberedMathSplits []templateapply.NumberedMathSplit
-	if !transplantEnabled && len(roleAssignments) > 0 {
+	var authorizedTextRewrites []repaircontract.AuthorizedTextRewrite
+	if applyInPlacePostStages && len(roleAssignments) > 0 {
+		dirtyCleaned, cleanErr := templateapply.CleanDirtyFormatting(ctx, outputPath, profile, roleAssignments)
+		if cleanErr != nil {
+			return nil, fmt.Errorf("clean manual leading indent spaces: %w", cleanErr)
+		}
+		if dirtyCleaned > 0 {
+			fileprocessor.FormatLogPrintf(ctx, "原稿段首伪缩进空格清洗：实际清理段落=%d", dirtyCleaned)
+		}
+		alignedRewrites, alignErr := templateapply.ApplyTemplateNumberingAndCaptionAlignment(ctx, outputPath, profile, roleAssignments)
+		if alignErr != nil {
+			return nil, fmt.Errorf("align template numbering and captions: %w", alignErr)
+		}
+		if len(alignedRewrites) > 0 {
+			for _, rw := range alignedRewrites {
+				authorizedTextRewrites = append(authorizedTextRewrites, repaircontract.AuthorizedTextRewrite{
+					Before: rw.Before,
+					After:  rw.After,
+					Reason: rw.Reason,
+				})
+			}
+			fileprocessor.FormatLogPrintf(ctx, "按模板规范对齐标题/题注编号及正文交叉引用：实际对齐=%d", len(alignedRewrites))
+		}
 		roleAssignments, numberedMathSplits, err = repairWorkflowNumberedMath(ctx, outputPath, roleAssignments)
 		if err != nil {
 			return nil, fmt.Errorf("separate terminal numbered equations from prose: %w", err)
@@ -1010,6 +1091,18 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 			return nil, fmt.Errorf("stable-node role format plan is not idempotent: %d paragraph(s) still differ", pending)
 		}
 		fileprocessor.FormatLogPrintf(ctx, "stable-node FormatPlan 幂等复检：通过；再次应用修改=0")
+
+		tableChanges, tableErr := templateapply.ApplyTableFormatting(ctx, outputPath, profile)
+		if tableErr != nil {
+			return nil, fmt.Errorf("apply table formatting: %w", tableErr)
+		}
+		fileprocessor.FormatLogPrintf(ctx, "模板表格格式化（三线表/列宽/表头/字号）：实际修改=%d", tableChanges)
+
+		sectionHFChanges, hfErr := templateapply.ApplyMultiSectionHeaderFooterAndPageNumbering(ctx, outputPath, profile, roleAssignments)
+		if hfErr != nil {
+			return nil, fmt.Errorf("apply multi-section header/footer/page numbering: %w", hfErr)
+		}
+		fileprocessor.FormatLogPrintf(ctx, "多节页眉页脚与页码映射：实际修改=%d", sectionHFChanges)
 	}
 
 	writtenAST, err := paperast.Extract(outputPath)
@@ -1114,8 +1207,8 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 			}
 			return nil, extractErr
 		}
-		// 对比原始 AST 与最终 AST，检查可见内容是否被删除或改写
-		contentIssues := repaircontract.ValidateVisibleContentPreserved(ast, finalAST)
+		// 对比原始 AST 与最终 AST，检查可见内容是否被删除或改写（仅放行经模板规则授权且学术核心词守恒的编号/引用重写）
+		contentIssues := repaircontract.ValidateVisibleContentPreservedWithAuthorizedRewrites(ast, finalAST, authorizedTextRewrites)
 		if transplantEnabled {
 			// 分支 A 额外检查：确保模板自身内容也未丢失
 			templateAST, templateErr := paperast.Extract(job.CompiledTemplate.SourceFilePath)
@@ -1373,6 +1466,16 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 			return nil, fmt.Errorf("repair cover thesis titles: %w", err)
 		}
 		fileprocessor.FormatLogPrintf(ctx, "封面真实题名独立计划：%d 项；横幅、表单题名与段落布局保留独立复核", len(coverTitlePlan))
+	}
+	if !transplantEnabled {
+		builtTOCEntries, updatedAssigns, rebuildTOCErr := templateapply.RebuildManualTOCToNativeField(ctx, outputPath, profile, roleAssignments)
+		if rebuildTOCErr != nil {
+			return nil, fmt.Errorf("rebuild manual TOC to native field: %w", rebuildTOCErr)
+		}
+		roleAssignments = updatedAssigns
+		if builtTOCEntries > 0 {
+			fileprocessor.FormatLogPrintf(ctx, "手敲目录已转换为标准原生 Word TOC 域：生成条目=%d；已启用 updateFields 双重兜底", builtTOCEntries)
+		}
 	}
 	tocTabRepairs, tocTabErr := repairWorkflowTOCPageTabs(outputPath)
 	if tocTabErr != nil {
@@ -2247,60 +2350,94 @@ func (s *paperWorkflowService) workflowOutputPath(jobID uuid.UUID) (string, erro
 // buildWorkflowOutput creates the structure-preserving base document. It does
 // not write paragraph formatting; RunJob's frozen FormatPlan is the sole writer.
 func (s *paperWorkflowService) buildWorkflowOutput(ctx context.Context, sourcePath string, outputPath string, record model.CompiledTemplate, profile *templateprofile.Profile, transplantEnabled bool) (*templateprofile.Profile, error) {
+	p, _, err := s.buildWorkflowOutputWithMode(ctx, sourcePath, outputPath, record, profile, transplantEnabled, false)
+	return p, err
+}
+
+func (s *paperWorkflowService) buildWorkflowOutputWithMode(ctx context.Context, sourcePath string, outputPath string, record model.CompiledTemplate, profile *templateprofile.Profile, transplantEnabled bool, allowAutoSlot bool) (*templateprofile.Profile, bool, error) {
 	// 提取模板文件路径，用于后续分支操作
 	templatePath := strings.TrimSpace(record.SourceFilePath)
 	// Profile 为空时无格式参照，直接复制原文作为输出
 	if profile == nil {
-		return nil, copyFile(sourcePath, outputPath)
+		return nil, false, copyFile(sourcePath, outputPath)
 	}
 	// 模板路径为空 → 无法进行任何格式参照，报错
 	if templatePath == "" {
-		return profile, fmt.Errorf("selected template path is empty")
+		return profile, false, fmt.Errorf("selected template path is empty")
 	}
 	// 防御：模板路径等于学生论文路径 → 配置错误，报错防止丢失原文
 	if templatePath == sourcePath {
-		return profile, fmt.Errorf("selected template path incorrectly points to the student paper")
+		return profile, false, fmt.Errorf("selected template path incorrectly points to the student paper")
 	}
 	coverParsed, err := paperparse.NewParser().Parse(ctx, sourcePath)
 	if err != nil {
-		return profile, fmt.Errorf("parse student paper for template transplant: %w", err)
+		return profile, false, fmt.Errorf("parse student paper for template transplant: %w", err)
+	}
+	if transplantEnabled && allowAutoSlot && templatecompile.IsPureCompletedThesisExemplar(templatePath) && len(coverParsed.CoverFields) >= 2 {
+		fileprocessor.FormatLogPrintf(ctx, "检测到上传模板为纯往届成稿范例论文且学生原稿已有封面信息，启用分区混合重构以保护学生封面零串味。")
+		transplantEnabled = false
 	}
 	if transplantEnabled {
-		compiled, compileErr := templatecompile.NewCompiler().Compile(ctx, templatePath, templatecompile.CompileOptions{
-			SchoolID:     record.SchoolID,
-			TemplateName: record.TemplateName,
-			Version:      record.TemplateVersion,
-			OutputDir:    filepath.Join(filepath.Dir(outputPath), "_compiled_template"),
-		})
-		if compileErr != nil {
-			return profile, fmt.Errorf("compile selected template skeleton: %w", compileErr)
+		preferredSample := ""
+		if profile != nil && profile.Scope != nil {
+			preferredSample = profile.Scope.SelectedSample
 		}
-		mapping, mapErr := blockmap.NewMapper().Map(compiled, coverParsed)
-		if mapErr != nil {
-			return profile, fmt.Errorf("map student content to template slots: %w", mapErr)
+		compileOpts := templatecompile.CompileOptions{
+			SchoolID:        record.SchoolID,
+			TemplateName:    record.TemplateName,
+			Version:         record.TemplateVersion,
+			OutputDir:       filepath.Join(filepath.Dir(outputPath), "_compiled_template"),
+			PreferredSample: preferredSample,
 		}
-		if len(mapping.AmbiguousBlocks) > 0 || len(mapping.UnmappedBlocks) > 0 {
-			return profile, fmt.Errorf("template transplant requires review: ambiguous=%v unmapped=%v", mapping.AmbiguousBlocks, mapping.UnmappedBlocks)
+		var (
+			compiled        *templatecompile.CompiledTemplatePackage
+			autoSlottedUsed bool
+			compileErr      error
+		)
+		if allowAutoSlot {
+			compiled, autoSlottedUsed, compileErr = templatecompile.NewCompiler().CompileAutoSlotted(ctx, templatePath, compileOpts)
+		} else {
+			compiled, compileErr = templatecompile.NewCompiler().Compile(ctx, templatePath, compileOpts)
 		}
-		if err := transplant.NewTransplanter().Generate(ctx, transplant.GenerateInput{
-			CompiledTemplate: compiled,
-			Mapping:          mapping,
-			OutputPath:       outputPath,
-			TemplateProfile:  profile,
-		}); err != nil {
-			return profile, fmt.Errorf("generate document from template skeleton: %w", err)
+		if compileErr == nil && (!allowAutoSlot || autoSlottedUsed) {
+			mapping, mapErr := blockmap.NewMapper().Map(compiled, coverParsed)
+			if mapErr == nil && len(mapping.AmbiguousBlocks) == 0 && len(mapping.UnmappedBlocks) == 0 {
+				genErr := transplant.NewTransplanter().Generate(ctx, transplant.GenerateInput{
+					CompiledTemplate: compiled,
+					Mapping:          mapping,
+					OutputPath:       outputPath,
+					SourcePath:       sourcePath,
+					TemplateProfile:  profile,
+				})
+				if genErr == nil && (!autoSlottedUsed || generatedOutputPreservesSourceContent(ctx, coverParsed, outputPath)) {
+					fileprocessor.FormatLogPrintf(ctx, "模板装配生成成功（autoSlotted=%t）；绑定=%d，生成块=%d。", autoSlottedUsed, len(mapping.Bindings), len(mapping.GeneratedBlocks))
+					return profile, autoSlottedUsed, nil
+				}
+				if autoSlottedUsed {
+					_ = os.Remove(outputPath)
+					fileprocessor.FormatLogPrintf(ctx, "自动建槽装配未完整覆盖原稿或生成失败(%v)，安全回退至就地修复。", genErr)
+				} else if genErr != nil {
+					return profile, false, fmt.Errorf("generate document from template skeleton: %w", genErr)
+				}
+			} else if autoSlottedUsed {
+				fileprocessor.FormatLogPrintf(ctx, "自动建槽映射含未决块(%v)，安全回退至就地修复。", mapErr)
+			} else if mapErr != nil {
+				return profile, false, fmt.Errorf("map student content to template slots: %w", mapErr)
+			} else {
+				return profile, false, fmt.Errorf("template transplant requires review: ambiguous=%v unmapped=%v", mapping.AmbiguousBlocks, mapping.UnmappedBlocks)
+			}
+		} else if !allowAutoSlot && compileErr != nil {
+			return profile, false, fmt.Errorf("compile selected template skeleton: %w", compileErr)
 		}
-		fileprocessor.FormatLogPrintf(ctx, "模板移植：使用模板骨架生成输出；绑定=%d，生成块=%d。", len(mapping.Bindings), len(mapping.GeneratedBlocks))
-		return profile, nil
 	}
 	if err := copyFile(sourcePath, outputPath); err != nil {
-		return profile, err
+		return profile, false, err
 	}
 	if err := fileprocessor.CopyTemplateHeaderFooter(templatePath, outputPath, coverParsed.CoverFields); err != nil {
-		return profile, fmt.Errorf("copy template header/footer: %w", err)
+		return profile, false, fmt.Errorf("copy template header/footer: %w", err)
 	}
 	fileprocessor.FormatLogPrintf(ctx, "selected DOCX copied; profile application is deferred to the single RunJob format stage")
-	return profile, nil
+	return profile, false, nil
 }
 
 func WorkflowTemplatePath(template model.FormatTemplate) string {
@@ -2338,23 +2475,55 @@ func workflowTemplateSHA(path string) (string, error) {
 //   - 模板含审阅标记（批注/修订） → 禁用移植（审阅状态会污染输出）
 //   - 环境变量显式置 0/false/no/off → 强制禁用移植
 //   - 模板使用了 CQRWST 规范化器或含映射锚点 → 启用移植（模板有结构化槽位）
+func templateUsesNativeTransplant(templatePath string) bool {
+	if strings.TrimSpace(templatePath) == "" || templateContainsReviewMarkup(templatePath) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(cqrwstTemplateTransplantEnabledEnv))) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return transplant.UsesCQRWSTNormalizers(templatePath) || templateHasMappingAnchors(templatePath)
+	}
+}
+
+func autoSlotTransplantEnabled(templatePath string, profile *templateprofile.Profile) bool {
+	if strings.TrimSpace(templatePath) == "" || profile == nil || templateContainsReviewMarkup(templatePath) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(cqrwstTemplateTransplantEnabledEnv))) {
+	case "0", "false", "no", "off":
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("PAPER_AUTO_SLOT_TRANSPLANT"))) {
+	case "0", "false", "no", "off":
+		return false
+	}
+	return templatecompile.SupportsAutoSlotting(templatePath)
+}
+
+func structureBlocksAutoTransplant(snapshot repaircontract.StructureSnapshot) bool {
+	return snapshot.CommentReferences > 0 ||
+		snapshot.CommentRangeStarts > 0 ||
+		snapshot.CommentRangeEnds > 0 ||
+		snapshot.CommentDefinitions > 0 ||
+		len(snapshot.ProtectedPartHashes) > 0
+}
+
+func structureBlocksAutoTransplantForSource(snapshot repaircontract.StructureSnapshot, sourceDocxPath string) bool {
+	return snapshot.CommentReferences > 0 ||
+		snapshot.CommentRangeStarts > 0 ||
+		snapshot.CommentRangeEnds > 0 ||
+		snapshot.CommentDefinitions > 0 ||
+		repaircontract.HasUnsupportedAutoTransplantParts(sourceDocxPath)
+}
+
 func templateTransplantEnabled(templatePath string, profile *templateprofile.Profile) bool {
 	// 模板路径为空或 Profile 未配置 → 无法进行模板移植，返回 false
 	if strings.TrimSpace(templatePath) == "" || profile == nil {
 		return false
 	}
-	// 模板包含批注/修订等审阅标记 → 不能用作移植骨架，返回 false
-	if templateContainsReviewMarkup(templatePath) {
-		return false
-	}
-	// 读取环境变量 PAPER_TEMPLATE_TRANSPLANT_ENABLED，显式禁用时返回 false
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(cqrwstTemplateTransplantEnabledEnv))) {
-	case "0", "false", "no", "off":
-		return false
-	default:
-		// 模板使用了 CQRWST 规范化器（如 SmartNormalizer）或有映射锚点 → 可以移植
-		return transplant.UsesCQRWSTNormalizers(templatePath) || templateHasMappingAnchors(templatePath)
-	}
+	return templateUsesNativeTransplant(templatePath)
 }
 
 func workflowStrictTemplateTransplantEnabled() bool {

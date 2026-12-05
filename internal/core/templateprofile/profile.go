@@ -22,7 +22,7 @@ import (
 
 // Version identifies serialized diagnostic profiles. Workflow execution reads
 // the selected DOCX directly and does not use these snapshots as a cache.
-const Version = "template-profile-v21"
+const Version = "template-profile-v25"
 
 const templateProfileAIPromptTemplate = `你是“本科毕业论文 DOCX 模板格式规范解析专家”，任务是把 OOXML 本地解析结果转成可执行的论文格式画像 JSON。
 
@@ -88,9 +88,10 @@ type ChatClient interface {
 }
 
 type Profile struct {
-	CoverThesisTitles map[string]CoverThesisTitleRule `json:"cover_thesis_titles,omitempty"`
-	ExcludedSamples   []ExcludedStyleSample           `json:"excluded_style_samples,omitempty"`
-	Conflicts         []RuleConflict                  `json:"rule_conflicts,omitempty"`
+	ReviewedRequirements *ReviewedRulePack               `json:"reviewed_requirements,omitempty"`
+	CoverThesisTitles    map[string]CoverThesisTitleRule `json:"cover_thesis_titles,omitempty"`
+	ExcludedSamples      []ExcludedStyleSample           `json:"excluded_style_samples,omitempty"`
+	Conflicts            []RuleConflict                  `json:"rule_conflicts,omitempty"`
 	// Blank paragraphs are read from the source DOCX for each run, never cached.
 	HeadingBlankBefore *StyleRule             `json:"-"`
 	HeadingBlankAfter  *StyleRule             `json:"-"`
@@ -137,9 +138,12 @@ type SectionFormatMap map[string]StyleRule
 type SectionRule struct {
 	Label                         string `json:"label"`
 	PageBreakBefore               bool   `json:"page_break_before"`
+	PageBreakBeforeSet            bool   `json:"page_break_before_set,omitempty"`
 	SectionBreak                  bool   `json:"section_break"`
+	SectionBreakSet               bool   `json:"section_break_set,omitempty"`
 	SectionBreakType              string `json:"section_break_type,omitempty"`
 	BlankParagraphsBefore         int    `json:"blank_paragraphs_before,omitempty"`
+	BlankParagraphsBeforeSet      bool   `json:"blank_paragraphs_before_set,omitempty"`
 	ObservedBlankParagraphsBefore int    `json:"observed_blank_paragraphs_before,omitempty"`
 	ReviewRequired                bool   `json:"review_required,omitempty"`
 	ReviewReason                  string `json:"review_reason,omitempty"`
@@ -252,21 +256,35 @@ type RulePack struct {
 	HeadingLevels            []string `json:"heading_levels,omitempty"`
 	FigureCaptionPosition    string   `json:"figure_caption_position,omitempty"`
 	TableCaptionPosition     string   `json:"table_caption_position,omitempty"`
-	CaptionStyleKey          string   `json:"caption_style_key,omitempty"`
-	ReferenceStyle           string   `json:"reference_style,omitempty"`
+	CaptionStyleKey            string   `json:"caption_style_key,omitempty"`
+	CaptionSeparator           string   `json:"caption_separator,omitempty"`
+	Heading1StylePattern       string   `json:"heading1_style_pattern,omitempty"`
+	TwoCharTitleSpaced         bool     `json:"two_char_title_spaced,omitempty"`
+	TableTopBorderEighthPt     int      `json:"table_top_border_eighth_pt,omitempty"`
+	TableHeaderBorderEighthPt  int      `json:"table_header_border_eighth_pt,omitempty"`
+	TableBottomBorderEighthPt  int      `json:"table_bottom_border_eighth_pt,omitempty"`
+	TableContinuedCaption      bool     `json:"table_continued_caption,omitempty"`
+	TableContinuedCaptionStyle string   `json:"table_continued_caption_style,omitempty"`
+	ReferenceStyle             string   `json:"reference_style,omitempty"`
 	BlindReview              bool     `json:"blind_review,omitempty"`
+	BlindReviewSet           bool     `json:"blind_review_set,omitempty"`
 }
 
 type HeaderFooterRule struct {
-	Exists         bool   `json:"exists"`
-	Text           string `json:"text,omitempty"`
-	HasPageField   bool   `json:"has_page_field,omitempty"`
-	HasNumPages    bool   `json:"has_num_pages,omitempty"`
-	HasDoubleLine  bool   `json:"has_double_line,omitempty"`
-	HasUnderline   bool   `json:"has_underline,omitempty"`
-	FontEastAsia   string `json:"font_east_asia,omitempty"`
-	FontAscii      string `json:"font_ascii,omitempty"`
-	FontSizeHalfPt string `json:"font_size_half_pt,omitempty"`
+	Exists           bool   `json:"exists"`
+	ExistsSet        bool   `json:"exists_set,omitempty"`
+	Text             string `json:"text,omitempty"`
+	HasPageField     bool   `json:"has_page_field,omitempty"`
+	HasPageFieldSet  bool   `json:"has_page_field_set,omitempty"`
+	HasNumPages      bool   `json:"has_num_pages,omitempty"`
+	HasNumPagesSet   bool   `json:"has_num_pages_set,omitempty"`
+	HasDoubleLine    bool   `json:"has_double_line,omitempty"`
+	HasDoubleLineSet bool   `json:"has_double_line_set,omitempty"`
+	HasUnderline     bool   `json:"has_underline,omitempty"`
+	HasUnderlineSet  bool   `json:"has_underline_set,omitempty"`
+	FontEastAsia     string `json:"font_east_asia,omitempty"`
+	FontAscii        string `json:"font_ascii,omitempty"`
+	FontSizeHalfPt   string `json:"font_size_half_pt,omitempty"`
 }
 
 type AIProfile struct {
@@ -531,8 +549,10 @@ func lvlTextToPattern(lvlText, numFmt string) string {
 }
 
 type Options struct {
-	AIEnabled bool
-	AIClient  ChatClient
+	AIEnabled                bool
+	AIClient                 ChatClient
+	PreferredSample          string
+	DisableExemplarConsensus bool
 }
 
 type paragraph struct {
@@ -667,6 +687,9 @@ func Build(ctx context.Context, templatePath string, opts Options) (*Profile, er
 		return nil, err
 	}
 	AttachRulePackSidecar(profile, templatePath)
+	if !opts.DisableExemplarConsensus {
+		ApplyExemplarClusterAndPrecedence(profile, templatePath, opts.PreferredSample)
+	}
 	if opts.AIEnabled && opts.AIClient != nil {
 		AttachAISummary(ctx, profile, opts.AIClient)
 	}
@@ -1078,7 +1101,11 @@ func Extract(templatePath string) (*Profile, error) {
 					continue
 				}
 			} else if hasTOCLeader(para.Text) {
-				key = "toc_entry"
+				if levelKey := manualTOCStyleKey(key); levelKey != "" {
+					key = levelKey
+				} else {
+					key = "toc_entry"
+				}
 			} else if hasManualTOCPlaceholderPage(para.Text) {
 				profile.ExcludedSamples = append(profile.ExcludedSamples, ExcludedStyleSample{ParagraphIndex: index + 1, Text: para.Text, Reason: "manual_toc_level_unresolved"})
 				continue
@@ -1149,29 +1176,21 @@ func Extract(templatePath string) (*Profile, error) {
 		styleSamples[key] = append(styleSamples[key], style)
 		if key == "abstract_cn" {
 			abstractBodyKey = "abstract_body"
-			if content, ok := extractTrailingContentRunStyleWithDefinitions("abstract_body", para.XML, styleDefinitions); ok {
-				base := extractEffectiveParagraphStyle(content.Label, runElementPattern.ReplaceAllString(para.XML, ""), styleSet, profile.Numbering)
-				content = mergeStyleRule(base, content)
+			if content, ok := extractTrailingContentEffectiveStyle("abstract_body", para.XML, styleSet, profile.Numbering); ok {
 				styleSamples["abstract_body"] = append(styleSamples["abstract_body"], recordStyleSource(content, index, para))
 			}
 		} else if key == "abstract_en" {
 			abstractBodyKey = "abstract_en_body"
-			if content, ok := extractTrailingContentRunStyleWithDefinitions("abstract_en_body", para.XML, styleDefinitions); ok {
-				base := extractEffectiveParagraphStyle(content.Label, runElementPattern.ReplaceAllString(para.XML, ""), styleSet, profile.Numbering)
-				content = mergeStyleRule(base, content)
+			if content, ok := extractTrailingContentEffectiveStyle("abstract_en_body", para.XML, styleSet, profile.Numbering); ok {
 				styleSamples["abstract_en_body"] = append(styleSamples["abstract_en_body"], recordStyleSource(content, index, para))
 			}
 		} else if key == "keywords_cn" {
-			if content, ok := extractTrailingContentRunStyleWithDefinitions("keywords_cn_body", para.XML, styleDefinitions); ok {
-				base := extractEffectiveParagraphStyle(content.Label, runElementPattern.ReplaceAllString(para.XML, ""), styleSet, profile.Numbering)
-				content = mergeStyleRule(base, content)
+			if content, ok := extractTrailingContentEffectiveStyle("keywords_cn_body", para.XML, styleSet, profile.Numbering); ok {
 				styleSamples["keywords_cn_body"] = append(styleSamples["keywords_cn_body"], recordStyleSource(content, index, para))
 			}
 			abstractBodyKey = ""
 		} else if key == "keywords_en" {
-			if content, ok := extractTrailingContentRunStyleWithDefinitions("keywords_en_body", para.XML, styleDefinitions); ok {
-				base := extractEffectiveParagraphStyle(content.Label, runElementPattern.ReplaceAllString(para.XML, ""), styleSet, profile.Numbering)
-				content = mergeStyleRule(base, content)
+			if content, ok := extractTrailingContentEffectiveStyle("keywords_en_body", para.XML, styleSet, profile.Numbering); ok {
 				styleSamples["keywords_en_body"] = append(styleSamples["keywords_en_body"], recordStyleSource(content, index, para))
 			}
 			abstractBodyKey = ""
@@ -1281,6 +1300,7 @@ func Extract(templatePath string) (*Profile, error) {
 		}
 	}
 
+	scopeManualTOCRepresentation(profile, paras, tocStyleKeys)
 	applyAnnotatedTOCRequirements(profile, annotatedTOC)
 	applyDeclaredTOCStyles(profile, stylesText, styleSet)
 	applyBodyRequirements(profile, bodyRequirements)
@@ -1309,6 +1329,9 @@ func Extract(templatePath string) (*Profile, error) {
 		applyNormativeLayout(profile, guidance, guidanceParas)
 	}
 	extractCoverThesisTitles(profile, paras, styleSet, profile.Numbering)
+	applyUniformTOCRequirements(profile)
+	applyKeywordLabelInstructions(profile, paras)
+	deriveNumericHeadingFontStyle(profile, styleSamples["heading_3"], paras, styleSet)
 	profile.SectionFormats = buildSectionFormatMap(profile.Styles)
 	if len(profile.Conflicts) > 0 {
 		return profile, fmt.Errorf("模板正文规则存在冲突，需确认后再排版：%s", profile.Conflicts[0].Evidence)
@@ -1319,6 +1342,16 @@ func Extract(templatePath string) (*Profile, error) {
 // ResolveDocumentEffectiveStyles returns the same inherited styles used by
 // template extraction, keyed by the stable body-node index used by paperast.
 func ResolveDocumentEffectiveStyles(docxPath string) (map[int]StyleRule, error) {
+	return resolveDocumentEffectiveStyles(docxPath, false)
+}
+
+// ResolveDocumentEffectiveStylesIncludingLabels preserves inline label runs
+// for separate label/body validation through the same formatting cascade.
+func ResolveDocumentEffectiveStylesIncludingLabels(docxPath string) (map[int]StyleRule, error) {
+	return resolveDocumentEffectiveStyles(docxPath, true)
+}
+
+func resolveDocumentEffectiveStyles(docxPath string, includeLabels bool) (map[int]StyleRule, error) {
 	pkg, err := ooxmlpkg.Open(docxPath)
 	if err != nil {
 		return nil, err
@@ -1343,9 +1376,13 @@ func ResolveDocumentEffectiveStyles(docxPath string) (map[int]StyleRule, error) 
 		}
 		style := extractEffectiveParagraphStyle("student", raw, definitions, numbering)
 		style = extractRepresentativeRunStyleWithDefinitions("body", raw, style, definitions.Resolved)
-		style = resolveEffectiveFormatting(style, inlineLabelContent(raw), definitions, numbering)
-		style.Bold, style.BoldSet, style.BoldEvidence = resolveParagraphBold(inlineLabelContent(raw), definitions)
-		style.Italic, style.ItalicSet, style.ItalicEvidence = resolveParagraphEmphasis(inlineLabelContent(raw), definitions, true)
+		content := raw
+		if !includeLabels {
+			content = inlineLabelContent(raw)
+		}
+		style = resolveEffectiveFormatting(style, content, definitions, numbering)
+		style.Bold, style.BoldSet, style.BoldEvidence = resolveParagraphBold(content, definitions)
+		style.Italic, style.ItalicSet, style.ItalicEvidence = resolveParagraphEmphasis(content, definitions, true)
 		style.Label = ""
 		result[index] = style
 	}
@@ -1976,30 +2013,57 @@ func mergeRulePack(base RulePack, override RulePack) RulePack {
 	if override.ReferenceStyle != "" {
 		base.ReferenceStyle = override.ReferenceStyle
 	}
-	if override.BlindReview {
+	if override.BlindReviewSet {
+		base.BlindReview = override.BlindReview
+		base.BlindReviewSet = true
+	} else if override.BlindReview {
 		base.BlindReview = true
 	}
 	return base
 }
 
 func mergeHeaderFooterRule(base HeaderFooterRule, override HeaderFooterRule) HeaderFooterRule {
-	if override.Exists {
+	if override.ExistsSet {
+		base.Exists = override.Exists
+		base.ExistsSet = true
+		if !override.Exists {
+			return HeaderFooterRule{Exists: false, ExistsSet: true}
+		}
+	} else if override.Exists {
 		base.Exists = true
 	}
 	if override.Text != "" {
 		base.Text = override.Text
 	}
-	if override.HasPageField {
+	if override.HasPageFieldSet {
+		base.HasPageField = override.HasPageField
+		base.HasPageFieldSet = true
+	} else if override.HasPageField {
 		base.HasPageField = true
 	}
-	if override.HasNumPages {
+	if override.HasNumPagesSet {
+		base.HasNumPages = override.HasNumPages
+		base.HasNumPagesSet = true
+	} else if override.HasNumPages {
 		base.HasNumPages = true
 	}
-	if override.HasDoubleLine {
+	if override.HasDoubleLineSet {
+		base.HasDoubleLine = override.HasDoubleLine
+		base.HasDoubleLineSet = true
+	} else if override.HasDoubleLine {
 		base.HasDoubleLine = true
+	}
+	if override.HasUnderlineSet {
+		base.HasUnderline = override.HasUnderline
+		base.HasUnderlineSet = true
+	} else if override.HasUnderline {
+		base.HasUnderline = true
 	}
 	if override.FontEastAsia != "" {
 		base.FontEastAsia = override.FontEastAsia
+	}
+	if override.FontAscii != "" {
+		base.FontAscii = override.FontAscii
 	}
 	if override.FontSizeHalfPt != "" {
 		base.FontSizeHalfPt = override.FontSizeHalfPt

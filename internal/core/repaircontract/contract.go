@@ -53,6 +53,15 @@ type ValidationIssue struct {
 	Message string `json:"message"`
 }
 
+// AuthorizedTextRewrite 记录严格依据模板规则执行的标题/题注编号规范化、双字标题空格或跨页续表题注重写账本。
+// 内容保全验证器仅在核验前后的核心学术词汇未被删改后放行登记项。
+type AuthorizedTextRewrite struct {
+	Before     string `json:"before"`
+	After      string `json:"after"`
+	Reason     string `json:"reason"`
+	IsInserted bool   `json:"is_inserted,omitempty"`
+}
+
 func Build(rules templatecontract.RuleSet, ast paperast.Snapshot) Contract {
 	contract := Contract{
 		Version:       Version,
@@ -151,7 +160,48 @@ func (contract Contract) Blocks(action string) bool {
 }
 
 func ValidateVisibleContentPreserved(before, after paperast.Snapshot) []ValidationIssue {
-	return validateVisibleContentPreserved(before, after, nil)
+	return validateVisibleContentPreserved(before, after, nil, nil)
+}
+
+// ValidateVisibleContentPreservedWithAuthorizedRewrites 在保持严苛防删改门禁的同时，
+// 放行经模板规则授权且学术核心词 100% 守恒的编号/双字标题间隔/正文图表引用与续表题注变更。
+func ValidateVisibleContentPreservedWithAuthorizedRewrites(before, after paperast.Snapshot, rewrites []AuthorizedTextRewrite) []ValidationIssue {
+	rewritePairs := map[string]int{}
+	allowedInserts := map[string]int{}
+	for _, r := range rewrites {
+		b := strings.TrimSpace(r.Before)
+		a := strings.TrimSpace(r.After)
+		if r.IsInserted && a != "" && (strings.HasPrefix(a, "续表") || strings.Contains(a, "（续）") || strings.Contains(a, "(续)")) {
+			allowedInserts[a]++
+			continue
+		}
+		if b != "" && a != "" && b != a && isAcademicCorePreserved(b, a) {
+			rewritePairs[b+"\x00"+a]++
+		}
+	}
+	return validateVisibleContentPreserved(before, after, allowedInserts, rewritePairs)
+}
+
+var (
+	authHeadingPrefixStrip = regexp.MustCompile(`^(?:第\s*[0-9一二三四五六七八九十百]+\s*章|[0-9]+(?:\.[0-9]+)*|[一二三四五六七八九十]+[、.．\s])\s*`)
+	authCaptionRefNorm     = regexp.MustCompile(`([图表])\s*(\d+)\s*[-.．—–]\s*(\d+)`)
+)
+
+func isAcademicCorePreserved(before, after string) bool {
+	// 1. 双字居中大标题空格变化（如“摘要” <-> “摘  要”）
+	if strings.Join(strings.Fields(before), "") == strings.Join(strings.Fields(after), "") {
+		return true
+	}
+	// 2. 图表编号与正文图表引用分隔符规范化（如“图3-1” <-> “图3.1”、“如表 2-1 所列” <-> “如表2.1所列”）
+	normCapBefore := strings.Join(strings.Fields(authCaptionRefNorm.ReplaceAllString(before, "${1}${2}.${3}")), "")
+	normCapAfter := strings.Join(strings.Fields(authCaptionRefNorm.ReplaceAllString(after, "${1}${2}.${3}")), "")
+	if normCapBefore == normCapAfter {
+		return true
+	}
+	// 3. 章节标题编号前缀规范化（如“第一章 绪论” <-> “1 绪论”），核心标题词必须逐字一致
+	coreB := strings.TrimSpace(authHeadingPrefixStrip.ReplaceAllString(before, ""))
+	coreA := strings.TrimSpace(authHeadingPrefixStrip.ReplaceAllString(after, ""))
+	return coreB != "" && coreB == coreA
 }
 
 // ValidateVisibleContentPreservedWithTemplate permits only visible paragraphs
@@ -162,10 +212,10 @@ func ValidateVisibleContentPreservedWithTemplate(before, after, template paperas
 	for _, text := range visibleNodeTexts(template.Nodes) {
 		allowed[text]++
 	}
-	return validateVisibleContentPreserved(before, after, allowed)
+	return validateVisibleContentPreserved(before, after, allowed, nil)
 }
 
-func validateVisibleContentPreserved(before, after paperast.Snapshot, allowedInsertions map[string]int) []ValidationIssue {
+func validateVisibleContentPreserved(before, after paperast.Snapshot, allowedInsertions map[string]int, authorizedPairs map[string]int) []ValidationIssue {
 	expected := visibleNodeTexts(before.Nodes)
 	actual := visibleNodeTexts(after.Nodes)
 	position := 0
@@ -176,6 +226,15 @@ func validateVisibleContentPreserved(before, after paperast.Snapshot, allowedIns
 		var spaced []string
 		for position < len(actual) {
 			item := actual[position]
+			if combined == "" && authorizedPairs != nil {
+				pairKey := text + "\x00" + item
+				if authorizedPairs[pairKey] > 0 {
+					authorizedPairs[pairKey]--
+					found = true
+					position++
+					break
+				}
+			}
 			nextCombined := combined + item
 			nextSpaced := append(append([]string(nil), spaced...), item)
 			combinedWithSpace := strings.Join(nextSpaced, " ")

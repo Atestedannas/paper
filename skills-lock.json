@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "skills": {
+    "go-code-review": {
+      "source": "cxuu/golang-skills",
+      "sourceType": "github",
+      "skillPath": "skills/go-code-review/SKILL.md",
+      "computedHash": "4e4b10c43ced438befc713e229706a1626c16124e26bed64f97da7faa7e9d438"
+    },
+    "go-concurrency": {
+      "source": "cxuu/golang-skills",
+      "sourceType": "github",
+      "skillPath": "skills/go-concurrency/SKILL.md",
+      "computedHash": "5c34c31d44e49f9d12452c09678c0200eed4af3593cd5e38871b38730ba9922b"
+    },
+    "go-context": {
+      "source": "cxuu/golang-skills",
+      "sourceType": "github",
+      "skillPath": "skills/go-context/SKILL.md",
+      "computedHash": "d1e2a456bc18ce80a1fd11c32b746f85c6dbb02fa440b8493f395bcfcdcc9d0b"
+    },
+    "go-error-handling": {
+      "source": "cxuu/golang-skills",
+      "sourceType": "github",
+      "skillPath": "skills/go-error-handling/SKILL.md",
+      "computedHash": "4e9cbbe409b58fe8a0e8969261900cc8908f54587240245d41346c0aa2fdf13b"
+    },
+    "go-interfaces": {
+      "source": "cxuu/golang-skills",
+      "sourceType": "github",
+      "skillPath": "skills/go-interfaces/SKILL.md",
+      "computedHash": "1661cae3b3b79dc11b070aa82025148106c33d8a4f642dff5f51ad9a66438f67"
+    },
+    "go-linting": {
+      "source": "cxuu/golang-skills",
+      "sourceType": "github",
+      "skillPath": "skills/go-linting/SKILL.md",
+      "computedHash": "be797b68af19cb9cb5c987d4427437d0695e47491d5ef61014086e2bf755ccbe"
+    },
+    "go-logging": {
+      "source": "cxuu/golang-skills",
+      "sourceType": "github",
+      "skillPath": "skills/go-logging/SKILL.md",
+      "computedHash": "7510a60a4b07a23c3adc9af2a3aa097aec4e72d71e8484410df0c86c3b7293c2"
+    },
+    "go-performance": {
+      "source": "cxuu/golang-skills",
+      "sourceType": "github",
+      "skillPath": "skills/go-performance/SKILL.md",
+      "computedHash": "6c679870c30d7717112461cbbb22467bc1aa87f9a8fe3881dac2baeca9d46c52"
+    },
+    "go-testing": {
+      "source": "cxuu/golang-skills",
+      "sourceType": "github",
+      "skillPath": "skills/go-testing/SKILL.md",
+      "computedHash": "2c443149efca648e34b079f8062975cb52da81e9aac61015afa3de2baac2b34a"
+    }
+  }
+}

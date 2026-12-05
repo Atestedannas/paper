@@ -46,13 +46,14 @@ func (m *Mapper) Map(template *templatecompile.CompiledTemplatePackage, paper *p
 		}
 
 		if block.SlotType == "repeatable" {
+			sourceCursor := 0
 			for i, payload := range payloads {
 				binding := Binding{
 					BlockID:   block.BlockID,
 					BlockKind: block.Kind,
 					Payload:   payload,
 				}
-				populatePayloadMetadata(&binding, paper)
+				sourceCursor = populatePayloadMetadataFromCursor(&binding, paper, sourceCursor)
 				result.Bindings = append(result.Bindings, binding)
 				if i > 0 {
 					result.GeneratedBlocks = append(result.GeneratedBlocks, block.BlockID)
@@ -80,19 +81,38 @@ func (m *Mapper) Map(template *templatecompile.CompiledTemplatePackage, paper *p
 }
 
 func populatePayloadMetadata(binding *Binding, paper *paperparse.ParsedPaper) {
+	populatePayloadMetadataFromCursor(binding, paper, 0)
+}
+
+func populatePayloadMetadataFromCursor(binding *Binding, paper *paperparse.ParsedPaper, start int) int {
 	if binding == nil || paper == nil || binding.BlockKind != "content_blocks" {
-		return
+		return start
 	}
-	for index, block := range paper.ContentBlocks {
-		if (block.XML != "" && strings.TrimSpace(block.XML) == strings.TrimSpace(binding.Payload)) ||
-			(block.XML == "" && strings.TrimSpace(block.Text) == strings.TrimSpace(binding.Payload)) {
+	trimmed := strings.TrimSpace(binding.Payload)
+	for index := start; index < len(paper.ContentBlocks); index++ {
+		block := paper.ContentBlocks[index]
+		if (block.XML != "" && strings.TrimSpace(block.XML) == trimmed) ||
+			(block.Text != "" && strings.TrimSpace(block.Text) == trimmed) {
 			binding.PayloadKind = block.Kind
 			binding.PayloadXML = strings.TrimSpace(block.XML)
 			binding.Level = block.Level
 			binding.SourceIndex = index
-			return
+			return index + 1
 		}
 	}
+	// 如果顺序光标后没找到，再从头兜底匹配一次
+	for index := 0; index < start && index < len(paper.ContentBlocks); index++ {
+		block := paper.ContentBlocks[index]
+		if (block.XML != "" && strings.TrimSpace(block.XML) == trimmed) ||
+			(block.Text != "" && strings.TrimSpace(block.Text) == trimmed) {
+			binding.PayloadKind = block.Kind
+			binding.PayloadXML = strings.TrimSpace(block.XML)
+			binding.Level = block.Level
+			binding.SourceIndex = index
+			return start
+		}
+	}
+	return start
 }
 
 func appendBackMatterFallbackBindings(result *MappingResult, paper *paperparse.ParsedPaper) {
@@ -238,7 +258,11 @@ func payloadsForBlock(block templatecompile.TemplateBlock, paper *paperparse.Par
 				if isReferenceHeading(block.Text) {
 					break
 				}
-				if isBackMatterBlock(block) || isCoverFieldFragment(block.Text, paper.CoverFields) {
+				rawXML := strings.TrimSpace(block.XML)
+				hasLossless := rawXML != "" && (strings.Contains(rawXML, "<w:drawing") || strings.Contains(rawXML, "<w:pict") ||
+					strings.Contains(rawXML, "<mc:AlternateContent") || strings.Contains(rawXML, "<m:oMath") ||
+					strings.Contains(rawXML, "<w:fldChar") || strings.Contains(rawXML, "<w:instrText"))
+				if isBackMatterBlock(block) || (!hasLossless && isCoverFieldFragment(block.Text, paper.CoverFields)) {
 					continue
 				}
 				if block.Kind == "table" && strings.TrimSpace(block.XML) != "" {
@@ -247,6 +271,14 @@ func payloadsForBlock(block templatecompile.TemplateBlock, paper *paperparse.Par
 				}
 				if payload := strings.TrimSpace(block.Text); payload != "" {
 					payloads = append(payloads, payload)
+					continue
+				}
+				// 纯图片、纯公式、动态域等无纯文本但有完整 XML 的正文块必须保留而非丢弃
+				if rawXML := strings.TrimSpace(block.XML); rawXML != "" &&
+					(strings.Contains(rawXML, "<w:drawing") || strings.Contains(rawXML, "<w:pict") ||
+						strings.Contains(rawXML, "<m:oMath") || strings.Contains(rawXML, "<w:fldChar") ||
+						strings.Contains(rawXML, "<w:instrText")) {
+					payloads = append(payloads, rawXML)
 				}
 			}
 		case "references":

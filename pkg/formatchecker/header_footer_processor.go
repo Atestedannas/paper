@@ -8,6 +8,7 @@ import (
 
 	"gitee.com/greatmusicians/unioffice/document"
 	"gitee.com/greatmusicians/unioffice/measurement"
+	"gitee.com/greatmusicians/unioffice/schema/soo/wml"
 )
 
 type HeaderFooterProcessor struct {
@@ -51,77 +52,77 @@ func (p *HeaderFooterProcessor) applyPageSetup(doc *document.Document) error {
 		headerTwips := uint64(headerDist * 20)
 		footerTwips := uint64(footerDist * 20)
 
-		if pgMar.HeaderAttr.ST_UnsignedDecimalNumber != nil {
-			headerVal := headerTwips
-			pgMar.HeaderAttr.ST_UnsignedDecimalNumber = &headerVal
-		}
+		// 修复：无论原值是否存在，都强制设置为模板要求的值
+		headerVal := headerTwips
+		pgMar.HeaderAttr.ST_UnsignedDecimalNumber = &headerVal
 
-		if pgMar.FooterAttr.ST_UnsignedDecimalNumber != nil {
-			footerVal := footerTwips
-			pgMar.FooterAttr.ST_UnsignedDecimalNumber = &footerVal
-		}
+		footerVal := footerTwips
+		pgMar.FooterAttr.ST_UnsignedDecimalNumber = &footerVal
 	}
 
 	return nil
 }
 
 func (p *HeaderFooterProcessor) applyHeaders(doc *document.Document) error {
-	paragraphs := doc.Paragraphs()
-	structure := p.analyzeDocumentStructure(paragraphs)
-
-	for i, para := range paragraphs {
-		text := p.extractParagraphText(para)
-		isMainBodyPage := p.isMainBodyPage(text, i, structure)
-
-		if !p.config.MainBodyHeader.Enable {
-			continue
-		}
-
-		if isMainBodyPage {
-			if err := p.setHeaderForParagraph(para, i); err != nil {
-				continue
-			}
-		}
-	}
-
+	// 统一应用页眉到整个文档，而非逐段处理
+	section := doc.BodySection()
+	
+	// 创建页眉
+	hdr := doc.AddHeader()
+	p.buildHeaderParagraph(hdr, p.config.MainBodyHeader.LeftPage)
+	section.SetHeader(hdr, wml.ST_HdrFtrDefault)
+	
 	return nil
 }
 
-func (p *HeaderFooterProcessor) setHeaderForParagraph(para document.Paragraph, paragraphIndex int) error {
-	xPara := para.X()
-	if xPara == nil || xPara.PPr == nil || xPara.PPr.SectPr == nil {
-		return nil
+// buildHeaderParagraph 构建页眉段落，应用字体、字号、下划线和对齐方式
+func (p *HeaderFooterProcessor) buildHeaderParagraph(hdr document.Header, text string) {
+	hdr.Clear()
+	para := hdr.AddParagraph()
+	
+	// 设置对齐方式（默认分散对齐，匹配模板）
+	para.Properties().SetAlignment(wml.ST_JcBoth)
+	
+	// 添加文本run
+	run := para.AddRun()
+	run.AddText(text)
+	
+	// 设置字体：默认宋体
+	fontName := p.config.FontName
+	if fontName == "" {
+		fontName = "宋体"
 	}
-
-	content := p.getHeaderContent(paragraphIndex)
-	if content == "" {
-		return nil
+	
+	// 设置字号：五号 = 10.5pt = 21 half-pt
+	fontSize := p.parseFontSize(p.config.FontSize)
+	
+	rPr := run.X().RPr
+	if rPr == nil {
+		rPr = wml.NewCT_RPr()
+		run.X().RPr = rPr
 	}
-
-	_ = content
-	_ = xPara
-
-	return nil
+	
+	// 设置字体
+	rPr.RFonts = wml.NewCT_Fonts()
+	rPr.RFonts.EastAsiaAttr = &fontName
+	rPr.RFonts.AsciiAttr = &fontName
+	rPr.RFonts.HAnsiAttr = &fontName
+	
+	// 设置字号（半磅为单位）
+	halfPt := uint64(fontSize)
+	rPr.Sz = wml.NewCT_HpsMeasure()
+	rPr.Sz.ValAttr.ST_UnsignedDecimalNumber = &halfPt
+	rPr.SzCs = wml.NewCT_HpsMeasure()
+	rPr.SzCs.ValAttr.ST_UnsignedDecimalNumber = &halfPt
+	
+	// 设置下划线
+	if p.config.Underline {
+		rPr.U = wml.NewCT_Underline()
+		rPr.U.ValAttr = wml.ST_UnderlineSingle
+	}
 }
 
-func (p *HeaderFooterProcessor) getHeaderContent(paragraphIndex int) string {
-	switch p.config.PrintMode {
-	case PrintModeSingleSided:
-		if p.config.MainBodyHeader.RightPage != "" {
-			return fmt.Sprintf("%s\t%s", p.config.MainBodyHeader.LeftPage, p.config.MainBodyHeader.RightPage)
-		}
-		return p.config.MainBodyHeader.LeftPage
 
-	case PrintModeDoubleSided:
-		if paragraphIndex%2 == 0 {
-			return p.config.MainBodyHeader.LeftPage
-		}
-		return p.config.MainBodyHeader.RightPage
-
-	default:
-		return p.config.MainBodyHeader.LeftPage
-	}
-}
 
 func (p *HeaderFooterProcessor) applyFooters(doc *document.Document) error {
 	return nil

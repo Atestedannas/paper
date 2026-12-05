@@ -1,0 +1,10 @@
+[Unit]
+Description=Pull, test, build and deploy Paper
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/lib/paper-update/paper-auto-update.sh
+TimeoutStartSec=60min
+UMask=0077

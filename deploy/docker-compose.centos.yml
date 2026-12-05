@@ -1,0 +1,28 @@
+# CentOS 宿主机 Docker Compose 生产部署配置示例（所有敏感凭据均通过宿主机 .env 注入，零硬编码）
+services:
+  paper-backend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.centos-libreoffice
+    container_name: paper-backend
+    restart: unless-stopped
+    ports:
+      - "8002:8002"
+    environment:
+      APP_ENV: production
+      SERVER_PORT: "8002"
+      DB_HOST: "${DB_HOST:-postgres}"
+      DB_PORT: "${DB_PORT:-5432}"
+      DB_USER: "${DB_USER:?DB_USER is required}"
+      DB_PASSWORD: "${DB_PASSWORD:?DB_PASSWORD is required}"
+      DB_NAME: "${DB_NAME:-paper_checker}"
+      JWT_SECRET: "${JWT_SECRET:?JWT_SECRET is required}"
+      # 开启无头 LibreOffice 只读 PDF 书签页码观测 + Go 无损回填原生 TOC 域缓存（绝不让 LibreOffice 重写 DOCX）
+      LIBREOFFICE_BIN: "/usr/bin/soffice"
+      PDF_TEXT_PYTHON: "/usr/bin/python3"
+      LOCAL_TOC_REFRESH_ENABLED: "true"
+      LOCAL_TOC_BOOKMARK_PDF_ENABLED: "true"
+    volumes:
+      - ../uploads:/app/uploads
+      # 将宿收集的标准中英文字体（simsun.ttc、simhei.ttf、simkai.ttf、simfang.ttf、times.ttf）挂载至此以获得与 Word 一致的行高分页
+      - /opt/paper-fonts:/usr/share/fonts/chinese:ro

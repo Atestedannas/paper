@@ -1,0 +1,3976 @@
+{
+  "version": "engineering-v2",
+  "annotation_status": "engineering_authored_not_human_reviewed",
+  "cases": [
+    {
+      "id": "body-bold-instructions-and-local-emphasis",
+      "template": "body-template.xml",
+      "styles": "normal.xml",
+      "input": "body-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        },
+        {
+          "id": "B003",
+          "role": "body",
+          "apply": false
+        },
+        {
+          "id": "B004",
+          "role": "body",
+          "apply": false
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        }
+      ],
+      "preserve_paragraphs": [
+        "B003",
+        "B004"
+      ]
+    },
+    {
+      "id": "reference-direct",
+      "template": "reference-direct-template.xml",
+      "styles": "reference-direct-styles.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "340",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "340"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "reference-style-inheritance",
+      "template": "reference-style-inheritance-template.xml",
+      "styles": "reference-style-inheritance-styles.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "300",
+          "LineRule": "atLeast"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "300"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "atLeast"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "reference-document-default",
+      "template": "reference-document-default-template.xml",
+      "styles": "reference-document-default-styles.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "360",
+          "LineRule": "auto"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "360"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "auto"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "reference-replacement-double",
+      "template": "reference-replacement-double-template.xml",
+      "styles": "reference-replacement-double-styles.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "480",
+          "LineRule": "auto"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "480"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "auto"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "reference-conflict-partial-repair",
+      "template": "reference-conflict-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": false
+        }
+      ],
+      "rules": {
+        "references": {
+          "FontSizeHalfPt": "21",
+          "Line": "",
+          "LineRule": "",
+          "blocked.Line": "true",
+          "blocked.LineRule": "true"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        }
+      ],
+      "protected_output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "999"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "abstract-title-content-separation",
+      "template": "abstract-template.xml",
+      "styles": "normal.xml",
+      "input": "abstract-input.xml",
+      "nodes": [
+        {
+          "id": "B201",
+          "role": "abstract_title"
+        },
+        {
+          "id": "B202",
+          "role": "abstract_body",
+          "apply": true
+        },
+        {
+          "id": "B203",
+          "role": "abstract_en"
+        },
+        {
+          "id": "B204",
+          "role": "abstract_en_body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "abstract_body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "24"
+        },
+        "abstract_en_body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B202",
+          "role": "abstract_body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B202",
+          "role": "abstract_body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        },
+        {
+          "id": "B204",
+          "role": "abstract_en_body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B204",
+          "role": "abstract_en_body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "heading-hierarchy-and-prose",
+      "template": "body-template.xml",
+      "styles": "normal.xml",
+      "input": "heading-input.xml",
+      "nodes": [
+        {
+          "id": "B301",
+          "role": "heading_1"
+        },
+        {
+          "id": "B302",
+          "role": "heading_2"
+        },
+        {
+          "id": "B303",
+          "role": "unknown",
+          "apply": false
+        },
+        {
+          "id": "B304",
+          "role": "body",
+          "apply": true
+        },
+        {
+          "id": "B305",
+          "role": "heading_1"
+        }
+      ],
+      "rules": {},
+      "output": [],
+      "preserve_paragraphs": [
+        "B303"
+      ]
+    },
+    {
+      "id": "inherited-heading-and-numeric-prose",
+      "template": "body-template.xml",
+      "styles": "normal.xml",
+      "input": "role-evidence-input.xml",
+      "input_styles": "role-evidence-styles.xml",
+      "nodes": [
+        {
+          "id": "B401",
+          "role": "heading_1",
+          "apply": true
+        },
+        {
+          "id": "B402",
+          "role": "body",
+          "apply": true
+        },
+        {
+          "id": "B403",
+          "role": "body",
+          "apply": true
+        },
+        {
+          "id": "B404",
+          "role": "heading_2"
+        },
+        {
+          "id": "B405",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {},
+      "output": [
+        {
+          "id": "B401",
+          "role": "heading_1",
+          "path": "pPr/outlineLvl/@val",
+          "want": "0"
+        },
+        {
+          "id": "B402",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B403",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B405",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-01-song-tnr-24-wrong-bold",
+      "template": "gen-body-01-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-01-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-02-song-tnr-24-wrong-eastasia",
+      "template": "gen-body-02-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-02-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-03-song-tnr-24-wrong-ascii",
+      "template": "gen-body-03-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-03-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-04-song-tnr-24-wrong-size",
+      "template": "gen-body-04-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-04-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-05-song-tnr-24-wrong-all",
+      "template": "gen-body-05-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-05-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-06-song-tnr-24-bare-run",
+      "template": "gen-body-06-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-06-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-07-hei-tnr-28-wrong-bold",
+      "template": "gen-body-07-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-07-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "黑体",
+          "FontSizeHalfPt": "28"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "黑体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "28"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-08-hei-tnr-28-wrong-eastasia",
+      "template": "gen-body-08-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-08-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "黑体",
+          "FontSizeHalfPt": "28"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "黑体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "28"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-09-hei-tnr-28-wrong-ascii",
+      "template": "gen-body-09-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-09-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "黑体",
+          "FontSizeHalfPt": "28"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "黑体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "28"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-10-hei-tnr-28-wrong-size",
+      "template": "gen-body-10-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-10-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "黑体",
+          "FontSizeHalfPt": "28"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "黑体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "28"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-11-hei-tnr-28-wrong-all",
+      "template": "gen-body-11-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-11-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "黑体",
+          "FontSizeHalfPt": "28"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "黑体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "28"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-12-hei-tnr-28-bare-run",
+      "template": "gen-body-12-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-12-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "黑体",
+          "FontSizeHalfPt": "28"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "黑体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "28"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-13-kai-tnr-21-wrong-bold",
+      "template": "gen-body-13-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-13-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "楷体_GB2312",
+          "FontSizeHalfPt": "21"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "楷体_GB2312"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-14-kai-tnr-21-wrong-eastasia",
+      "template": "gen-body-14-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-14-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "楷体_GB2312",
+          "FontSizeHalfPt": "21"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "楷体_GB2312"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-15-kai-tnr-21-wrong-ascii",
+      "template": "gen-body-15-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-15-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "楷体_GB2312",
+          "FontSizeHalfPt": "21"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "楷体_GB2312"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-16-kai-tnr-21-wrong-size",
+      "template": "gen-body-16-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-16-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "楷体_GB2312",
+          "FontSizeHalfPt": "21"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "楷体_GB2312"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-17-kai-tnr-21-wrong-all",
+      "template": "gen-body-17-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-17-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "楷体_GB2312",
+          "FontSizeHalfPt": "21"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "楷体_GB2312"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-18-kai-tnr-21-bare-run",
+      "template": "gen-body-18-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-18-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "楷体_GB2312",
+          "FontSizeHalfPt": "21"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "楷体_GB2312"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-19-fangsong-tnr-32-wrong-bold",
+      "template": "gen-body-19-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-19-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "仿宋",
+          "FontSizeHalfPt": "32"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "仿宋"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "32"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-20-fangsong-tnr-32-wrong-eastasia",
+      "template": "gen-body-20-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-20-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "仿宋",
+          "FontSizeHalfPt": "32"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "仿宋"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "32"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-21-fangsong-tnr-32-wrong-ascii",
+      "template": "gen-body-21-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-21-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "仿宋",
+          "FontSizeHalfPt": "32"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "仿宋"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "32"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-22-fangsong-tnr-32-wrong-size",
+      "template": "gen-body-22-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-22-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "仿宋",
+          "FontSizeHalfPt": "32"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "仿宋"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "32"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-23-fangsong-tnr-32-wrong-all",
+      "template": "gen-body-23-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-23-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "仿宋",
+          "FontSizeHalfPt": "32"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "仿宋"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "32"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-24-fangsong-tnr-32-bare-run",
+      "template": "gen-body-24-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-24-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Times New Roman",
+          "FontEastAsia": "仿宋",
+          "FontSizeHalfPt": "32"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "仿宋"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Times New Roman"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "32"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-25-song-arial-24-wrong-bold",
+      "template": "gen-body-25-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-25-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Arial",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Arial"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-26-song-arial-24-wrong-eastasia",
+      "template": "gen-body-26-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-26-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Arial",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Arial"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-27-song-arial-24-wrong-ascii",
+      "template": "gen-body-27-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-27-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Arial",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Arial"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-28-song-arial-24-wrong-size",
+      "template": "gen-body-28-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-28-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Arial",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Arial"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-29-song-arial-24-wrong-all",
+      "template": "gen-body-29-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-29-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Arial",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Arial"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-30-song-arial-24-bare-run",
+      "template": "gen-body-30-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-30-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Arial",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "24"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Arial"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "24"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-31-song-cambria-30-wrong-bold",
+      "template": "gen-body-31-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-31-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Cambria",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "30"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Cambria"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "30"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-32-song-cambria-30-wrong-eastasia",
+      "template": "gen-body-32-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-32-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Cambria",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "30"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Cambria"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "30"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-33-song-cambria-30-wrong-ascii",
+      "template": "gen-body-33-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-33-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Cambria",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "30"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Cambria"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "30"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-34-song-cambria-30-wrong-size",
+      "template": "gen-body-34-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-34-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Cambria",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "30"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Cambria"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "30"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-35-song-cambria-30-wrong-all",
+      "template": "gen-body-35-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-35-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Cambria",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "30"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Cambria"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "30"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-body-36-song-cambria-30-bare-run",
+      "template": "gen-body-36-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-body-36-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "body": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontASCII": "Cambria",
+          "FontEastAsia": "宋体",
+          "FontSizeHalfPt": "30"
+        }
+      },
+      "output": [
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@eastAsia",
+          "want": "宋体"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/rFonts/@ascii",
+          "want": "Cambria"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/sz/@val",
+          "want": "30"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-01-exact-240",
+      "template": "gen-ref-01-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "240",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "240"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-02-exact-260",
+      "template": "gen-ref-02-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "260",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "260"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-03-exact-280",
+      "template": "gen-ref-03-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "280",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "280"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-04-exact-300",
+      "template": "gen-ref-04-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "300",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "300"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-05-exact-320",
+      "template": "gen-ref-05-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "320",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "320"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-06-exact-340",
+      "template": "gen-ref-06-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "340",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "340"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-07-exact-360",
+      "template": "gen-ref-07-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "360",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "360"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-08-exact-380",
+      "template": "gen-ref-08-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "380",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "380"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-09-exact-400",
+      "template": "gen-ref-09-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "400",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "400"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-10-exact-420",
+      "template": "gen-ref-10-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "420",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "420"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-11-exact-440",
+      "template": "gen-ref-11-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "440",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "440"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-12-exact-460",
+      "template": "gen-ref-12-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "460",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "460"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-13-exact-480",
+      "template": "gen-ref-13-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "480",
+          "LineRule": "exact"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "480"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "exact"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-14-auto-240",
+      "template": "gen-ref-14-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "240",
+          "LineRule": "auto"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "240"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "auto"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-15-auto-300",
+      "template": "gen-ref-15-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "300",
+          "LineRule": "auto"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "300"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "auto"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-16-auto-360",
+      "template": "gen-ref-16-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "360",
+          "LineRule": "auto"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "360"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "auto"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-17-auto-420",
+      "template": "gen-ref-17-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "420",
+          "LineRule": "auto"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "420"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "auto"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-18-auto-480",
+      "template": "gen-ref-18-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "480",
+          "LineRule": "auto"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "480"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "auto"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-19-auto-540",
+      "template": "gen-ref-19-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "540",
+          "LineRule": "auto"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "540"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "auto"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-20-auto-600",
+      "template": "gen-ref-20-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "600",
+          "LineRule": "auto"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "600"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "auto"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-21-auto-660",
+      "template": "gen-ref-21-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "660",
+          "LineRule": "auto"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "660"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "auto"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-22-auto-720",
+      "template": "gen-ref-22-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "720",
+          "LineRule": "auto"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "720"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "auto"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-23-atLeast-240",
+      "template": "gen-ref-23-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "240",
+          "LineRule": "atLeast"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "240"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "atLeast"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-24-atLeast-280",
+      "template": "gen-ref-24-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "280",
+          "LineRule": "atLeast"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "280"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "atLeast"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-25-atLeast-320",
+      "template": "gen-ref-25-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "320",
+          "LineRule": "atLeast"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "320"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "atLeast"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-26-atLeast-360",
+      "template": "gen-ref-26-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "360",
+          "LineRule": "atLeast"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "360"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "atLeast"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-27-atLeast-400",
+      "template": "gen-ref-27-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "400",
+          "LineRule": "atLeast"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "400"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "atLeast"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-28-atLeast-440",
+      "template": "gen-ref-28-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "440",
+          "LineRule": "atLeast"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "440"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "atLeast"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-ref-29-atLeast-480",
+      "template": "gen-ref-29-template.xml",
+      "styles": "normal.xml",
+      "input": "references-input.xml",
+      "nodes": [
+        {
+          "id": "B101",
+          "role": "references_title"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "apply": true
+        }
+      ],
+      "rules": {
+        "references": {
+          "Bold": "false",
+          "BoldSet": "true",
+          "FontSizeHalfPt": "21",
+          "Line": "480",
+          "LineRule": "atLeast"
+        }
+      },
+      "output": [
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@line",
+          "want": "480"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "pPr/spacing/@lineRule",
+          "want": "atLeast"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/sz/@val",
+          "want": "21"
+        },
+        {
+          "id": "B102",
+          "role": "references",
+          "path": "r/rPr/b/@val",
+          "want": "false"
+        }
+      ],
+      "preserve_paragraphs": []
+    },
+    {
+      "id": "gen-protect-local-italic",
+      "template": "body-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-protect-local-italic-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": false
+        }
+      ],
+      "rules": {},
+      "output": [],
+      "preserve_paragraphs": [
+        "B002"
+      ]
+    },
+    {
+      "id": "gen-protect-local-font",
+      "template": "body-template.xml",
+      "styles": "normal.xml",
+      "input": "gen-protect-local-font-input.xml",
+      "nodes": [
+        {
+          "id": "B001",
+          "role": "heading_1"
+        },
+        {
+          "id": "B002",
+          "role": "body",
+          "apply": false
+        }
+      ],
+      "rules": {},
+      "output": [],
+      "preserve_paragraphs": [
+        "B002"
+      ]
+    }
+  ]
+}

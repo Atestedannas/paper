@@ -1,0 +1,10 @@
+{
+  "corpus_version": "engineering-v2",
+  "corpus_sha256": "cee3ef87e680e728210c86354066f175208b6c0d533a1e30761d68a2c5e32a7d",
+  "cases": 76,
+  "role_annotations": 162,
+  "rule_annotations": 360,
+  "repair_annotations": 288,
+  "protected_annotations": 473,
+  "decision_annotations": 83
+}

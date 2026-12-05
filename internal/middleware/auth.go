@@ -3,6 +3,7 @@ package middleware
 import (
 	"errors"
 	"github.com/paper-format-checker/backend/internal/utils"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -75,11 +76,24 @@ type JWTClaims struct {
 
 func effectiveUserRole(user *model.User) string {
 	for _, role := range user.Roles {
-		if role.Code == "super_admin" {
+		if strings.EqualFold(strings.TrimSpace(role.Code), "super_admin") {
 			return "super_admin"
 		}
 	}
+	for _, role := range user.Roles {
+		if strings.EqualFold(strings.TrimSpace(role.Code), "admin") && !service.IsAdminRole(user.Role) {
+			return "admin"
+		}
+	}
 	return user.Role
+}
+
+func abortUnauthorized(c *gin.Context, message string) {
+	if c != nil && c.Request != nil && c.Request.Body != nil && c.Request.ContentLength > 0 && c.Request.ContentLength <= 64*1024 {
+		_, _ = io.CopyN(io.Discard, c.Request.Body, c.Request.ContentLength)
+	}
+	utils.Unauthorized(c, message)
+	c.Abort()
 }
 
 // AuthMiddleware 认证中间件
@@ -91,16 +105,14 @@ func AuthMiddleware(config *config.Config, db *gorm.DB) gin.HandlerFunc {
 		// 获取Authorization头
 		authHeader := c.GetHeader("Authorization")
 		if authHeader == "" {
-			utils.Unauthorized(c, "缺少认证信息，请先登录")
-			c.Abort()
+			abortUnauthorized(c, "缺少认证信息，请先登录")
 			return
 		}
 
 		// 解析Bearer令牌
 		parts := strings.SplitN(authHeader, " ", 2)
 		if !(len(parts) == 2 && parts[0] == "Bearer") {
-			utils.Unauthorized(c, "认证格式无效")
-			c.Abort()
+			abortUnauthorized(c, "认证格式无效")
 			return
 		}
 
@@ -108,8 +120,7 @@ func AuthMiddleware(config *config.Config, db *gorm.DB) gin.HandlerFunc {
 
 		// 检查令牌是否在黑名单中
 		if tokenBlacklistService.IsTokenBlacklisted(tokenString) {
-			utils.Unauthorized(c, "登录已失效，请重新登录")
-			c.Abort()
+			abortUnauthorized(c, "登录已失效，请重新登录")
 			return
 		}
 
@@ -121,38 +132,33 @@ func AuthMiddleware(config *config.Config, db *gorm.DB) gin.HandlerFunc {
 				return nil, errors.New("unexpected signing method")
 			}
 			return []byte(config.JWT.Secret), nil
-		})
+		}, jwt.WithExpirationRequired())
 
 		if err != nil || !token.Valid {
-			utils.Unauthorized(c, "登录已过期，请重新登录")
-			c.Abort()
+			abortUnauthorized(c, "登录已过期，请重新登录")
 			return
 		}
 
 		// 检查令牌是否过期
-		if claims.ExpiresAt.Before(time.Now()) {
-			utils.Unauthorized(c, "登录已过期，请重新登录")
-			c.Abort()
+		if claims.ExpiresAt == nil || claims.ExpiresAt.Before(time.Now()) {
+			abortUnauthorized(c, "登录已过期，请重新登录")
 			return
 		}
 		if claims.IssuedAt == nil || tokenBlacklistService.AreUserAccessTokensRevoked(claims.UserID, claims.IssuedAt.Time) {
-			utils.Unauthorized(c, "登录已失效，请重新登录")
-			c.Abort()
+			abortUnauthorized(c, "登录已失效，请重新登录")
 			return
 		}
 
 		// 获取用户信息
 		user, err := userService.GetUserByID(claims.UserID)
 		if err != nil {
-			utils.Unauthorized(c, "用户不存在")
-			c.Abort()
+			abortUnauthorized(c, "用户不存在")
 			return
 		}
 
 		// 检查用户状态
 		if user.Status != "active" {
-			utils.Unauthorized(c, "账号已被禁用")
-			c.Abort()
+			abortUnauthorized(c, "账号已被禁用")
 			return
 		}
 
@@ -174,15 +180,17 @@ func GenerateToken(config *config.Config, userID uuid.UUID, username string) (st
 		expiry = 1 * time.Hour
 	}
 
+	now := time.Now()
 	// 设置JWT声明
 	claims := JWTClaims{
 		UserID:   userID,
 		Username: username,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(expiry)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ID:        uuid.NewString(),
+			ExpiresAt: jwt.NewNumericDate(now.Add(expiry)),
+			IssuedAt:  jwt.NewNumericDate(now),
 			Issuer:    "paper-format-checker",
-			NotBefore: jwt.NewNumericDate(time.Now()),
+			NotBefore: jwt.NewNumericDate(now),
 		},
 	}
 
@@ -206,16 +214,18 @@ func GenerateRefreshToken(config *config.Config, userID uuid.UUID) (string, time
 		expiry = 30 * 24 * time.Hour
 	}
 
-	expiresAt := time.Now().Add(expiry)
+	now := time.Now()
+	expiresAt := now.Add(expiry)
 
 	// 刷新令牌有效期更长
 	claims := JWTClaims{
 		UserID: userID,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.NewString(),
 			ExpiresAt: jwt.NewNumericDate(expiresAt),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			IssuedAt:  jwt.NewNumericDate(now),
 			Issuer:    "paper-format-checker-refresh",
-			NotBefore: jwt.NewNumericDate(time.Now()),
+			NotBefore: jwt.NewNumericDate(now),
 		},
 	}
 
@@ -319,7 +329,8 @@ func AdminMiddleware() gin.HandlerFunc {
 		}
 
 		role, exists := c.Get("role")
-		if !exists || (role != "admin" && role != "super_admin") {
+		roleStr, _ := role.(string)
+		if !exists || !service.IsAdminRole(roleStr) {
 			utils.ErrorResponse(c, 403, "权限不足", "需要管理员权限")
 			c.Abort()
 			return
@@ -333,7 +344,8 @@ func AdminMiddleware() gin.HandlerFunc {
 func AdminRBACMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		role, _ := c.Get("role")
-		if role == "super_admin" {
+		roleStr, _ := role.(string)
+		if strings.EqualFold(strings.TrimSpace(roleStr), "super_admin") {
 			c.Next()
 			return
 		}

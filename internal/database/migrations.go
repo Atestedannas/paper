@@ -354,7 +354,7 @@ func (m *Migration20250306AddDeletedAtToPapers) Up(tx *gorm.DB) error {
 	err := tx.Raw(`
 		SELECT EXISTS (
 			SELECT 1 FROM information_schema.columns 
-			WHERE table_name = 'papers' AND column_name = 'deleted_at'
+			WHERE table_schema = current_schema() AND table_name = 'papers' AND column_name = 'deleted_at'
 		)
 	`).Scan(&exists).Error
 	if err != nil {

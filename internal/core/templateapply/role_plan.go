@@ -244,6 +244,10 @@ func ValidateRoleFormatPlan(ctx context.Context, path string, profile *templatep
 	if err != nil {
 		return nil, err
 	}
+	inlineStyles, err := templateprofile.ResolveDocumentEffectiveStylesIncludingLabels(path)
+	if err != nil {
+		return nil, err
+	}
 	pkg, err := ooxmlpkg.Open(path)
 	if err != nil {
 		return nil, err
@@ -329,6 +333,11 @@ func ValidateRoleFormatPlan(ctx context.Context, path string, profile *templatep
 					if expected.Alignment == "end" {
 						expected.Alignment = "right"
 					}
+				}
+				if inlineIssues, handled := compareInlineLabelStyle(item, profile, paragraphs[actualIndex], expected, inlineStyles[actualIndex]); handled {
+					issues = append(issues, inlineIssues...)
+					// Character properties were checked per label/body span above.
+					expected = templateprofile.FormulaParagraphStyle(expected)
 				}
 				issues = append(issues, compareRoleStyle(item, expected, actual)...)
 			}

@@ -1,0 +1,4 @@
+<w:p w14:paraId="B001"><w:pPr></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>1 绪论</w:t></w:r></w:p>
+<w:p w14:paraId="B002"><w:pPr></w:pPr><w:r><w:rPr><w:b/><w:rFonts w:eastAsia="黑体"/><w:sz w:val="28"/></w:rPr><w:t>这段正文的整个文本错误加粗，需要按照模板恢复。</w:t></w:r></w:p>
+<w:p w14:paraId="B003"><w:r><w:rPr></w:rPr><w:t>这段正文包含局部</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>强调内容</w:t></w:r><w:r><w:rPr></w:rPr><w:t>，不能直接抹掉局部强调。</w:t></w:r></w:p>
+<w:p w14:paraId="B004"><w:pPr><w:pStyle w:val="Missing"/></w:pPr><w:r><w:rPr></w:rPr><w:t>这段文字引用了不存在的样式，应该保留以供复核。</w:t></w:r></w:p>

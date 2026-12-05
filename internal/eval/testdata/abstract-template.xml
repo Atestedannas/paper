@@ -1,0 +1,4 @@
+<w:p w14:paraId="A201"><w:pPr></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>摘 要</w:t></w:r></w:p>
+<w:p w14:paraId="A202"><w:pPr></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="宋体" w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr><w:t>这里是独立的中文摘要正文示例，摘要正文不能采用标题的加粗。</w:t></w:r></w:p>
+<w:p w14:paraId="A203"><w:pPr></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>Abstract</w:t></w:r></w:p>
+<w:p w14:paraId="A204"><w:pPr></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>This is the separate English abstract content for the template.</w:t></w:r></w:p>

@@ -822,6 +822,8 @@ func main() {
 	apiV2 := router.Group("/api/v2", middleware.AuthMiddleware(cfg, database.DB))
 	{
 		apiV2.POST("/templates/compile", paperWorkflowHandler.CompileTemplate)
+		apiV2.GET("/templates/:template_id/profile", paperWorkflowHandler.GetTemplateProfile)
+		apiV2.PUT("/templates/:template_id/profile/confirm", paperWorkflowHandler.ConfirmTemplateProfile)
 		apiV2.POST("/papers", paperWorkflowHandler.CreatePaperJob)
 		apiV2.POST("/jobs/:job_id/run", paperWorkflowHandler.RunJob)
 		apiV2.GET("/jobs/:job_id", paperWorkflowHandler.GetJob)

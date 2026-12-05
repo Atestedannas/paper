@@ -78,7 +78,7 @@ type CheckResult struct {
 	// 关联
 	Paper       Paper              `gorm:"foreignKey:PaperID" json:"paper,omitempty"`
 	User        User               `gorm:"foreignKey:UserID" json:"user,omitempty"`
-	Template    FormatTemplate     `gorm:"foreignKey:TemplateID" json:"template,omitempty"`
+	Template    FormatTemplate     `gorm:"belongsTo;foreignKey:TemplateID;references:ID" json:"template,omitempty"`
 	Corrections []FormatCorrection `gorm:"foreignKey:CheckResultID" json:"corrections,omitempty"`
 }
 

@@ -1,0 +1,738 @@
+package templateapply
+
+import (
+	"context"
+	"fmt"
+	"html"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/paper-format-checker/backend/internal/core/ooxmlpatch"
+	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
+	"github.com/paper-format-checker/backend/internal/core/templateprofile"
+)
+
+const (
+	defaultPageWidthTwips    = 11906
+	defaultLeftMarginTwips   = 1800
+	defaultRightMarginTwips  = 1800
+	minPrintableWidthTwips   = 2880
+	tableThreeLineTopSize    = 12 // 1.5pt fallback when template declares three-line in text only
+	tableThreeLineHeaderSize = 6  // 0.75pt
+	tableThreeLineBottomSize = 12 // 1.5pt
+	longCellProseRunesThresh = 36
+	overtallRowRunesThresh   = 220
+)
+
+var (
+	tblElementPattern      = regexp.MustCompile(`(?s)<w:tbl\b[^>]*>.*?</w:tbl>`)
+	tblPropertiesPattern   = regexp.MustCompile(`(?s)<w:tblPr\b[^>]*>.*?</w:tblPr>|<w:tblPr\b[^>]*/>`)
+	tblBordersBlockPattern = regexp.MustCompile(`(?s)<w:tblBorders\b[^>]*>.*?</w:tblBorders>|<w:tblBorders\b[^>]*/>`)
+	tblWidthPattern        = regexp.MustCompile(`<w:tblW\b([^>]*)/>`)
+	tblFloatPattern        = regexp.MustCompile(`(?s)<w:tblpPr\b[^>]*>.*?</w:tblpPr>|<w:tblpPr\b[^>]*/>|<w:tblOverlap\b[^>]*/>`)
+	tblJCElementPattern    = regexp.MustCompile(`<w:jc\b[^>]*/>`)
+	tblGridPattern         = regexp.MustCompile(`(?s)<w:tblGrid\b[^>]*>.*?</w:tblGrid>`)
+	tblGridColPattern      = regexp.MustCompile(`<w:gridCol\b([^>]*)/>`)
+	tblRowPattern          = regexp.MustCompile(`(?s)<w:tr\b[^>]*>.*?</w:tr>`)
+	tblRowPropsPattern     = regexp.MustCompile(`(?s)<w:trPr\b[^>]*>.*?</w:trPr>|<w:trPr\b[^>]*/>`)
+	tblCellPattern         = regexp.MustCompile(`(?s)<w:tc\b[^>]*>.*?</w:tc>`)
+	tblCellPropsPattern    = regexp.MustCompile(`(?s)<w:tcPr\b[^>]*>.*?</w:tcPr>|<w:tcPr\b[^>]*/>`)
+	tblCellWidthPattern    = regexp.MustCompile(`<w:tcW\b([^>]*)/>`)
+	tblCellBordersPattern  = regexp.MustCompile(`(?s)<w:tcBorders\b[^>]*>.*?</w:tcBorders>|<w:tcBorders\b[^>]*/>`)
+	tblGridSpanPattern     = regexp.MustCompile(`<w:gridSpan\b[^>]*\bw:val="(\d+)"[^>]*/>`)
+	tblParagraphPattern    = regexp.MustCompile(`(?s)<w:p\b[^>]*>.*?</w:p>`)
+	tblAttrWPattern        = regexp.MustCompile(`\bw:w="(\d+)"`)
+	tblAttrTypePattern     = regexp.MustCompile(`\bw:type="([^"]+)"`)
+	tblCaptionCheckPattern = regexp.MustCompile(`^\s*表\s*\d+(?:[-.．]\d+)?\b`)
+	figCaptionCheckPattern = regexp.MustCompile(`^\s*图\s*\d+(?:[-.．]\d+)?\b`)
+)
+
+// ApplyTableFormatting 按模板动态提取规范格式化文档中的表格与图表防断页关系：
+// 1. 表格四分类：保护封面/公式布局表、保护 1x1 代码框表（保留边框/底纹/缩进）、保护用例表长文本左对齐、常规数据表刷三线表；
+// 2. 三线表跨页拆分：表级 top/bottom + insideH=nil，仅表头行设 tcBorders(top+bottom)，数据行不写 bottom=nil 从而使跨页拆分处上一页底部自动封口底线、下一页自动重复表头与顶线；
+// 3. 防断头绑定：表题段自动注入 keepNext 绑定紧邻表格，单图段自动注入 keepNext 绑定下方图题。
+func ApplyTableFormatting(ctx context.Context, path string, profile *templateprofile.Profile) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if profile == nil {
+		return 0, nil
+	}
+	pkg, err := ooxmlpkg.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	content, ok := pkg.Get(documentTarget)
+	if !ok {
+		return 0, fmt.Errorf("missing %s", documentTarget)
+	}
+	updated, count := ApplyTableFormattingToDocumentXML(string(content), profile)
+	if count == 0 || updated == string(content) {
+		return 0, nil
+	}
+	if err := pkg.Set(documentTarget, []byte(updated)); err != nil {
+		return 0, err
+	}
+	if err := pkg.Write(path); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+// ApplyTableFormattingToDocumentXML 对 document.xml 中的所有业务表格及紧邻图表题注防断页执行格式化。
+func ApplyTableFormattingToDocumentXML(documentXML string, profile *templateprofile.Profile) (string, int) {
+	if profile == nil || strings.TrimSpace(documentXML) == "" {
+		return documentXML, 0
+	}
+	maxWidth := tablePrintableWidthTwips(profile.PageSetup)
+	threeLine := strings.EqualFold(strings.TrimSpace(profile.RulePack.TableStyle), "three-line")
+	borderSpec := resolveTemplateTableBordersSpec(profile.RulePack)
+	cellStyle, hasCellStyle := resolveTableCellParagraphStyle(profile)
+
+	count := 0
+	updated := tblElementPattern.ReplaceAllStringFunc(documentXML, func(tableXML string) string {
+		if isProtectedCoverOrFormulaTable(tableXML) {
+			return tableXML
+		}
+		if isCodeBoxTable(tableXML) {
+			// 1x1 代码框/算法框表：仅约束总宽不超出页面版心，100% 保护原有四周边框、底纹与代码缩进左对齐
+			fitted := fitCodeBoxTableWidthOnly(tableXML, maxWidth)
+			if fitted != tableXML {
+				count++
+			}
+			return fitted
+		}
+		next := normalizeSingleTableWithSpec(tableXML, maxWidth, threeLine, borderSpec, cellStyle, hasCellStyle)
+		if next != tableXML {
+			count++
+		}
+		return next
+	})
+
+	// 绑定表题(在表上)与图(在图题上)的 keepNext 属性，防止表题/图题跨页孤立
+	boundXML, boundCount := bindCaptionAndFigureKeepNext(updated)
+	return boundXML, count + boundCount
+}
+
+func resolveTemplateTableBordersSpec(rp templateprofile.RulePack) ooxmlpatch.TableBordersSpec {
+	spec := ooxmlpatch.TableBordersSpec{
+		TopSize:    tableThreeLineTopSize,
+		HeaderSize: tableThreeLineHeaderSize,
+		BottomSize: tableThreeLineBottomSize,
+	}
+	if rp.TableTopBorderEighthPt > 0 {
+		spec.TopSize = rp.TableTopBorderEighthPt
+	}
+	if rp.TableHeaderBorderEighthPt > 0 {
+		spec.HeaderSize = rp.TableHeaderBorderEighthPt
+	}
+	if rp.TableBottomBorderEighthPt > 0 {
+		spec.BottomSize = rp.TableBottomBorderEighthPt
+	}
+	return spec
+}
+
+func tablePrintableWidthTwips(page templateprofile.PageSetupRule) int {
+	pageWidth := parseTemplateProfileTwips(page.PageWidthTwips)
+	if pageWidth <= 0 {
+		pageWidth = defaultPageWidthTwips
+	}
+	left := parseTemplateProfileTwips(page.MarginLeftTwips)
+	if left <= 0 {
+		left = defaultLeftMarginTwips
+	}
+	right := parseTemplateProfileTwips(page.MarginRightTwips)
+	if right <= 0 {
+		right = defaultRightMarginTwips
+	}
+	available := pageWidth - left - right
+	if available < minPrintableWidthTwips {
+		return minPrintableWidthTwips
+	}
+	return available
+}
+
+func isProtectedCoverOrFormulaTable(tableXML string) bool {
+	if strings.Contains(tableXML, "<m:oMath") || strings.Contains(tableXML, "<m:oMathPara") {
+		return true
+	}
+	text := paragraphPlainText(tableXML)
+	matches := 0
+	for _, marker := range []string{"题目", "学院", "专业", "班级", "学号", "姓名", "指导教师"} {
+		if strings.Contains(text, marker) || strings.Contains(tableXML, ">"+marker+"<") {
+			matches++
+		}
+	}
+	return matches >= 2 || strings.Contains(text, "题目") || strings.Contains(tableXML, ">题目<")
+}
+
+// isCodeBoxTable 识别计算机/软件类论文常见的 1x1 代码框或单列带底纹算法框，避免将其刷成无竖线居中三线表。
+func isCodeBoxTable(tableXML string) bool {
+	rows := tblRowPattern.FindAllString(tableXML, -1)
+	if len(rows) == 0 {
+		return false
+	}
+	colsInFirst := len(tblCellPattern.FindAllString(rows[0], -1))
+	if colsInFirst != 1 {
+		return false
+	}
+	if len(rows) == 1 {
+		return true
+	}
+	lower := strings.ToLower(tableXML)
+	for _, codeFont := range []string{"consolas", "courier", "menlo", "monaco", "fira code"} {
+		if strings.Contains(lower, codeFont) {
+			return true
+		}
+	}
+	plain := paragraphPlainText(tableXML)
+	return strings.Contains(plain, "{") && strings.Contains(plain, "}") || strings.Contains(plain, "function ") || strings.Contains(plain, "public class") || strings.Contains(plain, "def ")
+}
+
+func fitCodeBoxTableWidthOnly(tableXML string, maxWidth int) string {
+	gridWidths := parseGridWidths(tableXML)
+	sum := 0
+	for _, w := range gridWidths {
+		sum += w
+	}
+	if sum <= maxWidth && sum > 0 {
+		return tableXML
+	}
+	next, _, _ := normalizeTablePropertiesAndGrid(tableXML, maxWidth)
+	return next
+}
+
+func resolveTableCellParagraphStyle(profile *templateprofile.Profile) (paragraphStyle, bool) {
+	if profile == nil || len(profile.Styles) == 0 {
+		return paragraphStyle{}, false
+	}
+	for _, key := range []string{"table_body", "table_content", "table"} {
+		if rule, ok := profile.Styles[key]; ok {
+			executable, _ := templateprofile.ExecutableStyle(rule)
+			if style, valid := paragraphStyleFromTemplateProfile(executable); valid {
+				return style, true
+			}
+		}
+	}
+	return paragraphStyle{}, false
+}
+
+func normalizeSingleTable(tableXML string, maxWidth int, threeLine bool, cellStyle paragraphStyle, hasCellStyle bool) string {
+	return normalizeSingleTableWithSpec(tableXML, maxWidth, threeLine, ooxmlpatch.TableBordersSpec{
+		TopSize:    tableThreeLineTopSize,
+		HeaderSize: tableThreeLineHeaderSize,
+		BottomSize: tableThreeLineBottomSize,
+	}, cellStyle, hasCellStyle)
+}
+
+func normalizeSingleTableWithSpec(
+	tableXML string,
+	maxWidth int,
+	threeLine bool,
+	borderSpec ooxmlpatch.TableBordersSpec,
+	cellStyle paragraphStyle,
+	hasCellStyle bool,
+) string {
+	next := tableXML
+	if threeLine {
+		next = applyCrossPageSafeThreeLineTableBorders(next, borderSpec)
+	}
+	next, targetWidth, colWidths := normalizeTablePropertiesAndGrid(next, maxWidth)
+	next = normalizeTableRowsAndCellsWithSpec(next, targetWidth, colWidths, threeLine, borderSpec, cellStyle, hasCellStyle)
+	return next
+}
+
+// applyCrossPageSafeThreeLineTableBorders 在表级设置 top/bottom 实线与 insideH/left/right/insideV 为 nil。
+// 当该表在跨页处被 Word/LibreOffice 拆分时，上一页底部会自动闭合 bottom 实线，下一页顶部自动闭合 top 实线。
+func applyCrossPageSafeThreeLineTableBorders(tableXML string, spec ooxmlpatch.TableBordersSpec) string {
+	tblPr := tblPropertiesPattern.FindString(tableXML)
+	if tblPr == "" {
+		tblPr = `<w:tblPr/>`
+	}
+	body := tblBordersBlockPattern.ReplaceAllString(elementInnerBody(tblPr, "w:tblPr"), "")
+	borders := fmt.Sprintf(
+		`<w:tblBorders>`+
+			`<w:top w:val="single" w:sz="%d" w:space="0" w:color="000000"/>`+
+			`<w:left w:val="nil"/>`+
+			`<w:bottom w:val="single" w:sz="%d" w:space="0" w:color="000000"/>`+
+			`<w:right w:val="nil"/>`+
+			`<w:insideH w:val="nil"/>`+
+			`<w:insideV w:val="nil"/>`+
+			`</w:tblBorders>`,
+		spec.TopSize, spec.BottomSize,
+	)
+	updatedTblPr := `<w:tblPr>` + body + borders + `</w:tblPr>`
+	if tblPropertiesPattern.MatchString(tableXML) {
+		return replaceFirstMatch(tableXML, tblPropertiesPattern, updatedTblPr)
+	}
+	if idx := strings.Index(tableXML, ">"); idx >= 0 {
+		return tableXML[:idx+1] + updatedTblPr + tableXML[idx+1:]
+	}
+	return tableXML
+}
+
+func normalizeTablePropertiesAndGrid(tableXML string, maxWidth int) (string, int, []int) {
+	gridWidths := parseGridWidths(tableXML)
+	currentTotal := 0
+	for _, w := range gridWidths {
+		currentTotal += w
+	}
+	if tblW := tblWidthPattern.FindStringSubmatch(tablePropertiesBody(tableXML)); len(tblW) == 2 {
+		if !strings.Contains(tblW[1], `w:type="pct"`) && !strings.Contains(tblW[1], `w:type="auto"`) {
+			if m := tblAttrWPattern.FindStringSubmatch(tblW[1]); len(m) == 2 {
+				if parsed, _ := strconv.Atoi(m[1]); parsed > 0 && currentTotal == 0 {
+					currentTotal = parsed
+				}
+			}
+		}
+	}
+
+	targetWidth := currentTotal
+	if targetWidth <= 0 || targetWidth > maxWidth {
+		targetWidth = maxWidth
+	}
+	if len(gridWidths) > 0 {
+		gridWidths = scaleWidthsProportionally(gridWidths, targetWidth)
+	}
+
+	tblPr := tblPropertiesPattern.FindString(tableXML)
+	if tblPr == "" {
+		tblPr = `<w:tblPr/>`
+	}
+	body := elementInnerBody(tblPr, "w:tblPr")
+	body = tblFloatPattern.ReplaceAllString(body, "")
+	body = tblJCElementPattern.ReplaceAllString(body, "")
+	body = tblWidthPattern.ReplaceAllString(body, "")
+	headerInsert := fmt.Sprintf(`<w:tblW w:w="%d" w:type="dxa"/><w:jc w:val="center"/>`, targetWidth)
+	updatedTblPr := `<w:tblPr>` + headerInsert + body + `</w:tblPr>`
+	if tblPropertiesPattern.MatchString(tableXML) {
+		tableXML = replaceFirstMatch(tableXML, tblPropertiesPattern, updatedTblPr)
+	} else if idx := strings.Index(tableXML, ">"); idx >= 0 {
+		tableXML = tableXML[:idx+1] + updatedTblPr + tableXML[idx+1:]
+	}
+
+	if len(gridWidths) > 0 && tblGridPattern.MatchString(tableXML) {
+		var gridBuilder strings.Builder
+		gridBuilder.WriteString(`<w:tblGrid>`)
+		for _, w := range gridWidths {
+			gridBuilder.WriteString(fmt.Sprintf(`<w:gridCol w:w="%d"/>`, w))
+		}
+		gridBuilder.WriteString(`</w:tblGrid>`)
+		tableXML = replaceFirstMatch(tableXML, tblGridPattern, gridBuilder.String())
+	}
+	return tableXML, targetWidth, gridWidths
+}
+
+func parseGridWidths(tableXML string) []int {
+	grid := tblGridPattern.FindString(tableXML)
+	if grid == "" {
+		return nil
+	}
+	cols := tblGridColPattern.FindAllStringSubmatch(grid, -1)
+	widths := make([]int, 0, len(cols))
+	for _, col := range cols {
+		w := 0
+		if m := tblAttrWPattern.FindStringSubmatch(col[1]); len(m) == 2 {
+			w, _ = strconv.Atoi(m[1])
+		}
+		if w <= 0 {
+			w = 1200
+		}
+		widths = append(widths, w)
+	}
+	return widths
+}
+
+func scaleWidthsProportionally(widths []int, target int) []int {
+	if len(widths) == 0 || target <= 0 {
+		return widths
+	}
+	sum := 0
+	for _, w := range widths {
+		sum += w
+	}
+	if sum <= 0 {
+		each := target / len(widths)
+		out := make([]int, len(widths))
+		for i := range out {
+			out[i] = each
+		}
+		out[len(out)-1] += target - each*len(out)
+		return out
+	}
+	out := make([]int, len(widths))
+	allocated := 0
+	for i, w := range widths {
+		if i == len(widths)-1 {
+			rem := target - allocated
+			if rem < 240 {
+				rem = 240
+			}
+			out[i] = rem
+			break
+		}
+		scaled := int(float64(w) * float64(target) / float64(sum))
+		if scaled < 240 {
+			scaled = 240
+		}
+		out[i] = scaled
+		allocated += scaled
+	}
+	return out
+}
+
+func isUseCaseOrLongTextTable(rows []string) bool {
+	if len(rows) < 2 {
+		return false
+	}
+	for i := 1; i < len(rows); i++ {
+		if strings.Contains(rows[i], "<w:vMerge") {
+			return true
+		}
+		for _, cell := range tblCellPattern.FindAllString(rows[i], -1) {
+			txt := strings.TrimSpace(paragraphPlainText(cell))
+			if len([]rune(txt)) >= longCellProseRunesThresh {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func headerRowSafeToRepeat(firstRow string, secondRow string) bool {
+	// 若首行发起纵向合并（vMerge restart）且第 2 行继续合并（vMerge 无 restart），单绑第 0 行会破坏合并头
+	if strings.Contains(firstRow, `vMerge w:val="restart"`) && (strings.Contains(secondRow, `<w:vMerge/>`) || strings.Contains(secondRow, `<w:vMerge w:val="continue"`)) {
+		return false
+	}
+	return true
+}
+
+func rowExceedsSafeCantSplitHeight(rowXML string) bool {
+	for _, cell := range tblCellPattern.FindAllString(rowXML, -1) {
+		if len([]rune(strings.TrimSpace(paragraphPlainText(cell)))) >= overtallRowRunesThresh {
+			return true
+		}
+		if len(tblParagraphPattern.FindAllString(cell, -1)) >= 8 {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeTableRowsAndCellsWithSpec(
+	tableXML string,
+	tableWidth int,
+	colWidths []int,
+	threeLine bool,
+	borderSpec ooxmlpatch.TableBordersSpec,
+	cellStyle paragraphStyle,
+	hasCellStyle bool,
+) string {
+	rows := tblRowPattern.FindAllString(tableXML, -1)
+	if len(rows) == 0 {
+		return tableXML
+	}
+	multiRow := len(rows) > 1
+	isUseCase := isUseCaseOrLongTextTable(rows)
+	secondRow := ""
+	if len(rows) > 1 {
+		secondRow = rows[1]
+	}
+	allowRepeatFirst := multiRow && headerRowSafeToRepeat(rows[0], secondRow)
+
+	rowIdx := -1
+	return tblRowPattern.ReplaceAllStringFunc(tableXML, func(rowXML string) string {
+		rowIdx++
+		isHeader := rowIdx == 0 && multiRow
+		repeating := rowIdx == 0 && allowRepeatFirst
+		cantSplit := !rowExceedsSafeCantSplitHeight(rowXML)
+		nextRow := ensureRowProperties(rowXML, repeating, cantSplit)
+		colCursor := 0
+		nextRow = tblCellPattern.ReplaceAllStringFunc(nextRow, func(cellXML string) string {
+			span := 1
+			if m := tblGridSpanPattern.FindStringSubmatch(cellXML); len(m) == 2 {
+				if parsed, _ := strconv.Atoi(m[1]); parsed > 1 {
+					span = parsed
+				}
+			}
+			cellWidth := 0
+			if len(colWidths) > 0 && colCursor < len(colWidths) {
+				end := colCursor + span
+				if end > len(colWidths) {
+					end = len(colWidths)
+				}
+				for i := colCursor; i < end; i++ {
+					cellWidth += colWidths[i]
+				}
+			}
+			colCursor += span
+			return normalizeSingleCellWithSpec(cellXML, cellWidth, threeLine, borderSpec, isHeader, isUseCase, cellStyle, hasCellStyle)
+		})
+		return nextRow
+	})
+}
+
+func ensureRowProperties(rowXML string, repeatingHeader, cantSplit bool) string {
+	trPr := tblRowPropsPattern.FindString(rowXML)
+	body := ""
+	if trPr != "" {
+		body = elementInnerBody(trPr, "w:trPr")
+	}
+	if repeatingHeader && !strings.Contains(body, "<w:tblHeader") {
+		body += `<w:tblHeader/>`
+	}
+	if cantSplit && !strings.Contains(body, "<w:cantSplit") {
+		body += `<w:cantSplit/>`
+	}
+	if trPr == "" && body == "" {
+		return rowXML
+	}
+	updatedTrPr := `<w:trPr>` + body + `</w:trPr>`
+	if tblRowPropsPattern.MatchString(rowXML) {
+		return replaceFirstMatch(rowXML, tblRowPropsPattern, updatedTrPr)
+	}
+	if idx := strings.Index(rowXML, ">"); idx >= 0 {
+		return rowXML[:idx+1] + updatedTrPr + rowXML[idx+1:]
+	}
+	return rowXML
+}
+
+func normalizeSingleCellWithSpec(
+	cellXML string,
+	widthTwips int,
+	threeLine bool,
+	borderSpec ooxmlpatch.TableBordersSpec,
+	isHeaderRow bool,
+	isUseCaseTable bool,
+	cellStyle paragraphStyle,
+	hasCellStyle bool,
+) string {
+	next := cellXML
+	if widthTwips > 0 || threeLine {
+		tcPr := tblCellPropsPattern.FindString(next)
+		if tcPr == "" {
+			tcPr = `<w:tcPr/>`
+		}
+		body := elementInnerBody(tcPr, "w:tcPr")
+		if widthTwips > 0 {
+			body = tblCellWidthPattern.ReplaceAllString(body, "")
+			body = fmt.Sprintf(`<w:tcW w:w="%d" w:type="dxa"/>`, widthTwips) + body
+		}
+		if threeLine {
+			// 核心跨页设计：清除旧单元格边框覆盖，仅在表头行显式设置顶线与栏目细底线；
+			// 数据行绝不写 <w:bottom w:val="nil"/>，从而使表级 <w:tblBorders><w:bottom/> 在跨页拆分页底自动画封底线！
+			body = tblCellBordersPattern.ReplaceAllString(body, "")
+			if isHeaderRow {
+				body += fmt.Sprintf(
+					`<w:tcBorders>`+
+						`<w:top w:val="single" w:sz="%d" w:space="0" w:color="000000"/>`+
+						`<w:left w:val="nil"/>`+
+						`<w:bottom w:val="single" w:sz="%d" w:space="0" w:color="000000"/>`+
+						`<w:right w:val="nil"/>`+
+						`</w:tcBorders>`,
+					borderSpec.TopSize, borderSpec.HeaderSize,
+				)
+			}
+		}
+		updatedTcPr := `<w:tcPr>` + body + `</w:tcPr>`
+		if tblCellPropsPattern.MatchString(next) {
+			next = replaceFirstMatch(next, tblCellPropsPattern, updatedTcPr)
+		} else if idx := strings.Index(next, ">"); idx >= 0 {
+			next = next[:idx+1] + updatedTcPr + next[idx+1:]
+		}
+	}
+	if hasCellStyle {
+		cellTextLen := len([]rune(strings.TrimSpace(paragraphPlainText(next))))
+		multiParaInCell := len(tblParagraphPattern.FindAllString(next, -1)) > 1
+		preserveLeftForProse := !isHeaderRow && (cellTextLen >= longCellProseRunesThresh || (isUseCaseTable && (multiParaInCell || cellTextLen >= 16)))
+
+		next = tblParagraphPattern.ReplaceAllStringFunc(next, func(pXML string) string {
+			pStyle := cellStyle
+			pStyle.boldSet = false
+			pStyle.italicSet = false
+			// 保护用例表/长文本单元格左对齐，防止大段文字被强制居中毁版
+			if preserveLeftForProse && pStyle.alignment == "center" {
+				pStyle.alignment = "left"
+			}
+			// 清除单元格内部误设的段首缩进（用例多行项除外）
+			updated := applyParagraphProperties(pXML, pStyle)
+			updated = runPattern.ReplaceAllStringFunc(updated, func(run string) string {
+				rStyle := pStyle
+				txt := paragraphPlainText(run)
+				if !templateprofile.FontSlotApplies("FontASCII", txt) {
+					rStyle.asciiFont = ""
+				}
+				if !templateprofile.FontSlotApplies("FontHAnsi", txt) {
+					rStyle.hAnsiFont = ""
+				}
+				if !templateprofile.FontSlotApplies("FontEastAsia", txt) {
+					rStyle.eastAsiaFont = ""
+				}
+				return applyRunProperties(run, rStyle)
+			})
+			return updated
+		})
+	}
+	return next
+}
+
+// bindCaptionAndFigureKeepNext 自动为紧邻表格上方的表题段、以及紧邻图题上方的纯图片段补齐 <w:keepNext/>，
+// 防止分页时“表题留在上一页而表格掉到下一页”或“图片留在上一页而图题掉到下一页”。
+func bindCaptionAndFigureKeepNext(documentXML string) (string, int) {
+	locs := templateProfileDocElementPattern.FindAllStringIndex(documentXML, -1)
+	if len(locs) < 2 {
+		return documentXML, 0
+	}
+	type repl struct {
+		start, end int
+		val        string
+	}
+	var edits []repl
+	for i := 0; i+1 < len(locs); i++ {
+		cur := documentXML[locs[i][0]:locs[i][1]]
+		nxt := documentXML[locs[i+1][0]:locs[i+1][1]]
+		if !strings.HasPrefix(cur, "<w:p") || strings.Contains(cur, "<w:sectPr") {
+			continue
+		}
+		curTxt := strings.TrimSpace(paragraphPlainText(cur))
+		// 情况 A：当前段为表题（表X.X ...），紧邻下一个块为表格 <w:tbl>
+		isTableCapBeforeTbl := strings.HasPrefix(nxt, "<w:tbl") && tblCaptionCheckPattern.MatchString(curTxt) && len([]rune(curTxt)) <= 60
+		// 情况 B：当前段为单图段落（含 drawing/pict 且几乎无正文文字），紧邻下一段为图题（图X.X ...）
+		nxtTxt := ""
+		if strings.HasPrefix(nxt, "<w:p") {
+			nxtTxt = strings.TrimSpace(paragraphPlainText(nxt))
+		}
+		isImageBeforeFigCap := strings.HasPrefix(nxt, "<w:p") &&
+			(strings.Contains(cur, "<w:drawing") || strings.Contains(cur, "<w:pict")) &&
+			len([]rune(curTxt)) <= 4 &&
+			figCaptionCheckPattern.MatchString(nxtTxt) && len([]rune(nxtTxt)) <= 60
+
+		if isTableCapBeforeTbl || isImageBeforeFigCap {
+			patched, changed := ensureParagraphKeepNextXML(cur)
+			if changed {
+				edits = append(edits, repl{start: locs[i][0], end: locs[i][1], val: patched})
+			}
+		}
+	}
+	if len(edits) == 0 {
+		return documentXML, 0
+	}
+	var out strings.Builder
+	out.Grow(len(documentXML) + len(edits)*16)
+	cursor := 0
+	for _, e := range edits {
+		out.WriteString(documentXML[cursor:e.start])
+		out.WriteString(e.val)
+		cursor = e.end
+	}
+	out.WriteString(documentXML[cursor:])
+	return out.String(), len(edits)
+}
+
+func ensureParagraphKeepNextXML(paraXML string) (string, bool) {
+	pPrLoc := paragraphPropertiesPattern.FindStringIndex(paraXML)
+	if pPrLoc != nil {
+		pPr := paraXML[pPrLoc[0]:pPrLoc[1]]
+		if strings.Contains(pPr, "<w:keepNext") {
+			return paraXML, false
+		}
+		inner := elementInnerBody(pPr, "w:pPr")
+		updatedPPr := `<w:pPr>` + inner + `<w:keepNext/></w:pPr>`
+		return paraXML[:pPrLoc[0]] + updatedPPr + paraXML[pPrLoc[1]:], true
+	}
+	openEnd := strings.Index(paraXML, ">")
+	if openEnd < 0 {
+		return paraXML, false
+	}
+	return paraXML[:openEnd+1] + `<w:pPr><w:keepNext/></w:pPr>` + paraXML[openEnd+1:], true
+}
+
+// SplitCrossPageTableWithContinuedCaption 当模板明文要求跨页表格标注“续表 X.X”且渲染分页定位到第 splitRowIdx 行跨入下一页时，
+// 安全地将原表在 splitRowIdx 处拆分为上下两张闭合三线表，并在第二张表上方插入携带表头重复的“续表”题注段落。
+func SplitCrossPageTableWithContinuedCaption(
+	documentXML string,
+	targetTableOrdinal int,
+	splitRowIdx int,
+	continuedCaption string,
+	captionAlign string,
+	fontEastAsia string,
+	fontASCII string,
+	fontSizeHalfPt string,
+) (string, bool) {
+	if strings.TrimSpace(continuedCaption) == "" || splitRowIdx < 1 {
+		return documentXML, false
+	}
+	tblLocs := tblElementPattern.FindAllStringIndex(documentXML, -1)
+	if targetTableOrdinal < 0 || targetTableOrdinal >= len(tblLocs) {
+		return documentXML, false
+	}
+	loc := tblLocs[targetTableOrdinal]
+	tblXML := documentXML[loc[0]:loc[1]]
+	if strings.Contains(tblXML, "<w:vMerge") {
+		// 含跨行纵向合并单元格的表格不强行硬拆物理表结构，依赖原生 tblHeader + tblBorders 跨页封线保护拓扑
+		return documentXML, false
+	}
+	rowLocs := tblRowPattern.FindAllStringIndex(tblXML, -1)
+	if splitRowIdx >= len(rowLocs) || len(rowLocs) < 3 {
+		return documentXML, false
+	}
+	headerAndGridPrefix := tblXML[:rowLocs[0][0]]
+	headerRow := tblXML[rowLocs[0][0]:rowLocs[0][1]]
+	firstPartRows := tblXML[rowLocs[0][0]:rowLocs[splitRowIdx-1][1]]
+	secondPartRows := tblXML[rowLocs[splitRowIdx][0]:rowLocs[len(rowLocs)-1][1]]
+	tableSuffix := tblXML[rowLocs[len(rowLocs)-1][1]:]
+
+	if captionAlign == "" {
+		captionAlign = "center"
+	}
+	if fontEastAsia == "" {
+		fontEastAsia = "宋体"
+	}
+	if fontASCII == "" {
+		fontASCII = "Times New Roman"
+	}
+	if fontSizeHalfPt == "" {
+		fontSizeHalfPt = "21"
+	}
+	contCapPara := fmt.Sprintf(
+		`<w:p><w:pPr><w:keepNext/><w:jc w:val="%s"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s"/><w:sz w:val="%s"/><w:szCs w:val="%s"/></w:rPr><w:t>%s</w:t></w:r></w:p>`,
+		html.EscapeString(captionAlign),
+		html.EscapeString(fontASCII),
+		html.EscapeString(fontASCII),
+		html.EscapeString(fontEastAsia),
+		html.EscapeString(fontSizeHalfPt),
+		html.EscapeString(fontSizeHalfPt),
+		html.EscapeString(continuedCaption),
+	)
+
+	table1 := headerAndGridPrefix + firstPartRows + tableSuffix
+	table2 := headerAndGridPrefix + headerRow + secondPartRows + tableSuffix
+	combined := table1 + contCapPara + table2
+	return documentXML[:loc[0]] + combined + documentXML[loc[1]:], true
+}
+
+func tablePropertiesBody(tableXML string) string {
+	return elementInnerBody(tblPropertiesPattern.FindString(tableXML), "w:tblPr")
+}
+
+func elementInnerBody(raw, tag string) string {
+	if raw == "" || strings.HasSuffix(raw, "/>") {
+		return ""
+	}
+	openIdx := strings.Index(raw, ">")
+	closeTag := "</" + tag + ">"
+	closeIdx := strings.LastIndex(raw, closeTag)
+	if openIdx < 0 || closeIdx <= openIdx {
+		return ""
+	}
+	return raw[openIdx+1 : closeIdx]
+}
+
+func replaceFirstMatch(text string, pattern *regexp.Regexp, replacement string) string {
+	loc := pattern.FindStringIndex(text)
+	if loc == nil {
+		return text
+	}
+	return text[:loc[0]] + replacement + text[loc[1]:]
+}

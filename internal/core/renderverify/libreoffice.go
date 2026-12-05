@@ -1,0 +1,102 @@
+package renderverify
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+// LibreOfficeRenderer creates a PDF without saving or rewriting the input DOCX.
+// An isolated profile prevents interference with an interactive Writer session.
+type LibreOfficeRenderer struct {
+	Binary string
+	// BookmarkDestinations requests named bookmark targets and tagged footer
+	// artifacts for evidence-based pagination. Missing output remains review.
+	BookmarkDestinations bool
+}
+
+func (r LibreOfficeRenderer) conversionFilter() string {
+	if r.BookmarkDestinations {
+		return `pdf:writer_pdf_Export:{"ExportBookmarksToPDFDestination":{"type":"boolean","value":"true"},"UseTaggedPDF":{"type":"boolean","value":"true"},"SelectPdfVersion":{"type":"long","value":"17"}}`
+	}
+	return "pdf"
+}
+
+func (r LibreOfficeRenderer) RenderPDF(ctx context.Context, path, output string) (PDFArtifact, error) {
+	binary := r.Binary
+	if binary == "" {
+		binary = os.Getenv("LIBREOFFICE_BIN")
+	}
+	if binary == "" {
+		for _, name := range []string{"soffice", "libreoffice"} {
+			if found, err := exec.LookPath(name); err == nil {
+				binary = found
+				break
+			}
+		}
+	}
+	if binary == "" && runtime.GOOS != "windows" {
+		for _, candidate := range []string{"/usr/bin/soffice", "/usr/bin/libreoffice", "/usr/local/bin/soffice"} {
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				binary = candidate
+				break
+			}
+		}
+	}
+	if binary == "" && runtime.GOOS == "windows" {
+		binary = filepath.Join(os.Getenv("ProgramFiles"), "LibreOffice", "program", "soffice.com")
+	}
+	if binary == "" {
+		return PDFArtifact{}, fmt.Errorf("local LibreOffice engine unavailable")
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return PDFArtifact{}, err
+	}
+	output, err = filepath.Abs(output)
+	if err != nil {
+		return PDFArtifact{}, err
+	}
+	if err = os.MkdirAll(output, 0700); err != nil {
+		return PDFArtifact{}, err
+	}
+	profile, err := os.MkdirTemp("", "paper-lo-profile-")
+	if err != nil {
+		return PDFArtifact{}, err
+	}
+	defer os.RemoveAll(profile)
+	profilePath := filepath.ToSlash(profile)
+	if !strings.HasPrefix(profilePath, "/") {
+		profilePath = "/" + profilePath
+	}
+	profileURL := (&url.URL{Scheme: "file", Path: profilePath}).String()
+	command := exec.CommandContext(
+		ctx,
+		binary,
+		"-env:UserInstallation="+profileURL,
+		"--headless",
+		"--norestore",
+		"--nolockcheck",
+		"--nodefault",
+		"--nofirststartwizard",
+		"--convert-to",
+		r.conversionFilter(),
+		"--outdir",
+		output,
+		absolute,
+	)
+	command.Env = append(os.Environ(), "HOME="+profile)
+	if log, err := command.CombinedOutput(); err != nil {
+		return PDFArtifact{}, fmt.Errorf("local pagination: %w: %s", err, strings.TrimSpace(string(log)))
+	}
+	pdf := filepath.Join(output, strings.TrimSuffix(filepath.Base(absolute), filepath.Ext(absolute))+".pdf")
+	if info, err := os.Stat(pdf); err != nil || info.Size() == 0 {
+		return PDFArtifact{}, fmt.Errorf("local pagination did not produce PDF")
+	}
+	return PDFArtifact{Path: pdf}, nil
+}

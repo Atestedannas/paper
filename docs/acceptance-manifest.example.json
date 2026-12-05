@@ -1,0 +1,21 @@
+{
+  "version": "production-acceptance-v1-pending-collection",
+  "require_third_party": true,
+  "require_wilson_lower_95": false,
+  "quotas": {
+    "documents": 300,
+    "institutions": 3,
+    "chinese_native_per_institution": 30,
+    "boundaries": {
+      "multi_column": 10,
+      "omml": 20,
+      "complex_table": 20,
+      "footnotes": 10,
+      "endnotes": 5,
+      "revisions": 10,
+      "comments": 5,
+      "cross_references": 20
+    }
+  },
+  "documents": []
+}

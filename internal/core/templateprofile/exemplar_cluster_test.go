@@ -1,0 +1,110 @@
+package templateprofile
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestExemplarClusterMajorityResolvesOutlierAndRespectsFourTierPrecedence(t *testing.T) {
+	tplPath := filepath.Join(t.TempDir(), "exemplar_majority.docx")
+	// 构造 9 段小四宋体(sz=24) + 1 段手误五号楷体(sz=21) 的纯实例无样式论文，同时用户确认覆盖行距为 360
+	var bodyParas strings.Builder
+	for i := 0; i < 9; i++ {
+		bodyParas.WriteString(`<w:p><w:pPr><w:jc w:val="both"/><w:spacing w:line="400" w:lineRule="exact"/><w:ind w:firstLineChars="200" w:firstLine="480"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体"/><w:sz w:val="24"/></w:rPr><w:t>这是一段用于测试无样式范例论文多样本统计聚类的标准学术正文段落样本内容，长度超过二十个汉字。</w:t></w:r></w:p>`)
+	}
+	bodyParas.WriteString(`<w:p><w:pPr><w:jc w:val="left"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="楷体"/><w:sz w:val="21"/></w:rPr><w:t>这是一段学长手误没有设置好字号和行距的个别异常正文段落，占比仅十分之一应当被多数派过滤。</w:t></w:r></w:p>`)
+
+	writeDocxEntries(t, tplPath, map[string]string{
+		"word/styles.xml": `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体"/><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="a"><w:name w:val="Normal"/></w:style></w:styles>`,
+		"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+			`<w:p><w:r><w:rPr><w:rFonts w:eastAsia="黑体"/><w:b/><w:sz w:val="32"/></w:rPr><w:t>1 绪论</w:t></w:r></w:p>` +
+			bodyParas.String() +
+			`<w:p><w:r><w:t>表1.1 实验参数对比</w:t></w:r></w:p>` +
+			`<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="12"/><w:left w:val="nil"/><w:bottom w:val="single" w:sz="12"/><w:right w:val="nil"/><w:insideV w:val="nil"/></w:tblBorders></w:tblPr><w:tr><w:tc><w:tcPr><w:tcBorders><w:bottom w:val="single" w:sz="6"/></w:tcBorders></w:tcPr><w:p><w:r><w:t>项目</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>数值</w:t></w:r></w:p></w:tc></w:tr></w:tbl>` +
+			`</w:body></w:document>`,
+	})
+
+	prof, err := Build(context.Background(), tplPath, Options{})
+	if err != nil {
+		t.Fatalf("Build(%s) error = %v", tplPath, err)
+	}
+	bodyRule, ok := prof.Styles["body"]
+	if !ok {
+		t.Fatal("Build() missing body style")
+	}
+	if bodyRule.FontEastAsia != "宋体" || bodyRule.FontSizeHalfPt != "24" || bodyRule.Line != "400" || bodyRule.LineRule != "exact" || bodyRule.Alignment != "both" {
+		t.Errorf("majority body style = %+v, want 宋体/24/400(exact)/both", bodyRule)
+	}
+	if bodyRule.ReviewRequired {
+		t.Errorf("bodyRule.ReviewRequired = true, want false after 9/10 majority resolution")
+	}
+	if prof.RulePack.TableStyle != "three-line" || prof.RulePack.TableTopBorderEighthPt != 12 || prof.RulePack.TableHeaderBorderEighthPt != 6 || prof.RulePack.TableBottomBorderEighthPt != 12 {
+		t.Errorf("extracted table borders = %+v, want three-line 12/6/12", prof.RulePack)
+	}
+	if prof.RulePack.CaptionSeparator != "." || prof.RulePack.Heading1StylePattern != "decimal_space" {
+		t.Errorf("extracted numbering rules = %+v, want sep='.' and h1='decimal_space'", prof.RulePack)
+	}
+
+	// 验证第 1 优先级（user_reviewed_requirement）高于多数派
+	bodyRule.Line = "360"
+	bodyRule.LineRule = "auto"
+	bodyRule.PropertyEvidence["Line"] = PropertyEvidence{Value: "360", State: "resolved", Source: "user_reviewed_requirement:line"}
+	bodyRule.PropertyEvidence["LineRule"] = PropertyEvidence{Value: "auto", State: "resolved", Source: "user_reviewed_requirement:line_rule"}
+	prof.Styles["body"] = bodyRule
+	ApplyExemplarClusterAndPrecedence(prof, tplPath, SampleScience)
+	if got := prof.Styles["body"]; got.Line != "360" || got.LineRule != "auto" {
+		t.Errorf("user override overwritten by majority: got %s(%s), want 360(auto)", got.Line, got.LineRule)
+	}
+}
+
+func TestExemplarClusterRealCQAndLuTemplates(t *testing.T) {
+	cqPath := filepath.Join("..", "..", "..", "uploads", "cq", "template.docx")
+	luPath := filepath.Join("..", "..", "..", "uploads", "cq", "19软工9半卢堰鑫.docx")
+	if _, err := os.Stat(cqPath); err != nil {
+		t.Skipf("real CQ template unavailable: %v", err)
+	}
+
+	// 1. 测试 CQ 理工模式与文科自动切换
+	cqSci, err := Build(context.Background(), cqPath, Options{PreferredSample: SampleScience})
+	if err != nil {
+		t.Fatalf("Build(cq, science) error = %v", err)
+	}
+	if !cqSci.RulePack.TwoCharTitleSpaced {
+		t.Errorf("cqSci.RulePack.TwoCharTitleSpaced = false, want true (摘  要 / 目  录 / 致  谢)")
+	}
+	if cqSci.RulePack.CaptionSeparator != "." {
+		t.Errorf("cqSci.RulePack.CaptionSeparator = %q, want \".\"", cqSci.RulePack.CaptionSeparator)
+	}
+	if cqSci.Styles["body"].ReviewRequired {
+		t.Errorf("cqSci body still ReviewRequired=true: %+v", cqSci.Styles["body"])
+	}
+
+	artsSample := DetectStudentPreferredSample([]string{"一、员工绩效考核基本理论综述", "（一）绩效考核概念"})
+	if artsSample != SampleArts {
+		t.Fatalf("DetectStudentPreferredSample(arts) = %q, want %q", artsSample, SampleArts)
+	}
+	cqArts, err := Build(context.Background(), cqPath, Options{PreferredSample: artsSample})
+	if err != nil {
+		t.Fatalf("Build(cq, arts) error = %v", err)
+	}
+	if cqArts.Scope == nil || cqArts.Scope.SelectedSample != SampleArts {
+		t.Errorf("cqArts.Scope = %+v, want SelectedSample=arts", cqArts.Scope)
+	}
+
+	// 2. 测试纯往届优秀成稿范例论文（卢堰鑫.docx）无样式提取
+	if _, err := os.Stat(luPath); err == nil {
+		luProf, err := Build(context.Background(), luPath, Options{})
+		if err != nil {
+			t.Fatalf("Build(lu exemplar) error = %v", err)
+		}
+		if body := luProf.Styles["body"]; body.FontEastAsia == "" || body.FontSizeHalfPt == "" {
+			t.Errorf("pure exemplar body extraction incomplete: %+v", body)
+		}
+		if luProf.RulePack.TableStyle != "three-line" {
+			t.Errorf("pure exemplar TableStyle = %q, want three-line", luProf.RulePack.TableStyle)
+		}
+	}
+}

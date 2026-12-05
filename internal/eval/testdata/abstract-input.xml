@@ -1,0 +1,4 @@
+<w:p w14:paraId="B201"><w:pPr></w:pPr><w:r><w:rPr></w:rPr><w:t>摘 要</w:t></w:r></w:p>
+<w:p w14:paraId="B202"><w:pPr></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>这里是独立的中文摘要正文，需要纠正整段错误的加粗。</w:t></w:r></w:p>
+<w:p w14:paraId="B203"><w:pPr></w:pPr><w:r><w:rPr></w:rPr><w:t>Abstract</w:t></w:r></w:p>
+<w:p w14:paraId="B204"><w:pPr></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>This is English abstract content with incorrect bold formatting.</w:t></w:r></w:p>

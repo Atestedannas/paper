@@ -64,9 +64,12 @@ func InitDatabase(config *config.Config) error {
 func PerformMigration() error {
 	log.Println("开始执行数据库迁移和初始化...")
 
-	// 1. 先运行自定义迁移脚本
+	// 1. 先修复历史格式模板表约束与 template_id 列类型，再运行自定义迁移脚本
 	if err := RepairLegacyFormatTemplateConstraints(DB); err != nil {
-		log.Printf("WARNING: legacy format template constraint repair failed before migrations: %v", err)
+		return fmt.Errorf("legacy format template constraint repair failed before migrations: %w", err)
+	}
+	if err := ensureFormatTemplateIDVarchar(DB); err != nil {
+		return fmt.Errorf("ensure format_templates.template_id varchar before migrations: %w", err)
 	}
 
 	if err := RunMigrations(); err != nil {
@@ -83,28 +86,28 @@ func PerformMigration() error {
 
 	// 3. 插入初始数据
 	if err := RepairLegacyFormatTemplateConstraints(DB); err != nil {
-		log.Printf("WARNING: legacy format template constraint repair failed after AutoMigrate: %v", err)
+		return fmt.Errorf("legacy format template constraint repair failed after AutoMigrate: %w", err)
 	}
 
 	insertInitialData()
 
-	// 4. 最终兜底检查：确保 format_templates 表有 template_id 列
+	// 4. 最终兜底检查：确保 format_templates 表有 template_id 列且为 varchar(100)
 	// 这是一个强制性的修复，因为有时候 AutoMigrate 或 Versioned Migration 可能会失败或被跳过
 	if DB.Migrator().HasTable("format_templates") {
-		// ... (省略之前的日志代码) ...
-
 		log.Println("CRITICAL FIX: Attempting to force add template_id column using raw SQL...")
 		// 使用 IF NOT EXISTS (PostgreSQL 9.6+)
 		if err := DB.Exec(`ALTER TABLE format_templates ADD COLUMN IF NOT EXISTS template_id VARCHAR(100)`).Error; err != nil {
-			log.Printf("Failed to add template_id column: %v", err)
-		} else {
-			log.Println("SUCCESS: template_id column check/add completed.")
-			// template_id was VARCHAR in older installations but UUID in some
-			// already-migrated PostgreSQL databases. Use the matching assignment
-			// expression so this last-resort backfill does not emit a type error.
-			if err := backfillMissingFormatTemplateIDs(DB); err != nil {
-				log.Printf("Failed to backfill missing format template IDs: %v", err)
-			}
+			return fmt.Errorf("failed to add format_templates.template_id column: %w", err)
+		}
+		log.Println("SUCCESS: template_id column check/add completed.")
+		if err := ensureFormatTemplateIDVarchar(DB); err != nil {
+			return fmt.Errorf("failed to convert format_templates.template_id to varchar(100): %w", err)
+		}
+		// template_id was VARCHAR in older installations but UUID in some
+		// already-migrated PostgreSQL databases. Use the matching assignment
+		// expression so this last-resort backfill does not emit a type error.
+		if err := backfillMissingFormatTemplateIDs(DB); err != nil {
+			return fmt.Errorf("failed to backfill missing format template IDs: %w", err)
 		}
 
 		// 5. 强制删除顽固的错误外键约束
@@ -158,6 +161,75 @@ func normalizeCheckResultTemplateID(db *gorm.DB) error {
 		return err
 	}
 	return db.Exec("ALTER TABLE check_results DROP COLUMN format_template_id").Error
+}
+
+func ensureFormatTemplateIDVarchar(db *gorm.DB) error {
+	if db == nil || db.Dialector == nil || !strings.EqualFold(db.Dialector.Name(), "postgres") {
+		return nil
+	}
+	if !db.Migrator().HasTable("format_templates") {
+		return nil
+	}
+	columnTypes, err := db.Migrator().ColumnTypes("format_templates")
+	if err != nil {
+		return err
+	}
+	var templateCol gorm.ColumnType
+	for _, column := range columnTypes {
+		if column.Name() == "template_id" {
+			templateCol = column
+			break
+		}
+	}
+	if templateCol == nil {
+		return nil
+	}
+
+	return db.Transaction(func(tx *gorm.DB) error {
+		if strings.EqualFold(templateCol.DatabaseTypeName(), "uuid") {
+			if dv, ok := templateCol.DefaultValue(); ok && strings.TrimSpace(dv) != "" {
+				if err := tx.Exec(`ALTER TABLE format_templates ALTER COLUMN template_id DROP DEFAULT`).Error; err != nil {
+					return err
+				}
+			}
+			if err := tx.Exec(`ALTER TABLE format_templates ALTER COLUMN template_id TYPE VARCHAR(100) USING template_id::varchar(100)`).Error; err != nil {
+				return err
+			}
+		}
+
+		// 将历史手写 UNIQUE 表约束收敛为 GORM uniqueIndex 约定的唯一索引，
+		// 避免 AutoMigrate MigrateColumnUnique 尝试 DROP 不存在的 uni_format_templates_template_id 失败。
+		var uniqueConstraints []string
+		if err := tx.Raw(`
+			SELECT c.conname
+			FROM pg_constraint c
+			JOIN pg_class t ON c.conrelid = t.oid
+			JOIN pg_namespace n ON n.oid = t.relnamespace
+			JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = c.conkey[1]
+			WHERE n.nspname = current_schema()
+			  AND t.relname = 'format_templates'
+			  AND c.contype = 'u'
+			  AND array_length(c.conkey, 1) = 1
+			  AND a.attname = 'template_id'
+		`).Scan(&uniqueConstraints).Error; err != nil {
+			return err
+		}
+		if len(uniqueConstraints) > 0 {
+			for _, name := range uniqueConstraints {
+				name = strings.TrimSpace(name)
+				if name == "" {
+					continue
+				}
+				if err := tx.Exec(fmt.Sprintf(`ALTER TABLE format_templates DROP CONSTRAINT IF EXISTS %s`, quotePostgresIdentifier(name))).Error; err != nil {
+					return err
+				}
+			}
+			if err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_format_templates_template_id ON format_templates(template_id)`).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func backfillMissingFormatTemplateIDs(db *gorm.DB) error {

@@ -73,6 +73,8 @@ func (p *TemplateParser) ParseTemplate(templatePath string) (*FormatStandard, er
 	p.parseHeadingStylesImproved(doc, standard, styleCache)
 	p.parseParagraphStylesImproved(doc, standard, styleCache)
 	p.parseReferenceStyles(doc, standard)
+	p.parseTableStyles(doc, standard, styleCache)
+	p.parseFigureStyles(doc, standard, styleCache)
 	p.parseHeaderContent(doc, standard)
 
 	return standard, nil
@@ -514,6 +516,199 @@ func (p *TemplateParser) parseReferenceStyles(doc *document.Document, standard *
 			standard.ReferenceStyle = style
 			return
 		}
+	}
+}
+
+// ── 表格样式提取 ──────────────────────────────────────────────────────────
+
+func (p *TemplateParser) parseTableStyles(doc *document.Document, standard *FormatStandard, sc *docxStyleCache) {
+	captionPrefix := ""
+	captionFontName := ""
+	captionFontSize := 0.0
+	captionPosition := "top"
+	
+	// 遍历所有表格找题注
+	for _, tbl := range doc.Tables() {
+		rows := tbl.Rows()
+		if len(rows) == 0 {
+			continue
+		}
+		
+		// 检查第一行是否是题注（通常在表格上方或表格内第一行）
+		firstRow := rows[0]
+		cells := firstRow.Cells()
+		if len(cells) > 0 {
+			cell := cells[0]
+			paras := cell.Paragraphs()
+			if len(paras) > 0 {
+				para := paras[0]
+				text := ""
+				for _, run := range para.Runs() {
+					text += run.Text()
+				}
+				text = strings.TrimSpace(text)
+				
+				// 匹配表格题注格式：表1 xxx 或 表 1-1 xxx
+				if matched, _ := regexp.MatchString(`^表\s*[\d\-]+`, text); matched {
+					// 提取题注前缀
+					if idx := strings.Index(text, " "); idx > 0 {
+						captionPrefix = strings.TrimSpace(text[:idx])
+					} else if idx := strings.Index(text, "\t"); idx > 0 {
+						captionPrefix = strings.TrimSpace(text[:idx])
+					} else {
+						captionPrefix = "表"
+					}
+					
+					// 提取字体和字号
+					if len(para.Runs()) > 0 {
+						run := para.Runs()[0]
+						rPr := run.Properties().X()
+						
+						if rPr != nil && rPr.RFonts != nil {
+							if rPr.RFonts.EastAsiaAttr != nil && *rPr.RFonts.EastAsiaAttr != "" {
+								captionFontName = *rPr.RFonts.EastAsiaAttr
+							}
+						}
+						
+						if rPr != nil && rPr.Sz != nil && rPr.Sz.ValAttr.ST_UnsignedDecimalNumber != nil {
+							captionFontSize = float64(*rPr.Sz.ValAttr.ST_UnsignedDecimalNumber) / 2.0
+						}
+					}
+					
+					break
+				}
+			}
+		}
+	}
+	
+	// 如果没找到表格题注，尝试在表格前找段落题注
+	if captionPrefix == "" {
+		for _, para := range doc.Paragraphs() {
+			text := ""
+			for _, run := range para.Runs() {
+				text += run.Text()
+			}
+			text = strings.TrimSpace(text)
+			
+			// 匹配表格题注格式
+			if matched, _ := regexp.MatchString(`^表\s*[\d\-]+`, text); matched {
+				if idx := strings.Index(text, " "); idx > 0 {
+					captionPrefix = strings.TrimSpace(text[:idx])
+				} else if idx := strings.Index(text, "\t"); idx > 0 {
+					captionPrefix = strings.TrimSpace(text[:idx])
+				} else {
+					captionPrefix = "表"
+				}
+				
+				// 提取字体和字号
+				if len(para.Runs()) > 0 {
+					run := para.Runs()[0]
+					rPr := run.Properties().X()
+					
+					if rPr != nil && rPr.RFonts != nil {
+						if rPr.RFonts.EastAsiaAttr != nil && *rPr.RFonts.EastAsiaAttr != "" {
+							captionFontName = *rPr.RFonts.EastAsiaAttr
+						}
+					}
+					
+					if rPr != nil && rPr.Sz != nil && rPr.Sz.ValAttr.ST_UnsignedDecimalNumber != nil {
+						captionFontSize = float64(*rPr.Sz.ValAttr.ST_UnsignedDecimalNumber) / 2.0
+					}
+				}
+				
+				// 判断题注位置：如果在表格前则为top，如果在后则为bottom
+				// 简单启发式：通常表格题注在表格上方为top
+				captionPosition = "top"
+				break
+			}
+		}
+	}
+	
+	// 设置默认值（如果提取为空）
+	if captionPrefix == "" {
+		captionPrefix = "表"
+	}
+	if captionFontName == "" {
+		captionFontName = "宋体"
+	}
+	if captionFontSize == 0 {
+		captionFontSize = 10.5 // 五号
+	}
+	
+	standard.TableStyle = TableStyle{
+		CaptionPrefix:   captionPrefix,
+		FontName:        captionFontName,
+		FontSize:        captionFontSize,
+		CaptionPosition: captionPosition,
+		BorderStyle:     "三线表",
+	}
+}
+
+// ── 图表样式提取 ──────────────────────────────────────────────────────────
+
+func (p *TemplateParser) parseFigureStyles(doc *document.Document, standard *FormatStandard, sc *docxStyleCache) {
+	captionPrefix := ""
+	captionFontName := ""
+	captionFontSize := 0.0
+	captionPosition := "bottom"
+	
+	// 遍历所有段落找图表题注
+	for _, para := range doc.Paragraphs() {
+		text := ""
+		for _, run := range para.Runs() {
+			text += run.Text()
+		}
+		text = strings.TrimSpace(text)
+		
+		// 匹配图表题注格式：图1 xxx 或 图 1-1 xxx
+		if matched, _ := regexp.MatchString(`^图\s*[\d\-]+`, text); matched {
+			// 提取题注前缀
+			if idx := strings.Index(text, " "); idx > 0 {
+				captionPrefix = strings.TrimSpace(text[:idx])
+			} else if idx := strings.Index(text, "\t"); idx > 0 {
+				captionPrefix = strings.TrimSpace(text[:idx])
+			} else {
+				captionPrefix = "图"
+			}
+			
+			// 提取字体和字号
+			if len(para.Runs()) > 0 {
+				run := para.Runs()[0]
+				rPr := run.Properties().X()
+				
+				if rPr != nil && rPr.RFonts != nil {
+					if rPr.RFonts.EastAsiaAttr != nil && *rPr.RFonts.EastAsiaAttr != "" {
+						captionFontName = *rPr.RFonts.EastAsiaAttr
+					}
+				}
+				
+				if rPr != nil && rPr.Sz != nil && rPr.Sz.ValAttr.ST_UnsignedDecimalNumber != nil {
+					captionFontSize = float64(*rPr.Sz.ValAttr.ST_UnsignedDecimalNumber) / 2.0
+				}
+			}
+			
+			// 图表题注通常在图表下方
+			captionPosition = "bottom"
+			break
+		}
+	}
+	
+	// 设置默认值（如果提取为空）
+	if captionPrefix == "" {
+		captionPrefix = "图"
+	}
+	if captionFontName == "" {
+		captionFontName = "宋体"
+	}
+	if captionFontSize == 0 {
+		captionFontSize = 10.5 // 五号
+	}
+	
+	standard.FigureStyle = FigureStyle{
+		CaptionPrefix:   captionPrefix,
+		FontName:        captionFontName,
+		FontSize:        captionFontSize,
+		CaptionPosition: captionPosition,
 	}
 }
 

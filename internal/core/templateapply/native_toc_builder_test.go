@@ -1,0 +1,73 @@
+package templateapply
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/paper-format-checker/backend/internal/core/roleclassify"
+	"github.com/paper-format-checker/backend/internal/core/templateprofile"
+)
+
+func TestRebuildManualTOCToNativeFieldProducesValidInspectableTargets(t *testing.T) {
+	docXML := `<?xml version="1.0" encoding="UTF-8"?>` +
+		`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>` +
+		`<w:p w14:paraId="00000101"><w:r><w:t>目  录</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000102"><w:r><w:t>1 绪论…………………………………………………………1</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000103"><w:pPr><w:sectPr><w:pgNumType w:fmt="upperRoman" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>1.1 研究背景………………………………………………2</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000201"><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000202"><w:r><w:t>1.1 研究背景</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000203"><w:r><w:t>正文段落内容。</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000204"><w:r><w:t>参考文献</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000205"><w:r><w:t>致  谢</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+
+	prof := &templateprofile.Profile{
+		PageSetup: templateprofile.PageSetupRule{
+			PageWidthTwips:   "11906",
+			MarginLeftTwips:  "1418",
+			MarginRightTwips: "1418",
+		},
+		Styles: map[string]templateprofile.StyleRule{
+			"toc_1": {FontEastAsia: "宋体", FontASCII: "Times New Roman", FontSizeHalfPt: "24", Line: "400", LineRule: "exact"},
+			"toc_2": {FontEastAsia: "宋体", FontASCII: "Times New Roman", FontSizeHalfPt: "24", Line: "400", LineRule: "exact", LeftChars: "200"},
+		},
+	}
+	assignments := []roleclassify.Assignment{
+		{NodeID: "p:00000101", Index: 0, Role: "toc_title"},
+		{NodeID: "p:00000102", Index: 1, Role: "toc_1"},
+		{NodeID: "p:00000103", Index: 2, Role: "toc_2"},
+		{NodeID: "p:00000201", Index: 3, Role: "heading_1"},
+		{NodeID: "p:00000202", Index: 4, Role: "heading_2"},
+		{NodeID: "p:00000203", Index: 5, Role: "body"},
+		{NodeID: "p:00000204", Index: 6, Role: "references_title"},
+		{NodeID: "p:00000205", Index: 7, Role: "acknowledgements_title"},
+	}
+
+	rebuilt, count, filteredAssigns, changed := RebuildManualTOCToNativeFieldInXML(docXML, prof, assignments)
+	if !changed || count != 4 {
+		t.Fatalf("RebuildManualTOCToNativeFieldInXML() = (count=%d, changed=%v), want (4, true)", count, changed)
+	}
+	if strings.Contains(rebuilt, "……") {
+		t.Errorf("manual dotted TOC lines were not removed:\n%s", rebuilt)
+	}
+	if !strings.Contains(rebuilt, `w:fmt="upperRoman"`) {
+		t.Errorf("section break inside old manual TOC region was lost:\n%s", rebuilt)
+	}
+	if len(filteredAssigns) != 6 {
+		t.Errorf("filteredAssignments len = %d, want 6 (2 old manual toc lines removed)", len(filteredAssigns))
+	}
+
+	// 核心契约验证：生成的原生 TOC 域必须 100% 通过 InspectTOCPageCaches 严苛检查，且 ReviewReason 为空，可直接对接 LibreOffice 页码回填！
+	targets, err := InspectTOCPageCaches(rebuilt)
+	if err != nil {
+		t.Fatalf("InspectTOCPageCaches(rebuilt) error = %v", err)
+	}
+	if len(targets) != 4 {
+		t.Fatalf("InspectTOCPageCaches(rebuilt) targets = %d, want 4", len(targets))
+	}
+	for _, tgt := range targets {
+		if tgt.ReviewReason != "" {
+			t.Errorf("generated TOC target %+v has unexpected ReviewReason = %q", tgt, tgt.ReviewReason)
+		}
+	}
+}

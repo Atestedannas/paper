@@ -2066,6 +2066,11 @@ func copyTemplateHeaderFooterPackage(templatePath, outputPath string) error {
 	mergeCopiedPartContentTypes(outputEntries, templateEntries, copiedParts)
 	pageNumberTargets := map[string]bool{}
 	for source, destination := range copiedParts {
+		if raw, exists := outputEntries[destination]; exists && (strings.HasPrefix(destination, "word/header") || strings.HasPrefix(destination, "word/footer")) {
+			if cleaned, removed := templateprofile.StripInstructionCalloutsFromXML(string(raw)); removed > 0 {
+				outputEntries[destination] = []byte(cleaned)
+			}
+		}
 		if pageNumberSources[source] {
 			pageNumberTargets[destination] = true
 		}
@@ -2122,6 +2127,130 @@ func templatePageNumberSources(output, template map[string][]byte, sections []st
 	return eligible
 }
 
+// Only PAGE and known character-format preservation switches qualify;
+// other fields, arguments and unknown switches remain unproven.
+var pageOnlyFieldInstruction = regexp.MustCompile(`(?i)^PAGE(?:\s+\\\*\s*(?:MERGEFORMAT|CHARFORMAT))*$`)
+
+// readPageNumberBuildingBlock proves the unbound Word page-number gallery
+// wrapper transparent, then applies the same complete-field check to its content.
+func readPageNumberBuildingBlock(decoder *xml.Decoder, start xml.StartElement) bool {
+	const wordNamespace = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+	for _, attr := range start.Attr {
+		if attr.Name.Space != "xmlns" && attr.Name.Local != "xmlns" {
+			return false
+		}
+	}
+	allowed := map[string]bool{
+		"sdt/sdtPr": true, "sdt/sdtPr/id": true, "sdt/sdtPr/docPartObj": true,
+		"sdt/sdtPr/docPartObj/docPartGallery": true, "sdt/sdtPr/docPartObj/docPartUnique": true,
+		"sdt/sdtEndPr": true, "sdt/sdtEndPr/rPr": true, "sdt/sdtEndPr/rPr/rFonts": true,
+		"sdt/sdtEndPr/rPr/sz": true, "sdt/sdtEndPr/rPr/szCs": true, "sdt/sdtContent": true,
+	}
+	seen := make(map[string]bool)
+	stack := []string{"sdt"}
+	contentDepth := 0
+	var content bytes.Buffer
+	encoder := xml.NewEncoder(&content)
+	root := xml.StartElement{Name: xml.Name{Space: wordNamespace, Local: "ftr"}}
+	if err := encoder.EncodeToken(root); err != nil {
+		return false
+	}
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+		switch element := token.(type) {
+		case xml.StartElement:
+			if contentDepth > 0 {
+				if element.Name == (xml.Name{Space: wordNamespace, Local: "sdt"}) {
+					return false
+				}
+				if err := encoder.EncodeToken(element); err != nil {
+					return false
+				}
+			} else {
+				path := strings.Join(stack, "/") + "/" + element.Name.Local
+				if element.Name.Space != wordNamespace || !allowed[path] || seen[path] {
+					return false
+				}
+				seen[path] = true
+				attributes := make(map[string]string)
+				for _, attr := range element.Attr {
+					if attr.Name.Space == "xmlns" || attr.Name.Local == "xmlns" {
+						continue
+					}
+					if attr.Name.Space != wordNamespace {
+						return false
+					}
+					if _, duplicate := attributes[attr.Name.Local]; duplicate {
+						return false
+					}
+					attributes[attr.Name.Local] = attr.Value
+				}
+				switch element.Name.Local {
+				case "id", "sz", "szCs":
+					if len(attributes) != 1 {
+						return false
+					}
+					if _, err := strconv.ParseInt(attributes["val"], 10, 64); err != nil {
+						return false
+					}
+				case "docPartGallery":
+					if len(attributes) != 1 || attributes["val"] != "Page Numbers (Bottom of Page)" {
+						return false
+					}
+				case "rFonts":
+					for name := range attributes {
+						switch name {
+						case "ascii", "hAnsi", "eastAsia", "cs", "hint", "asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme":
+						default:
+							return false
+						}
+					}
+				default:
+					if len(attributes) != 0 {
+						return false
+					}
+				}
+				if path == "sdt/sdtContent" {
+					if !seen["sdt/sdtPr/docPartObj/docPartGallery"] {
+						return false
+					}
+					contentDepth = len(stack) + 1
+				}
+			}
+			stack = append(stack, element.Name.Local)
+		case xml.EndElement:
+			if len(stack) == 1 {
+				if !seen["sdt/sdtContent"] || encoder.EncodeToken(root.End()) != nil || encoder.Flush() != nil {
+					return false
+				}
+				return footerContainsOnlyPageFields(content.Bytes())
+			}
+			if contentDepth > 0 {
+				if len(stack) == contentDepth {
+					contentDepth = 0
+				} else if err := encoder.EncodeToken(element); err != nil {
+					return false
+				}
+			}
+			stack = stack[:len(stack)-1]
+		case xml.CharData:
+			if contentDepth > 0 {
+				if err := encoder.EncodeToken(element); err != nil {
+					return false
+				}
+			} else if strings.TrimSpace(string(element)) != "" {
+				return false
+			}
+		case xml.Comment:
+		default:
+			return false
+		}
+	}
+}
+
 func footerContainsOnlyPageFields(content []byte) bool {
 	const wordNamespace = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 	const alternateNamespace = "http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -2173,7 +2302,7 @@ func footerContainsOnlyPageFields(content []byte) bool {
 		}
 	}
 	complete := func() bool {
-		return active != nil && active.result && strings.EqualFold(strings.TrimSpace(active.instruction.String()), "PAGE") &&
+		return active != nil && active.result && pageOnlyFieldInstruction.MatchString(strings.TrimSpace(active.instruction.String())) &&
 			strings.TrimSpace(active.cache.String()) != "" && pageFrameNumber.MatchString(active.cache.String())
 	}
 	for {
@@ -2282,8 +2411,14 @@ func footerContainsOnlyPageFields(content []byte) bool {
 				continue
 			}
 			switch name {
-			case "object", "control", "altChunk", "contentPart", "subDoc", "sdt", "ins", "del", "moveFrom", "moveTo", "delText", "sym", "footnoteReference", "endnoteReference":
+			case "object", "control", "altChunk", "contentPart", "subDoc", "ins", "del", "moveFrom", "moveTo", "delText", "sym", "footnoteReference", "endnoteReference":
 				return false
+			case "sdt":
+				if depth != 2 || active != nil || !readPageNumberBuildingBlock(decoder, element) {
+					return false
+				}
+				depth-- // The building-block reader consumed the matching end element.
+				fields++
 			case "txbxContent":
 				if len(drawings) == 0 {
 					return false
@@ -2293,7 +2428,7 @@ func footerContainsOnlyPageFields(content []byte) bool {
 				}
 			case "fldSimple":
 				instruction, ok := attribute(element, "instr")
-				if active != nil || !ok || !strings.EqualFold(strings.TrimSpace(instruction), "PAGE") {
+				if active != nil || !ok || !pageOnlyFieldInstruction.MatchString(strings.TrimSpace(instruction)) {
 					return false
 				}
 				active = &pageField{simple: true, result: true, depth: depth}
@@ -2310,7 +2445,7 @@ func footerContainsOnlyPageFields(content []byte) bool {
 					}
 					active = &pageField{}
 				case "separate":
-					if active == nil || active.simple || active.result || !strings.EqualFold(strings.TrimSpace(active.instruction.String()), "PAGE") {
+					if active == nil || active.simple || active.result || !pageOnlyFieldInstruction.MatchString(strings.TrimSpace(active.instruction.String())) {
 						return false
 					}
 					active.result = true

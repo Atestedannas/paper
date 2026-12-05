@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Paper repositories for updates
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1min
+AccuracySec=10s
+Unit=paper-update.service
+
+[Install]
+WantedBy=timers.target

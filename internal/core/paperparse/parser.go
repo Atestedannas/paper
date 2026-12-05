@@ -120,6 +120,15 @@ func parseElementsWithStyles(elements []bodyElement, styleLevels map[string]int)
 				paper.HasTOC = true
 				current = sectionTOC
 			}
+			// 保留正文区纯图片、纯公式、绘图或域代码段落的原生 XML，防止被当作空行过滤丢弃
+			if current == sectionBody && element.xml != "" &&
+				(strings.Contains(element.xml, "<w:drawing") ||
+					strings.Contains(element.xml, "<w:pict") ||
+					strings.Contains(element.xml, "<mc:AlternateContent") ||
+					strings.Contains(element.xml, "<m:oMath") ||
+					strings.Contains(element.xml, "<w:fldChar")) {
+				appendContentBlockWithXML(paper, "body", 0, "", element.xml)
+			}
 			continue
 		}
 		startsNewPage := pendingPageBoundary || hasPageBoundary
@@ -198,7 +207,7 @@ func parseElementsWithStyles(elements []bodyElement, styleLevels map[string]int)
 			}
 			if ok {
 				paper.Headings = append(paper.Headings, heading)
-				appendContentBlock(paper, "heading", heading.Level, text)
+				appendContentBlockWithXML(paper, "heading", heading.Level, text, element.xml)
 				current = sectionBody
 				continue
 			}
@@ -226,7 +235,7 @@ func parseElementsWithStyles(elements []bodyElement, styleLevels map[string]int)
 			appendContentBlock(paper, "acknowledgement", 0, text)
 		default:
 			paper.Body = append(paper.Body, text)
-			appendContentBlock(paper, "body", 0, text)
+			appendContentBlockWithXML(paper, "body", 0, text, element.xml)
 		}
 	}
 
@@ -420,12 +429,36 @@ func appendContentBlock(paper *ParsedPaper, kind string, level int, text string)
 	appendContentBlockWithXML(paper, kind, level, text, "")
 }
 
+func hasLosslessParagraphXML(trimmedXML string) bool {
+	if trimmedXML == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"<w:tbl", "<w:drawing", "<w:pict", "<mc:AlternateContent",
+		"<m:oMath", "<w:fldChar", "<w:instrText",
+		"<w:footnoteReference", "<w:endnoteReference",
+		"<w:bookmarkStart", "<w:hyperlink", "<w:numPr",
+	} {
+		if strings.Contains(trimmedXML, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func appendContentBlockWithXML(paper *ParsedPaper, kind string, level int, text string, rawXML string) {
 	text = strings.TrimSpace(text)
-	if text == "" {
+	trimmedXML := strings.TrimSpace(rawXML)
+	lossless := hasLosslessParagraphXML(trimmedXML)
+	if text == "" && !lossless {
 		return
 	}
-	paper.ContentBlocks = append(paper.ContentBlocks, ContentBlock{Kind: kind, Level: level, Text: text, XML: strings.TrimSpace(rawXML)})
+	// 仅表格或包含图片/公式/脚注/书签/编号/超链接/域的无损段落才保留原生 XML，纯文本段落保持 XML 为空以兼容既有语义断言。
+	storedXML := ""
+	if kind == "table" || lossless {
+		storedXML = trimmedXML
+	}
+	paper.ContentBlocks = append(paper.ContentBlocks, ContentBlock{Kind: kind, Level: level, Text: text, XML: storedXML})
 }
 
 func extractBodyElements(ctx context.Context, content []byte) ([]bodyElement, error) {

@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -13,8 +14,10 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
 	"github.com/paper-format-checker/backend/internal/core/workflow"
+	"github.com/paper-format-checker/backend/internal/database"
 	"github.com/paper-format-checker/backend/internal/service"
 	"gorm.io/gorm"
 )
@@ -38,6 +41,20 @@ func (f fakePaperWorkflowService) ConfirmJob(id string, userID uuid.UUID, confir
 		return nil, f.err
 	}
 	return f.job, nil
+}
+
+func (f fakePaperWorkflowService) GetTemplateProfileForReview(ctx context.Context, templateID string, userID uuid.UUID, isAdmin bool) (*service.TemplateProfileReviewView, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &service.TemplateProfileReviewView{TemplateCode: templateID, TemplateName: "demo-template"}, nil
+}
+
+func (f fakePaperWorkflowService) ConfirmTemplateProfile(ctx context.Context, input service.ConfirmTemplateProfileInput) (*service.TemplateProfileReviewView, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &service.TemplateProfileReviewView{TemplateCode: input.TemplateID, HasConfirmedOverrides: true}, nil
 }
 
 func (f fakePaperWorkflowService) CompileTemplate(context.Context, service.CompileTemplateInput) (*service.CompiledTemplateView, error) {
@@ -655,4 +672,542 @@ func performPaperWorkflowDownloadWithUserValue(t *testing.T, handler *PaperWorkf
 
 func containsWorkflowHandlerText(s string, substr string) bool {
 	return strings.Contains(s, substr)
+}
+
+func TestGetAndConfirmTemplateProfileHandlers(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	userID := uuid.New()
+	handler := NewPaperWorkflowHandler(fakePaperWorkflowService{})
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("user_id", userID)
+		c.Next()
+	})
+	router.GET("/api/v2/templates/:template_id/profile", handler.GetTemplateProfile)
+	router.PUT("/api/v2/templates/:template_id/profile/confirm", handler.ConfirmTemplateProfile)
+
+	getRec := httptest.NewRecorder()
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v2/templates/tpl-001/profile", nil)
+	router.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), "tpl-001") {
+		t.Fatalf("GET template profile = %d %s", getRec.Code, getRec.Body.String())
+	}
+
+	putRec := httptest.NewRecorder()
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v2/templates/tpl-001/profile/confirm", strings.NewReader(`{"note":"confirmed"}`))
+	putReq.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK || !strings.Contains(putRec.Body.String(), "has_confirmed_overrides") {
+		t.Fatalf("PUT template profile confirm = %d %s", putRec.Code, putRec.Body.String())
+	}
+}
+
+func TestIsWorkflowAdminRole(t *testing.T) {
+	cases := []struct {
+		role string
+		want bool
+	}{
+		{role: "admin", want: true},
+		{role: "super_admin", want: true},
+		{role: " ADMIN ", want: true},
+		{role: " SUPER_ADMIN ", want: true},
+		{role: "Super_Admin", want: true},
+		{role: "user", want: false},
+		{role: "", want: false},
+		{role: "   ", want: false},
+		{role: "admin_user", want: false},
+	}
+	for _, tc := range cases {
+		if got := isWorkflowAdminRole(tc.role); got != tc.want {
+			t.Errorf("isWorkflowAdminRole(%q) = %t, want %t", tc.role, got, tc.want)
+		}
+	}
+}
+
+func TestConfirmTemplateProfileRoleAndOwnershipBoundaries(t *testing.T) {
+	t.Chdir(t.TempDir())
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createUploadTemplateTestTables(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE TABLE format_template_rule_revisions (id TEXT PRIMARY KEY, format_template_id TEXT, format_rules TEXT, template_version TEXT, changed_by TEXT, created_at DATETIME)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO universities (id,name,abbr,description,tags) VALUES (1,'测试大学','TEST','描述','[]')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll("uploads", 0755); err != nil {
+		t.Fatal(err)
+	}
+	tplPath := filepath.Join("uploads", "tpl.docx")
+	if err := os.WriteFile(tplPath, templateUploadDOCX(t, "24"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	publicID := uuid.New()
+	privateID := uuid.New()
+	ownerID := uuid.New()
+	otherID := uuid.New()
+	adminID := uuid.New()
+	superAdminID := uuid.New()
+
+	if err := db.Exec(
+		`INSERT INTO format_templates (id,owner_user_id,template_id,name,university_id,document_type,subject,is_public,is_active,format_rules,file_path,golden_template_path,version) VALUES (?,NULL,'pub-tpl-001','公开模板',1,'本科论文','综合',1,1,'{}',?,?,'1.0')`,
+		publicID.String(), tplPath, tplPath,
+	).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(
+		`INSERT INTO format_templates (id,owner_user_id,template_id,name,university_id,document_type,subject,is_public,is_active,format_rules,file_path,golden_template_path,version) VALUES (?,?,'priv-tpl-001','私有模板',1,'本科论文','综合',0,1,'{}',?,?,'1.0')`,
+		privateID.String(), ownerID.String(), tplPath, tplPath,
+	).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	h := NewPaperWorkflowHandler(service.NewPaperWorkflowService(db))
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		if rawUID := c.GetHeader("X-Test-User"); rawUID != "" {
+			c.Set("user_id", uuid.MustParse(rawUID))
+		}
+		c.Set("role", c.GetHeader("X-Test-Role"))
+		c.Next()
+	})
+	router.GET("/api/v2/templates/:template_id/profile", h.GetTemplateProfile)
+	router.PUT("/api/v2/templates/:template_id/profile/confirm", h.ConfirmTemplateProfile)
+
+	cases := []struct {
+		name               string
+		templateParam      string
+		actorID            uuid.UUID
+		role               string
+		wantStatus         int
+		wantHasConfirmed   bool
+	}{
+		{
+			name:             "super_admin confirms public template",
+			templateParam:    publicID.String(),
+			actorID:          superAdminID,
+			role:             "super_admin",
+			wantStatus:       http.StatusOK,
+			wantHasConfirmed: true,
+		},
+		{
+			name:             "admin confirms public template",
+			templateParam:    publicID.String(),
+			actorID:          adminID,
+			role:             "admin",
+			wantStatus:       http.StatusOK,
+			wantHasConfirmed: true,
+		},
+		{
+			name:          "regular user cannot confirm public template",
+			templateParam: publicID.String(),
+			actorID:       otherID,
+			role:          "user",
+			wantStatus:    http.StatusForbidden,
+		},
+		{
+			name:             "private template owner confirms own template",
+			templateParam:    privateID.String(),
+			actorID:          ownerID,
+			role:             "user",
+			wantStatus:       http.StatusOK,
+			wantHasConfirmed: true,
+		},
+		{
+			name:          "other user cannot confirm private template",
+			templateParam: privateID.String(),
+			actorID:       otherID,
+			role:          "user",
+			wantStatus:    http.StatusNotFound,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := `{"styles":{"body":{"font_east_asia":"宋体","font_size_half_pt":"24","bold":false,"bold_set":true}},"note":"confirm test"}`
+			req := httptest.NewRequest(http.MethodPut, "/api/v2/templates/"+tc.templateParam+"/profile/confirm", strings.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Test-User", tc.actorID.String())
+			req.Header.Set("X-Test-Role", tc.role)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body = %s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantStatus == http.StatusOK {
+				var resp struct {
+					Data struct {
+						HasConfirmedOverrides bool `json:"has_confirmed_overrides"`
+					} `json:"data"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("unmarshal response: %v; body=%s", err, rec.Body.String())
+				}
+				if resp.Data.HasConfirmedOverrides != tc.wantHasConfirmed {
+					t.Fatalf("has_confirmed_overrides = %t, want %t", resp.Data.HasConfirmedOverrides, tc.wantHasConfirmed)
+				}
+
+				var rawResp map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &rawResp); err != nil {
+					t.Fatalf("unmarshal raw response: %v", err)
+				}
+				dataObj := rawResp["data"].(map[string]any)
+				profileObj := dataObj["profile"].(map[string]any)
+				stylesObj := profileObj["styles"].(map[string]any)
+				bodyObj := stylesObj["body"].(map[string]any)
+				boldVal, hasBold := bodyObj["bold"]
+				if !hasBold {
+					t.Fatalf("PUT confirm response missing explicit bold=false key in body: %v", bodyObj)
+				}
+				if b, isBool := boldVal.(bool); !isBool || b {
+					t.Fatalf("PUT confirm body.bold = %#v, want false", boldVal)
+				}
+				if bodyObj["bold_set"] != true {
+					t.Fatalf("PUT confirm body.bold_set = %#v, want true", bodyObj["bold_set"])
+				}
+
+				// 随后回读 GET /profile 验证显式 false 同样保留
+				getReq := httptest.NewRequest(http.MethodGet, "/api/v2/templates/"+tc.templateParam+"/profile", nil)
+				getReq.Header.Set("X-Test-User", tc.actorID.String())
+				getReq.Header.Set("X-Test-Role", tc.role)
+				getRec := httptest.NewRecorder()
+				router.ServeHTTP(getRec, getReq)
+				if getRec.Code != http.StatusOK {
+					t.Fatalf("GET after confirm status = %d, want 200; body=%s", getRec.Code, getRec.Body.String())
+				}
+				var rawGet map[string]any
+				if err := json.Unmarshal(getRec.Body.Bytes(), &rawGet); err != nil {
+					t.Fatalf("unmarshal GET response: %v", err)
+				}
+				getBodyObj := rawGet["data"].(map[string]any)["profile"].(map[string]any)["styles"].(map[string]any)["body"].(map[string]any)
+				getBoldVal, getHasBold := getBodyObj["bold"]
+				if !getHasBold || getBoldVal != false {
+					t.Fatalf("GET after confirm body.bold = %#v (exists=%t), want false", getBoldVal, getHasBold)
+				}
+			}
+		})
+	}
+
+	// 验证数字 university_id 不支持作为 template_id 查询
+	nonUUIDReq := httptest.NewRequest(http.MethodGet, "/api/v2/templates/115/profile", nil)
+	nonUUIDReq.Header.Set("X-Test-User", otherID.String())
+	nonUUIDReq.Header.Set("X-Test-Role", "user")
+	nonUUIDRec := httptest.NewRecorder()
+	router.ServeHTTP(nonUUIDRec, nonUUIDReq)
+	if nonUUIDRec.Code != http.StatusNotFound {
+		t.Fatalf("GET numeric university_id status = %d, want %d; body = %s", nonUUIDRec.Code, http.StatusNotFound, nonUUIDRec.Body.String())
+	}
+}
+
+func TestAuthorizePaperJobSupportsCaseInsensitiveAdminAndRBACRoles(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE system_settings (id integer PRIMARY KEY AUTOINCREMENT, key text UNIQUE, value text, description text, is_secret integer DEFAULT 0, created_at datetime, updated_at datetime)`,
+		`CREATE TABLE users (id text PRIMARY KEY, username text, email text, password_hash text, full_name text, avatar text, status text, role text, free_checks integer DEFAULT 0, is_free_user integer DEFAULT 0, wechat_open_id text, alipay_open_id text, created_at datetime, updated_at datetime)`,
+		`CREATE TABLE roles (id text PRIMARY KEY, name text, description text, type text, parent_id text, code text, sort_order integer DEFAULT 0, created_at datetime, updated_at datetime)`,
+		`CREATE TABLE user_roles (user_id text NOT NULL, role_id text NOT NULL, created_at datetime, PRIMARY KEY (user_id, role_id))`,
+		`INSERT INTO system_settings (key, value) VALUES ('payment_config', '{"is_check_free":false,"paper_download":19.9}')`,
+	} {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatalf("setup schema: %v", err)
+		}
+	}
+
+	oldDB := database.DB
+	database.DB = db
+	defer func() { database.DB = oldDB }()
+
+	superAdminUser := uuid.New()
+	rbacAdminUser := uuid.New()
+	regularUser := uuid.New()
+	superRoleID := uuid.New()
+
+	if err := db.Exec(`INSERT INTO users (id, username, role, is_free_user) VALUES (?, 'u1', 'SUPER_ADMIN', 0)`, superAdminUser.String()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO users (id, username, role, is_free_user) VALUES (?, 'u2', 'user', 0)`, rbacAdminUser.String()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO users (id, username, role, is_free_user) VALUES (?, 'u3', 'user', 0)`, regularUser.String()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO roles (id, name, code) VALUES (?, 'SuperAdmin', 'super_admin')`, superRoleID.String()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)`, rbacAdminUser.String(), superRoleID.String()).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewPaperWorkflowHandler(nil)
+	gin.SetMode(gin.TestMode)
+
+	for _, tc := range []struct {
+		name    string
+		userID  uuid.UUID
+		ctxRole string
+		wantErr bool
+	}{
+		{name: "DB SUPER_ADMIN", userID: superAdminUser, ctxRole: "", wantErr: false},
+		{name: "RBAC super_admin", userID: rbacAdminUser, ctxRole: "", wantErr: false},
+		{name: "context SUPER_ADMIN", userID: regularUser, ctxRole: " SUPER_ADMIN ", wantErr: false},
+		{name: "regular user denied", userID: regularUser, ctxRole: "user", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/v2/jobs", nil)
+			if tc.ctxRole != "" {
+				c.Set("role", tc.ctxRole)
+			}
+			_, _, authErr := h.authorizePaperJob(c, tc.userID)
+			if (authErr != nil) != tc.wantErr {
+				t.Fatalf("authorizePaperJob(%s) err=%v, wantErr=%t", tc.name, authErr, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestConfirmTemplateProfileRejectsNullAndMalformedRules(t *testing.T) {
+	t.Chdir(t.TempDir())
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createUploadTemplateTestTables(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE TABLE format_template_rule_revisions (id TEXT PRIMARY KEY, format_template_id TEXT, format_rules TEXT, template_version TEXT, changed_by TEXT, created_at DATETIME)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO universities (id,name,abbr,description,tags) VALUES (1,'测试大学','TEST','描述','[]')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll("uploads", 0755); err != nil {
+		t.Fatal(err)
+	}
+	tplPath := filepath.Join("uploads", "tpl_validate.docx")
+	if err := os.WriteFile(tplPath, templateUploadDOCX(t, "24"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	tplID := uuid.New()
+	adminID := uuid.New()
+	if err := db.Exec(
+		`INSERT INTO format_templates (id,owner_user_id,template_id,name,university_id,document_type,subject,is_public,is_active,format_rules,file_path,version) VALUES (?,NULL,'pub-val-001','校验测试模板',1,'本科论文','综合',1,1,'{}',?,'1.0')`,
+		tplID.String(), tplPath,
+	).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	h := NewPaperWorkflowHandler(service.NewPaperWorkflowService(db))
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("user_id", adminID)
+		c.Set("role", "super_admin")
+		c.Next()
+	})
+	router.PUT("/api/v2/templates/:template_id/profile/confirm", h.ConfirmTemplateProfile)
+
+	invalidPayloads := []struct {
+		name       string
+		body       string
+		wantStatus int
+	}{
+		{name: "json null", body: `null`, wantStatus: http.StatusBadRequest},
+		{name: "empty body", body: `   `, wantStatus: http.StatusBadRequest},
+		{name: "json array", body: `[]`, wantStatus: http.StatusBadRequest},
+		{name: "invalid font_size_half_pt unit", body: `{"styles":{"body":{"font_size_half_pt":"12pt"}}}`, wantStatus: http.StatusBadRequest},
+		{name: "negative font_size_half_pt", body: `{"styles":{"body":{"font_size_half_pt":"-24"}}}`, wantStatus: http.StatusBadRequest},
+		{name: "invalid alignment", body: `{"styles":{"body":{"alignment":"bogus"}}}`, wantStatus: http.StatusBadRequest},
+		{name: "invalid line_rule", body: `{"styles":{"body":{"line_rule":"invalid"}}}`, wantStatus: http.StatusBadRequest},
+		{name: "invalid line value", body: `{"styles":{"body":{"line":"1.5x"}}}`, wantStatus: http.StatusBadRequest},
+		{name: "negative page_setup twips", body: `{"page_setup":{"margin_top_twips":"-1418"}}`, wantStatus: http.StatusBadRequest},
+		{name: "invalid page_setup orientation", body: `{"page_setup":{"orientation":"diagonal"}}`, wantStatus: http.StatusBadRequest},
+		{name: "oversized body > 1MB", body: `{"note":"` + strings.Repeat("a", (1<<20)+16) + `"}`, wantStatus: http.StatusRequestEntityTooLarge},
+	}
+
+	for _, tc := range invalidPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/api/v2/templates/"+tplID.String()+"/profile/confirm", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("%s: status = %d, want %d; body = %s", tc.name, rec.Code, tc.wantStatus, rec.Body.String())
+			}
+		})
+	}
+
+	// 确保上述拦截后模板未被错误标记为已确认
+	var rawRules string
+	if err := db.Raw(`SELECT format_rules FROM format_templates WHERE id = ?`, tplID.String()).Scan(&rawRules).Error; err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rawRules, "v2_confirmed_profile") {
+		t.Fatalf("invalid requests should not persist v2_confirmed_profile, got %s", rawRules)
+	}
+}
+
+func TestGetAndConfirmUnpublishedSchoolTemplateForAdminVsUser(t *testing.T) {
+	t.Chdir(t.TempDir())
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createUploadTemplateTestTables(db); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE format_template_rule_revisions (id TEXT PRIMARY KEY, format_template_id TEXT, format_rules TEXT, template_version TEXT, changed_by TEXT, created_at DATETIME)`,
+		`CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT, email TEXT, password_hash TEXT, full_name TEXT, avatar TEXT, status TEXT, role TEXT, free_checks INTEGER DEFAULT 0, is_free_user INTEGER DEFAULT 0, wechat_open_id TEXT, alipay_open_id TEXT, created_at DATETIME, updated_at DATETIME)`,
+		`CREATE TABLE roles (id TEXT PRIMARY KEY, name TEXT, description TEXT, type TEXT, parent_id TEXT, code TEXT, sort_order INTEGER DEFAULT 0, created_at DATETIME, updated_at DATETIME)`,
+		`CREATE TABLE user_roles (user_id TEXT NOT NULL, role_id TEXT NOT NULL, created_at DATETIME, PRIMARY KEY (user_id, role_id))`,
+	} {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Exec(`INSERT INTO universities (id,name,abbr,description,tags) VALUES (1,'测试大学','TEST','描述','[]')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll("uploads", 0755); err != nil {
+		t.Fatal(err)
+	}
+	tplPath := filepath.Join("uploads", "unpublished_school.docx")
+	if err := os.WriteFile(tplPath, templateUploadDOCX(t, "24"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldDB := database.DB
+	database.DB = db
+	defer func() { database.DB = oldDB }()
+
+	unpublishedSchoolID := uuid.New()
+	privateOtherID := uuid.New()
+	privateOwnerID := uuid.New()
+	regularUserID := uuid.New()
+	adminID := uuid.New()
+	rbacAdminID := uuid.New()
+	superRoleID := uuid.New()
+
+	if err := db.Exec(`INSERT INTO users (id, username, role) VALUES (?, 'rbac-admin', 'user')`, rbacAdminID.String()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO roles (id, name, code) VALUES (?, 'SuperAdmin', 'SUPER_ADMIN')`, superRoleID.String()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)`, rbacAdminID.String(), superRoleID.String()).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Exec(
+		`INSERT INTO format_templates (id,owner_user_id,template_id,name,university_id,document_type,subject,is_public,is_active,format_rules,file_path,version) VALUES (?,NULL,'unpub-school-001','未公开校级模板',1,'本科论文','综合',0,1,'{}',?,'1.0')`,
+		unpublishedSchoolID.String(), tplPath,
+	).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(
+		`INSERT INTO format_templates (id,owner_user_id,template_id,name,university_id,document_type,subject,is_public,is_active,format_rules,file_path,version) VALUES (?,?,'priv-other-001','他人私有模板',1,'本科论文','综合',0,1,'{}',?,'1.0')`,
+		privateOtherID.String(), privateOwnerID.String(), tplPath,
+	).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	h := NewPaperWorkflowHandler(service.NewPaperWorkflowService(db))
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("user_id", uuid.MustParse(c.GetHeader("X-Test-User")))
+		c.Set("role", c.GetHeader("X-Test-Role"))
+		c.Next()
+	})
+	router.GET("/api/v2/templates/:template_id/profile", h.GetTemplateProfile)
+	router.PUT("/api/v2/templates/:template_id/profile/confirm", h.ConfirmTemplateProfile)
+
+	// 1. 管理员（大小写/空白/RBAC）可访问并确认未公开校级模板
+	for _, actor := range []struct {
+		name string
+		uid  uuid.UUID
+		role string
+	}{
+		{"admin", adminID, "admin"},
+		{"uppercase super_admin", adminID, " SUPER_ADMIN "},
+		{"RBAC SUPER_ADMIN with user primary role", rbacAdminID, "user"},
+	} {
+		t.Run("get & confirm unpublished school as "+actor.name, func(t *testing.T) {
+			getReq := httptest.NewRequest(http.MethodGet, "/api/v2/templates/"+unpublishedSchoolID.String()+"/profile", nil)
+			getReq.Header.Set("X-Test-User", actor.uid.String())
+			getReq.Header.Set("X-Test-Role", actor.role)
+			getRec := httptest.NewRecorder()
+			router.ServeHTTP(getRec, getReq)
+			if getRec.Code != http.StatusOK {
+				t.Fatalf("GET status = %d, want 200; body = %s", getRec.Code, getRec.Body.String())
+			}
+
+			putReq := httptest.NewRequest(http.MethodPut, "/api/v2/templates/"+unpublishedSchoolID.String()+"/profile/confirm", strings.NewReader(`{"note":"admin unpublished ok"}`))
+			putReq.Header.Set("Content-Type", "application/json")
+			putReq.Header.Set("X-Test-User", actor.uid.String())
+			putReq.Header.Set("X-Test-Role", actor.role)
+			putRec := httptest.NewRecorder()
+			router.ServeHTTP(putRec, putReq)
+			if putRec.Code != http.StatusOK {
+				t.Fatalf("PUT status = %d, want 200; body = %s", putRec.Code, putRec.Body.String())
+			}
+		})
+	}
+
+	// 2. 普通用户访问/确认未公开校级模板返回 404 且文案为 "template not found"
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		target := "/api/v2/templates/" + unpublishedSchoolID.String() + "/profile"
+		var bodyReader *strings.Reader
+		if method == http.MethodPut {
+			target += "/confirm"
+			bodyReader = strings.NewReader(`{"note":"should fail"}`)
+		} else {
+			bodyReader = strings.NewReader("")
+		}
+		req := httptest.NewRequest(method, target, bodyReader)
+		if method == http.MethodPut {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("X-Test-User", regularUserID.String())
+		req.Header.Set("X-Test-Role", "user")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `"template not found"`) {
+			t.Fatalf("%s unpublished school as regular user: status=%d body=%s, want 404 with template not found", method, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. 管理员访问/确认他人私有模板仍严格返回 404（template not found）
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		target := "/api/v2/templates/" + privateOtherID.String() + "/profile"
+		var bodyReader *strings.Reader
+		if method == http.MethodPut {
+			target += "/confirm"
+			bodyReader = strings.NewReader(`{"note":"should fail"}`)
+		} else {
+			bodyReader = strings.NewReader("")
+		}
+		req := httptest.NewRequest(method, target, bodyReader)
+		if method == http.MethodPut {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("X-Test-User", adminID.String())
+		req.Header.Set("X-Test-Role", "super_admin")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `"template not found"`) {
+			t.Fatalf("%s other private template as admin: status=%d body=%s, want 404 with template not found", method, rec.Code, rec.Body.String())
+		}
+	}
 }
