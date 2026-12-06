@@ -227,35 +227,35 @@ type PageSetupRule struct {
 }
 
 type RulePack struct {
-	CitationStyle            string   `json:"citation_style,omitempty"`
-	ReferenceStandard        string   `json:"reference_standard,omitempty"`
-	FigureNumbering          string   `json:"figure_numbering,omitempty"`
-	TableNumbering           string   `json:"table_numbering,omitempty"`
-	FormulaNumbering         string   `json:"formula_numbering,omitempty"`
-	TableStyle               string   `json:"table_style,omitempty"`
-	NotesStyle               string   `json:"notes_style,omitempty"`
-	RequiredSections         []string `json:"required_sections,omitempty"`
-	RequiredFields           []string `json:"required_fields,omitempty"`
-	TitleMaxCNChars          int      `json:"title_max_cn_chars,omitempty"`
-	TitleMaxENWords          int      `json:"title_max_en_words,omitempty"`
-	KeywordMin               int      `json:"keyword_min,omitempty"`
-	KeywordMax               int      `json:"keyword_max,omitempty"`
-	HeadingNumbering         string   `json:"heading_numbering,omitempty"`
-	BodyMinChars             int      `json:"body_min_chars,omitempty"`
-	ReferenceMinCount        int      `json:"reference_min_count,omitempty"`
-	ReferenceForeignRatioMin float64  `json:"reference_foreign_ratio_min,omitempty"`
-	HeaderPolicy             string   `json:"header_policy,omitempty"`
-	OddHeaderText            string   `json:"odd_header_text,omitempty"`
-	EvenHeaderText           string   `json:"even_header_text,omitempty"`
-	HeaderLine               string   `json:"header_line,omitempty"`
-	PageNumbering            string   `json:"page_numbering,omitempty"`
-	FrontPageFormat          string   `json:"front_page_format,omitempty"`
-	BodyPageFormat           string   `json:"body_page_format,omitempty"`
-	BodyPageStart            int      `json:"body_page_start,omitempty"`
-	BodyPageWrapper          string   `json:"body_page_wrapper,omitempty"`
-	HeadingLevels            []string `json:"heading_levels,omitempty"`
-	FigureCaptionPosition    string   `json:"figure_caption_position,omitempty"`
-	TableCaptionPosition     string   `json:"table_caption_position,omitempty"`
+	CitationStyle              string   `json:"citation_style,omitempty"`
+	ReferenceStandard          string   `json:"reference_standard,omitempty"`
+	FigureNumbering            string   `json:"figure_numbering,omitempty"`
+	TableNumbering             string   `json:"table_numbering,omitempty"`
+	FormulaNumbering           string   `json:"formula_numbering,omitempty"`
+	TableStyle                 string   `json:"table_style,omitempty"`
+	NotesStyle                 string   `json:"notes_style,omitempty"`
+	RequiredSections           []string `json:"required_sections,omitempty"`
+	RequiredFields             []string `json:"required_fields,omitempty"`
+	TitleMaxCNChars            int      `json:"title_max_cn_chars,omitempty"`
+	TitleMaxENWords            int      `json:"title_max_en_words,omitempty"`
+	KeywordMin                 int      `json:"keyword_min,omitempty"`
+	KeywordMax                 int      `json:"keyword_max,omitempty"`
+	HeadingNumbering           string   `json:"heading_numbering,omitempty"`
+	BodyMinChars               int      `json:"body_min_chars,omitempty"`
+	ReferenceMinCount          int      `json:"reference_min_count,omitempty"`
+	ReferenceForeignRatioMin   float64  `json:"reference_foreign_ratio_min,omitempty"`
+	HeaderPolicy               string   `json:"header_policy,omitempty"`
+	OddHeaderText              string   `json:"odd_header_text,omitempty"`
+	EvenHeaderText             string   `json:"even_header_text,omitempty"`
+	HeaderLine                 string   `json:"header_line,omitempty"`
+	PageNumbering              string   `json:"page_numbering,omitempty"`
+	FrontPageFormat            string   `json:"front_page_format,omitempty"`
+	BodyPageFormat             string   `json:"body_page_format,omitempty"`
+	BodyPageStart              int      `json:"body_page_start,omitempty"`
+	BodyPageWrapper            string   `json:"body_page_wrapper,omitempty"`
+	HeadingLevels              []string `json:"heading_levels,omitempty"`
+	FigureCaptionPosition      string   `json:"figure_caption_position,omitempty"`
+	TableCaptionPosition       string   `json:"table_caption_position,omitempty"`
 	CaptionStyleKey            string   `json:"caption_style_key,omitempty"`
 	CaptionSeparator           string   `json:"caption_separator,omitempty"`
 	Heading1StylePattern       string   `json:"heading1_style_pattern,omitempty"`
@@ -266,8 +266,15 @@ type RulePack struct {
 	TableContinuedCaption      bool     `json:"table_continued_caption,omitempty"`
 	TableContinuedCaptionStyle string   `json:"table_continued_caption_style,omitempty"`
 	ReferenceStyle             string   `json:"reference_style,omitempty"`
-	BlindReview              bool     `json:"blind_review,omitempty"`
-	BlindReviewSet           bool     `json:"blind_review_set,omitempty"`
+	ChapterBlankLineBefore     bool     `json:"chapter_blank_line_before,omitempty"`
+	ChapterBlankLineAfter      bool     `json:"chapter_blank_line_after,omitempty"`
+	DynamicChapterHeader       bool     `json:"dynamic_chapter_header,omitempty"`
+	HeaderLeftText             string   `json:"header_left_text,omitempty"`
+	DuplexPageThreshold        int      `json:"duplex_page_threshold,omitempty"`
+	KeywordsPrefixBold         bool     `json:"keywords_prefix_bold,omitempty"`
+	CoverRequiredFields        []string `json:"cover_required_fields,omitempty"`
+	BlindReview                bool     `json:"blind_review,omitempty"`
+	BlindReviewSet             bool     `json:"blind_review_set,omitempty"`
 }
 
 type HeaderFooterRule struct {
@@ -683,17 +690,37 @@ func Build(ctx context.Context, templatePath string, opts Options) (*Profile, er
 		return nil, err
 	}
 	profile, err := Extract(templatePath)
-	if err != nil {
+	sampleOnlyBodyConflict := err != nil && profile != nil && !opts.DisableExemplarConsensus && isSampleOnlyBodyConflict(profile.Conflicts)
+	if err != nil && !sampleOnlyBodyConflict {
 		return nil, err
 	}
 	AttachRulePackSidecar(profile, templatePath)
 	if !opts.DisableExemplarConsensus {
 		ApplyExemplarClusterAndPrecedence(profile, templatePath, opts.PreferredSample)
 	}
+	if sampleOnlyBodyConflict {
+		bodyRule := profile.Styles["body"]
+		if !bodyRule.BoldSet || strings.Contains(bodyRule.BoldEvidence, "conflict") {
+			return nil, err
+		}
+		profile.Conflicts = nil
+	}
 	if opts.AIEnabled && opts.AIClient != nil {
 		AttachAISummary(ctx, profile, opts.AIClient)
 	}
 	return profile, nil
+}
+
+func isSampleOnlyBodyConflict(conflicts []RuleConflict) bool {
+	if len(conflicts) == 0 {
+		return false
+	}
+	for _, c := range conflicts {
+		if c.Role != "body" || !strings.HasPrefix(c.Evidence, "conflicting_body_samples:") {
+			return false
+		}
+	}
+	return true
 }
 
 func extractThemeFontResolver(pkg *ooxmlpkg.DocxPackage, stylesXML string) themeFontResolver {

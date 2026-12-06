@@ -194,6 +194,8 @@ func ApplyRoleFormatPlan(ctx context.Context, path string, profile *templateprof
 		return 0, fmt.Errorf("missing %s", documentTarget)
 	}
 	updated, count := applyRoleFormatPlanToDocumentXML(string(content), profile, assignments, figureEffectiveImageStyles(path, string(content)))
+	updated, styleCount := normalizeInheritedIndentUnitsInPackage(pkg, updated, profile, assignments, true)
+	count += styleCount
 	pkg.Set(documentTarget, []byte(updated))
 	if err := pkg.Write(path); err != nil {
 		return 0, err
@@ -227,8 +229,9 @@ func CheckRoleFormatPlan(ctx context.Context, path string, profile *templateprof
 	if !ok {
 		return 0, fmt.Errorf("missing %s", documentTarget)
 	}
-	_, count := applyRoleFormatPlanToDocumentXML(string(content), profile, assignments, figureEffectiveImageStyles(path, string(content)))
-	return count, nil
+	updated, count := applyRoleFormatPlanToDocumentXML(string(content), profile, assignments, figureEffectiveImageStyles(path, string(content)))
+	_, styleCount := normalizeInheritedIndentUnitsInPackage(pkg, updated, profile, assignments, false)
+	return count + styleCount, nil
 }
 
 // ValidateRoleFormatPlan re-reads the saved DOCX and compares every explicit
@@ -550,6 +553,10 @@ func applyRoleFormatPlanToDocumentXML(documentXML string, profile *templateprofi
 			if split, ok := splitEnglishAbstractLabel(next, profile, item.RuleKey); ok {
 				next = split
 			}
+		}
+		if item.Role == "keywords_cn" {
+			next = applyInlineLabel(next, profile, "keywords_cn", "关键词：")
+			next = applyInlineLabel(next, profile, "keywords_cn", "关键词:")
 		}
 		if item.Role == "keywords_en" {
 			next = applyInlineLabel(next, profile, "keywords_en", "Key words:")

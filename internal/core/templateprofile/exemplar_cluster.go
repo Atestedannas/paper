@@ -2,6 +2,7 @@ package templateprofile
 
 import (
 	"fmt"
+	"html"
 	"reflect"
 	"regexp"
 	"sort"
@@ -24,22 +25,58 @@ var (
 	clusterCaptionSepDotPat    = regexp.MustCompile(`[图表]\s*\d+[.．]\d+`)
 	clusterCaptionSepHyphenPat = regexp.MustCompile(`[图表]\s*\d+[-—–]\d+`)
 	clusterSpacedTwoCharTitle  = regexp.MustCompile(`^(?:摘\s+要|目\s+录|目\s+次|致\s+谢|谢\s+辞)$`)
+	clusterDecimalH2ScanPat    = regexp.MustCompile(`^\d+\.\d+(?:\s*\S|$)`)
+	clusterDecimalSingleDotPat = regexp.MustCompile(`^\d+[、.．]\s*\S`)
+	clusterBareDecimalDotPat   = regexp.MustCompile(`^\d+[.．]\s*$`)
+	clusterTrailingParenPat    = regexp.MustCompile(`^(.*?)\s*[（(]([^（）()]{3,80})[）)]\s*$`)
+	clusterBodyPlaceholderPat  = regexp.MustCompile(`(?:正文|论文内容|内容文字|××××|xxxx|XXXX)`)
+	clusterCompactDecimalH1Pat = regexp.MustCompile(`^[1-9]\d*[\p{Han}]{2,24}$`)
+	clusterDuplexThresholdPat  = regexp.MustCompile(`(\d+)\s*页以上的?用双面`)
+	clusterDynamicHeaderReqPat = regexp.MustCompile(`(?:右对齐为各章章名|页眉为一级标题|右页居中为各章章名)`)
 )
 
 // DetectStudentPreferredSample 根据学生原稿的一级标题特征自动判断应匹配范例中的理工(science)还是文科(arts)区间。
 func DetectStudentPreferredSample(headingTexts []string) string {
+	return DetectStudentPreferredSampleWithMajor("", headingTexts)
+}
+
+// DetectStudentPreferredSampleWithMajor 结合专业名称与标题序号体系判断应匹配的范本分科（理工/文科）。
+func DetectStudentPreferredSampleWithMajor(major string, headingTexts []string) string {
 	sciVotes, artsVotes := 0, 0
 	for _, raw := range headingTexts {
 		t := strings.TrimSpace(raw)
 		switch {
 		case exemplarArtsH1Pattern.MatchString(t) || exemplarArtsH2Pattern.MatchString(t):
 			artsVotes++
-		case exemplarSciH1Pattern.MatchString(t) || exemplarSciH2Pattern.MatchString(t):
+		case exemplarSciH1Pattern.MatchString(t) || exemplarSciH2Pattern.MatchString(t) || clusterCompactDecimalH1Pat.MatchString(t):
 			sciVotes++
 		}
 	}
 	if artsVotes > sciVotes && artsVotes > 0 {
 		return SampleArts
+	}
+	if sciVotes > artsVotes && sciVotes > 0 {
+		return SampleScience
+	}
+	m := strings.TrimSpace(major)
+	if m != "" {
+		hasArtsMajor := false
+		for _, kw := range []string{"文科", "汉语言", "法学", "工商", "经管", "会计", "英语", "新闻", "中文", "旅游", "市场营销", "财务", "行政", "人力资源"} {
+			if strings.Contains(m, kw) {
+				hasArtsMajor = true
+				break
+			}
+		}
+		hasSciMajor := false
+		for _, kw := range []string{"软件", "计算机", "工程", "医学", "护理", "电子", "机械", "土木", "信息", "自动化", "数学", "物理", "化学", "生物"} {
+			if strings.Contains(m, kw) {
+				hasSciMajor = true
+				break
+			}
+		}
+		if hasArtsMajor && !hasSciMajor {
+			return SampleArts
+		}
 	}
 	return SampleScience
 }
@@ -83,10 +120,28 @@ func ApplyExemplarClusterAndPrecedence(profile *Profile, templatePath string, pr
 
 	// 2. 扫描选定范本区间的所有真实段落样本（含无样式 Direct Formatting 实例）
 	rawParas := collectOuterParagraphRawXMLs(docXML)
-	startIdx, endIdx := resolveSampleParagraphBounds(len(rawParas), profile.Scope, targetSample)
+	startIdx, endIdx := resolveSampleParagraphBoundsWithGuide(rawParas, profile.Scope, targetSample)
+	styleRoleByID := buildExemplarStyleRoleMap(styleSet)
+
+	// 预扫描选定范本区间的二级十进制编号（1.1 ...），用于精确区分 "1、/1." 是一级章还是文科三级条
+	hasDecimalH2 := false
+	for i := startIdx; i < endIdx && i < len(rawParas); i++ {
+		if rawParas[i].inTable {
+			continue
+		}
+		h, _ := ExtractParagraphHostAndCallouts(rawParas[i].raw)
+		ht := strings.TrimSpace(h)
+		if ht == "" || strings.Contains(ht, "……") || strings.Contains(ht, "...") {
+			continue
+		}
+		if clusterDecimalH2ScanPat.MatchString(ht) && len([]rune(ht)) <= 48 && !strings.HasSuffix(ht, "。") {
+			hasDecimalH2 = true
+			break
+		}
+	}
 
 	roleSamples := map[string][]StyleRule{}
-	var inTOC, inRefs, inThanks, inAbsCN, inAbsEN bool
+	var inTOC, inRefs, inThanks, inAbsCN, inAbsEN, inBody bool
 	twoCharSpacedVotes, twoCharCompactVotes := 0, 0
 	dotCaptionVotes, hyphenCaptionVotes := 0, 0
 	h1PatternVotes := map[string]int{}
@@ -97,36 +152,74 @@ func ApplyExemplarClusterAndPrecedence(profile *Profile, templatePath string, pr
 		if trimmed == "" || trimmed == "……" || trimmed == "..." {
 			continue
 		}
-		if IsInstructionCalloutText(trimmed) && len([]rune(trimmed)) < 32 && !exemplarTableCaptionLinePattern.MatchString(trimmed) && !exemplarFigureCaptionLinePattern.MatchString(trimmed) {
-			// 跳过纯格式提示伪段落（如“（宋体小四）”）
+
+		// 检查行内括号批注（如 "摘 要（黑体小3，居中）"、"（节的标题----小三号仿宋加黑）"）
+		inlineRole, hostWithoutNote, inlineNote := splitInlineInstructionNote(trimmed)
+		if inlineRole == "" && IsInstructionCalloutText(trimmed) && len([]rune(trimmed)) < 32 &&
+			!isExemplarCaptionText(trimmed, true) && !isExemplarCaptionText(trimmed, false) {
 			if strings.HasPrefix(trimmed, "（") || strings.HasPrefix(trimmed, "(") {
 				continue
 			}
 		}
 
+		effectiveText := trimmed
+		if hostWithoutNote != "" {
+			effectiveText = hostWithoutNote
+		}
 		cleanParaXML, _ := StripInstructionCalloutsFromXML(rawParas[i].raw)
-		compact := strings.Join(strings.Fields(trimmed), "")
+		if hostWithoutNote != "" && inlineNote != "" {
+			cleanParaXML = stripTrailingNoteRunsFromParaXML(cleanParaXML, hostWithoutNote)
+			if parsed := ParseCalloutFormatRule(inlineNote); parsed.FontEastAsia != "" || parsed.FontASCII != "" || parsed.FontSizeHalfPt != "" || parsed.BoldSet || parsed.Alignment != "" || parsed.Line != "" || parsed.FirstLineChars != "" {
+				targetRole := inlineRole
+				if targetRole == "" {
+					targetRole = inferExemplarHostRoleWithContext(effectiveText, rawParas[i].inTable, inTOC, inRefs, inThanks, inAbsCN, inAbsEN, inBody, extractParaStyleIDFromXML(cleanParaXML), styleRoleByID, hasDecimalH2)
+				}
+				if targetRole != "" && targetRole != "body" {
+					calloutBindings = append(calloutBindings, CalloutRoleBinding{
+						Role:           targetRole,
+						ParagraphIndex: i,
+						HostText:       effectiveText,
+						CalloutText:    inlineNote,
+						Parsed:         parsed,
+						InTable:        rawParas[i].inTable,
+					})
+				}
+			}
+		}
+
+		compact := strings.Join(strings.Fields(effectiveText), "")
 		lower := strings.ToLower(compact)
+		pStyleID := extractParaStyleIDFromXML(cleanParaXML)
+		isTOCLine := hasTOCLeader(effectiveText) ||
+			strings.Contains(effectiveText, "……") ||
+			strings.Contains(effectiveText, "...") ||
+			strings.HasPrefix(styleRoleByID[pStyleID], "toc_") ||
+			strings.Contains(cleanParaXML, "PAGEREF")
 
 		if !rawParas[i].inTable {
 			switch {
 			case compact == "摘要" || compact == "中文摘要":
-				inAbsCN, inAbsEN, inTOC, inRefs, inThanks = true, false, false, false, false
+				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, inBody = true, false, false, false, false, false
 			case lower == "abstract":
-				inAbsCN, inAbsEN, inTOC, inRefs, inThanks = false, true, false, false, false
+				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, inBody = false, true, false, false, false, false
 			case compact == "目录" || compact == "目次":
-				inAbsCN, inAbsEN, inTOC, inRefs, inThanks = false, false, true, false, false
-			case compact == "参考文献":
-				inAbsCN, inAbsEN, inTOC, inRefs, inThanks = false, false, false, true, false
+				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, inBody = false, false, true, false, false, false
+			case compact == "参考文献" || compact == "主要参考文献":
+				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, inBody = false, false, false, true, false, false
 			case compact == "致谢" || compact == "谢辞":
-				inAbsCN, inAbsEN, inTOC, inRefs, inThanks = false, false, false, false, true
-			case inferExemplarHeadingLevel(trimmed) == 1 && !strings.Contains(trimmed, "……"):
-				inAbsCN, inAbsEN, inTOC, inRefs, inThanks = false, false, false, false, false
+				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, inBody = false, false, false, false, true, false
+			case isBackmatterHeading(compact):
+				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, inBody = false, false, false, false, false, false
+			case !isTOCLine && (inferExemplarHeadingLevelWithContext(effectiveText, pStyleID, styleRoleByID, hasDecimalH2) == 1 || inlineRole == "heading_1"):
+				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, inBody = false, false, false, false, false, true
+			}
+			if inTOC && !isTOCLine && inferExemplarHeadingLevelWithContext(effectiveText, pStyleID, styleRoleByID, hasDecimalH2) >= 2 {
+				inTOC, inBody = false, true
 			}
 
 			// 观测双字居中标题是否间隔两字符
 			if compact == "摘要" || compact == "目录" || compact == "目次" || compact == "致谢" || compact == "谢辞" {
-				if clusterSpacedTwoCharTitle.MatchString(trimmed) {
+				if clusterSpacedTwoCharTitle.MatchString(effectiveText) {
 					twoCharSpacedVotes++
 				} else {
 					twoCharCompactVotes++
@@ -134,24 +227,30 @@ func ApplyExemplarClusterAndPrecedence(profile *Profile, templatePath string, pr
 			}
 		}
 
-		role := inferExemplarHostRole(trimmed, rawParas[i].inTable, inTOC, inRefs, inThanks, inAbsCN, inAbsEN)
+		role := inlineRole
+		if role == "" {
+			role = inferExemplarHostRoleWithContext(effectiveText, rawParas[i].inTable, inTOC, inRefs, inThanks, inAbsCN, inAbsEN, inBody, pStyleID, styleRoleByID, hasDecimalH2)
+		}
 		if !rawParas[i].inTable && (strings.HasPrefix(compact, "关键词") || strings.HasPrefix(lower, "keywords")) {
 			inAbsCN, inAbsEN = false, false
 		}
 		if role == "" {
 			continue
 		}
+		if role == "heading_1" && !inTOC && !rawParas[i].inTable {
+			inBody = true
+		}
 
 		// 统计标题与题注编号模式
 		if role == "heading_1" {
-			if pat := classifyHeading1LiteralPattern(trimmed); pat != "" {
+			if pat := classifyHeading1LiteralPattern(effectiveText); pat != "" {
 				h1PatternVotes[pat]++
 			}
 		}
 		if role == "table_caption" || role == "figure_caption" {
-			if clusterCaptionSepDotPat.MatchString(trimmed) {
+			if clusterCaptionSepDotPat.MatchString(effectiveText) {
 				dotCaptionVotes++
-			} else if clusterCaptionSepHyphenPat.MatchString(trimmed) {
+			} else if clusterCaptionSepHyphenPat.MatchString(effectiveText) {
 				hyphenCaptionVotes++
 			}
 		}
@@ -161,11 +260,34 @@ func ApplyExemplarClusterAndPrecedence(profile *Profile, templatePath string, pr
 		resolved.Bold, resolved.BoldSet, resolved.BoldEvidence = resolveParagraphBold(formattedInput, styleSet)
 		resolved.Italic, resolved.ItalicSet, resolved.ItalicEvidence = resolveParagraphEmphasis(formattedInput, styleSet, true)
 		recoverDominantRunProperties(&resolved)
-		roleSamples[role] = append(roleSamples[role], resolved)
+
+		// 正文候选严格剔除居中/右对齐伪正文（如未识别为图注的图片标题、公式说明、排版指南句子）
+		if role == "body" {
+			if resolved.Alignment == "center" || resolved.Alignment == "right" {
+				continue
+			}
+			if isGuideSentenceNotBody(effectiveText) {
+				continue
+			}
+		}
+
+		if strings.HasPrefix(role, "toc_") {
+			roleSamples[role] = append(roleSamples[role], resolved)
+			switch role {
+			case "toc_1":
+				roleSamples["toc_entry"] = append(roleSamples["toc_entry"], resolved)
+			case "toc_2":
+				roleSamples["toc_entry_2"] = append(roleSamples["toc_entry_2"], resolved)
+			case "toc_3":
+				roleSamples["toc_entry_3"] = append(roleSamples["toc_entry_3"], resolved)
+			}
+		} else {
+			roleSamples[role] = append(roleSamples[role], resolved)
+		}
 	}
 
-	// 3. 动态提取范例表格边框（三线表线宽）与全文明文补充特征
-	extractExemplarTableAndNumberingRules(profile, docXML, calloutBindings, twoCharSpacedVotes, twoCharCompactVotes, dotCaptionVotes, hyphenCaptionVotes, h1PatternVotes)
+	// 3. 动态提取范例表格边框（三线表线宽）与全文明文补充特征（含章标题空行、动态页眉、单双面阈值、关键词前缀加粗）
+	extractExemplarTableAndNumberingRules(profile, docXML, parts.Headers, rawParas, startIdx, endIdx, calloutBindings, twoCharSpacedVotes, twoCharCompactVotes, dotCaptionVotes, hyphenCaptionVotes, h1PatternVotes)
 
 	// 4. 应用浮动批注框的高优显式规则（优先级 2，仅次于 user_reviewed_requirement）
 	if profile.Styles == nil {
@@ -193,8 +315,17 @@ func ApplyExemplarClusterAndPrecedence(profile *Profile, templatePath string, pr
 		profile.Styles[role] = current
 	}
 
-	// 同步 heading_1 与 body_start、abstract_cn 与 abstract_title，确保首章与标题角色规则一致
+	// 6. 规范条文句法兜底与 styles.xml 声明式标题样式兜底，补齐缺失核心角色
+	supplementMissingRolesFromGuideAndStyleDefs(profile, rawParas, styleSet, numbering)
+
+	// 6.5 精细化对齐：居中标题/题注清首行缩进、缺失西文字体回填、参考文献悬挂缩进
+	finalizeClusterRoleRefinements(profile, styleSet, calloutBindings)
+
+	// 7. 同步 heading_1 与 body_start、abstract_cn 与 abstract_title，确保首章与标题角色规则一致
 	syncHeading1AndBodyStart(profile.Styles)
+
+	// 8. 规范化复合字体名（如 "宋体;SimSun" -> "宋体"），防止样式比对因拼音别名后缀失配
+	normalizeCompositeFontNamesInProfile(profile)
 }
 
 func classifyHeading1LiteralPattern(trimmed string) string {
@@ -224,7 +355,7 @@ func recoverDominantRunProperties(rule *StyleRule) {
 		rule.PropertyEvidence = map[string]PropertyEvidence{}
 	}
 	v := reflect.ValueOf(rule).Elem()
-	for _, fieldName := range []string{"FontEastAsia", "FontASCII", "FontHAnsi", "FontSizeHalfPt"} {
+	for _, fieldName := range []string{"FontEastAsia", "FontASCII", "FontHAnsi", "FontCS", "FontSizeHalfPt", "ComplexSizeHalfPt"} {
 		ev := rule.PropertyEvidence[fieldName]
 		if ev.State != "mixed" && v.FieldByName(fieldName).String() != "" {
 			continue
@@ -312,12 +443,16 @@ func countApplicableRunesForSlot(fieldName, text string) int {
 func extractExemplarTableAndNumberingRules(
 	profile *Profile,
 	docXML string,
+	headers []templatePart,
+	rawParas []outerParagraphSpan,
+	startIdx, endIdx int,
 	callouts []CalloutRoleBinding,
 	twoCharSpacedVotes, twoCharCompactVotes int,
 	dotCaptionVotes, hyphenCaptionVotes int,
 	h1PatternVotes map[string]int,
 ) {
-	// 1. 双字居中标题空格规则
+	// 1. 双字居中标题空格规则、图表位置、章标题前后空一行及关键词加粗标志
+	chapterBlankCalloutHits := 0
 	for _, b := range callouts {
 		if b.Parsed.TwoCharCenterTitleSpace {
 			profile.RulePack.TwoCharTitleSpaced = true
@@ -328,9 +463,64 @@ func extractExemplarTableAndNumberingRules(
 		if b.Parsed.FigureCaptionPosition != "" && profile.RulePack.FigureCaptionPosition == "" {
 			profile.RulePack.FigureCaptionPosition = b.Parsed.FigureCaptionPosition
 		}
+		if b.Parsed.BlankLineHint && (b.Role == "heading_1" || b.Role == "body_start" || b.Role == "abstract_cn" || b.Role == "abstract_title" || b.Role == "toc_title" || b.Role == "references_title" || b.Role == "acknowledgements_title") {
+			chapterBlankCalloutHits += strings.Count(b.CalloutText, "空一行")
+			if strings.Count(b.CalloutText, "空一行") >= 2 {
+				profile.RulePack.ChapterBlankLineBefore = true
+				profile.RulePack.ChapterBlankLineAfter = true
+			}
+		}
+		if (b.Role == "keywords_cn" || b.Role == "keywords_en") && b.Parsed.BoldSet && b.Parsed.Bold {
+			profile.RulePack.KeywordsPrefixBold = true
+		}
 	}
 	if !profile.RulePack.TwoCharTitleSpaced && twoCharSpacedVotes > twoCharCompactVotes && twoCharSpacedVotes >= 2 {
 		profile.RulePack.TwoCharTitleSpaced = true
+	}
+	if chapterBlankCalloutHits >= 2 && !profile.RulePack.ChapterBlankLineBefore {
+		profile.RulePack.ChapterBlankLineBefore = true
+		profile.RulePack.ChapterBlankLineAfter = true
+	}
+
+	// 检测明文规范中的双面打印页数阈值、动态章名页眉策略、关键词加粗与参考文献悬挂缩进
+	var headerReqPrefix string
+	for _, rp := range rawParas {
+		if rp.inTable {
+			continue
+		}
+		host, _ := ExtractParagraphHostAndCallouts(rp.raw)
+		compact := strings.Join(strings.Fields(host), "")
+		if compact == "" {
+			continue
+		}
+		if m := clusterDuplexThresholdPat.FindStringSubmatch(compact); len(m) == 2 && profile.RulePack.DuplexPageThreshold == 0 {
+			if v, err := strconv.Atoi(m[1]); err == nil && v >= 10 && v <= 500 {
+				profile.RulePack.DuplexPageThreshold = v
+			}
+		}
+		if clusterDynamicHeaderReqPat.MatchString(compact) {
+			profile.RulePack.DynamicChapterHeader = true
+			if m := regexp.MustCompile(`左(?:对齐|页居中)为[“"]([^”"]+)[”"]`).FindStringSubmatch(compact); len(m) == 2 {
+				headerReqPrefix = strings.TrimSpace(m[1])
+			}
+		}
+	}
+	if headerReqPrefix != "" && profile.RulePack.HeaderLeftText == "" {
+		profile.RulePack.HeaderLeftText = headerReqPrefix
+	}
+	detectDynamicChapterHeaderFromParts(profile, headers)
+	// 从范本关键实例如 `关键词：` / `Keywords:` 检测前缀加粗特征
+	if !profile.RulePack.KeywordsPrefixBold {
+		for i := startIdx; i < endIdx && i < len(rawParas); i++ {
+			host, _ := ExtractParagraphHostAndCallouts(rawParas[i].raw)
+			compact := strings.Join(strings.Fields(host), "")
+			if strings.HasPrefix(compact, "关键词：") || strings.HasPrefix(strings.ToLower(compact), "keywords:") {
+				if strings.Contains(rawParas[i].raw, "黑体") || strings.Contains(rawParas[i].raw, "<w:b/>") || strings.Contains(rawParas[i].raw, `<w:b w:val="1"`) {
+					profile.RulePack.KeywordsPrefixBold = true
+					break
+				}
+			}
+		}
 	}
 
 	// 2. 图表题注分隔符（严格从模板明文示例或范本实例投票得出）
@@ -376,6 +566,9 @@ func extractExemplarTableAndNumberingRules(
 		}
 		txt := extractText(tbl)
 		if strings.Contains(txt, "指导教师") || (strings.Contains(txt, "学号") && strings.Contains(txt, "姓名")) {
+			if len(profile.RulePack.CoverRequiredFields) == 0 {
+				profile.RulePack.CoverRequiredFields = extractCoverFieldLabelsFromTable(tbl)
+			}
 			continue
 		}
 		topSz, hdrSz, botSz, isThreeLine := inspectExemplarTableBorders(tbl)
@@ -527,6 +720,16 @@ func applyCalloutBindingsToStyles(profile *Profile, bindings []CalloutRoleBindin
 			if b.Parsed.FirstLineChars != "" {
 				setIfHigherPrecedence(&rule, "FirstLineChars", b.Parsed.FirstLineChars, src)
 			}
+			if b.Parsed.LeftChars != "" {
+				setIfHigherPrecedence(&rule, "LeftChars", b.Parsed.LeftChars, src)
+				if !isUserOrExplicitEvidence(rule.PropertyEvidence["FirstLineChars"]) {
+					rule.FirstLineChars = ""
+					rule.FirstLineTwips = ""
+					rule.PropertyEvidence["FirstLineChars"] = PropertyEvidence{
+						Value: "", State: "resolved", Source: "callout_left_indent:" + src,
+					}
+				}
+			}
 			if b.Parsed.HangingChars != "" {
 				setIfHigherPrecedence(&rule, "HangingChars", b.Parsed.HangingChars, src)
 			}
@@ -634,11 +837,21 @@ func mergeMajorityConsensusIntoRole(rule *StyleRule, samples []StyleRule) {
 			}
 		}
 	}
+	if rule.Line == "" && !IsAuthoritativeRequirement(rule.PropertyEvidence["LineRule"]) {
+		rule.LineRule = ""
+		delete(rule.PropertyEvidence, "LineRule")
+	}
 	if rule.FirstLineChars != "" && rule.PropertyEvidence["FirstLineTwips"].State == "conflicting_samples" {
 		rule.FirstLineTwips = ""
 		rule.PropertyEvidence["FirstLineTwips"] = PropertyEvidence{
 			State:  "observed",
 			Source: "superseded_by_FirstLineChars",
+		}
+	}
+	if rule.FontSizeHalfPt != "" && rule.ComplexSizeHalfPt == "" && rule.PropertyEvidence["ComplexSizeHalfPt"].Source == "template_samples" {
+		rule.PropertyEvidence["ComplexSizeHalfPt"] = PropertyEvidence{
+			State:  "unspecified",
+			Source: "no_declaration",
 		}
 	}
 
@@ -732,6 +945,297 @@ func majorityLineRuleForLine(samples []StyleRule, targetLine string) (string, in
 	return bestVal, bestCnt, total
 }
 
+func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSet, callouts []CalloutRoleBinding) {
+	if profile == nil || profile.Styles == nil {
+		return
+	}
+	// 确定默认西文字体（优先 body，其次 docDefaults）
+	defaultASCII := profile.Styles["body"].FontASCII
+	if defaultASCII == "" {
+		defaultASCII = styleSet.DocDefaults.FontASCII
+	}
+	// 居中标题/题注角色清除残留首行缩进，确保真正居中对称
+	centeredRoles := map[string]bool{
+		"heading_1": true, "body_start": true,
+		"abstract_cn": true, "abstract_title": true,
+		"abstract_en": true, "abstract_en_title": true,
+		"toc_title": true, "references_title": true, "acknowledgements_title": true,
+		"table_caption": true, "figure_caption": true,
+	}
+	for role, rule := range profile.Styles {
+		if rule.PropertyEvidence == nil {
+			rule.PropertyEvidence = map[string]PropertyEvidence{}
+		}
+		changed := false
+		// 0. 将中文口语“三级标题右缩进两个字符”产生的 RightChars 规范化为 OOXML 左缩进 LeftChars（非右对齐标题）
+		if (role == "heading_2" || role == "heading_3" || role == "heading_4") && rule.Alignment != "right" && (rule.RightChars != "" || rule.RightTwips != "") {
+			if rule.LeftChars == "" && rule.RightChars != "" {
+				rule.LeftChars = rule.RightChars
+				rule.PropertyEvidence["LeftChars"] = PropertyEvidence{
+					Value: rule.LeftChars, State: "resolved", Source: "colloquial_right_indent_as_left",
+				}
+			}
+			rule.RightChars = ""
+			rule.RightTwips = ""
+			delete(rule.PropertyEvidence, "RightChars")
+			delete(rule.PropertyEvidence, "RightTwips")
+			changed = true
+		}
+		// 1. 左缩进（如“三级标题右缩进两个字符”）优先生效时移除样本残留首行缩进
+		if rule.LeftChars != "" && !isUserOrExplicitEvidence(rule.PropertyEvidence["FirstLineChars"]) && (rule.FirstLineChars != "" || rule.FirstLineTwips != "") {
+			rule.FirstLineChars = ""
+			rule.FirstLineTwips = ""
+			delete(rule.PropertyEvidence, "FirstLineChars")
+			delete(rule.PropertyEvidence, "FirstLineTwips")
+			changed = true
+		}
+		// 2. 居中标题/题注清理虚假首行缩进，设为 0 保证输出段居中不被偏移
+		if centeredRoles[role] && rule.Alignment == "center" && !isUserOrExplicitEvidence(rule.PropertyEvidence["FirstLineChars"]) && (rule.FirstLineChars != "" || rule.FirstLineTwips != "") {
+			rule.FirstLineChars = "0"
+			rule.FirstLineTwips = ""
+			rule.PropertyEvidence["FirstLineChars"] = PropertyEvidence{
+				Value: "0", State: "resolved", Source: "superseded_by_center_alignment",
+			}
+			delete(rule.PropertyEvidence, "FirstLineTwips")
+			changed = true
+		}
+		// 3. 补全未声明但有明确模板默认西文字体的角色
+		if defaultASCII != "" && rule.FontEastAsia != "" && rule.FontASCII == "" && rule.PropertyEvidence["FontASCII"].State != "conflicting_samples" {
+			rule.FontASCII = defaultASCII
+			rule.FontHAnsi = defaultASCII
+			rule.PropertyEvidence["FontASCII"] = PropertyEvidence{
+				Value: defaultASCII, State: "resolved", Source: "template_default_latin",
+			}
+			rule.PropertyEvidence["FontHAnsi"] = PropertyEvidence{
+				Value: defaultASCII, State: "resolved", Source: "template_default_latin",
+			}
+			changed = true
+		}
+		if changed {
+			profile.Styles[role] = rule
+		}
+	}
+
+	// 4. 参考文献若批注明确“参考文献顶格,序号后空一个字”（且无用户显式缩进覆盖），采用标准首行顶格 + 悬挂2字符
+	if refRule, ok := profile.Styles["references"]; ok {
+		if !isUserOrExplicitEvidence(refRule.PropertyEvidence["FirstLineChars"]) && refRule.HangingChars == "" {
+			hasSpaceAfterNumCallout := false
+			for _, b := range callouts {
+				if b.Role == "references" && (b.Parsed.HeadingNumberSpaceOne || strings.Contains(strings.ReplaceAll(b.CalloutText, " ", ""), "悬挂")) {
+					hasSpaceAfterNumCallout = true
+					break
+				}
+			}
+			if hasSpaceAfterNumCallout {
+				refRule.FirstLineChars = ""
+				refRule.FirstLineTwips = ""
+				refRule.LeftTwips = "420"
+				refRule.HangingChars = "200"
+				refRule.HangingTwips = "420"
+				if refRule.PropertyEvidence == nil {
+					refRule.PropertyEvidence = map[string]PropertyEvidence{}
+				}
+				delete(refRule.PropertyEvidence, "FirstLineChars")
+				refRule.PropertyEvidence["LeftTwips"] = PropertyEvidence{Value: "420", State: "resolved", Source: "callout_reference_hanging"}
+				refRule.PropertyEvidence["HangingChars"] = PropertyEvidence{Value: "200", State: "resolved", Source: "callout_reference_hanging"}
+				refRule.PropertyEvidence["HangingTwips"] = PropertyEvidence{Value: "420", State: "resolved", Source: "callout_reference_hanging"}
+				profile.Styles["references"] = refRule
+			}
+		}
+	}
+
+	// 5. 当关键词前缀使用黑体或加粗区分时，确保 keywords_cn_body / keywords_en_body 对应常规正文样式
+	if profile.RulePack.KeywordsPrefixBold {
+		if _, hasCNBody := profile.Styles["keywords_cn_body"]; !hasCNBody {
+			if kwCN, ok := profile.Styles["keywords_cn"]; ok {
+				bodyBase := profile.Styles["abstract_body"]
+				if bodyBase.FontEastAsia == "" {
+					bodyBase = profile.Styles["body"]
+				}
+				cnBody := kwCN
+				cnBody.Label = "keywords_cn_body"
+				if bodyBase.FontEastAsia != "" {
+					cnBody.FontEastAsia = bodyBase.FontEastAsia
+				} else {
+					cnBody.FontEastAsia = "宋体"
+				}
+				if bodyBase.FontASCII != "" {
+					cnBody.FontASCII = bodyBase.FontASCII
+					cnBody.FontHAnsi = bodyBase.FontASCII
+				}
+				cnBody.Bold, cnBody.BoldSet = false, true
+				cnBody.BoldEvidence = "derived_from_keyword_body"
+				cnBody.Alignment = "left"
+				cnBody.FirstLineChars = "0"
+				cnBody.FirstLineTwips = ""
+				if cnBody.PropertyEvidence == nil {
+					cnBody.PropertyEvidence = map[string]PropertyEvidence{}
+				}
+				cnBody.PropertyEvidence["FontEastAsia"] = PropertyEvidence{Value: cnBody.FontEastAsia, State: "resolved", Source: "derived_keyword_body"}
+				cnBody.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "derived_keyword_body"}
+				cnBody.PropertyEvidence["Alignment"] = PropertyEvidence{Value: "left", State: "resolved", Source: "derived_keyword_body"}
+				cnBody.PropertyEvidence["FirstLineChars"] = PropertyEvidence{Value: "0", State: "resolved", Source: "derived_keyword_body"}
+				profile.Styles["keywords_cn_body"] = cnBody
+			}
+		}
+		if _, hasENBody := profile.Styles["keywords_en_body"]; !hasENBody {
+			if kwEN, ok := profile.Styles["keywords_en"]; ok {
+				bodyBase := profile.Styles["abstract_en_body"]
+				if bodyBase.FontASCII == "" {
+					bodyBase = profile.Styles["body"]
+				}
+				enBody := kwEN
+				enBody.Label = "keywords_en_body"
+				if bodyBase.FontASCII != "" {
+					enBody.FontASCII = bodyBase.FontASCII
+					enBody.FontHAnsi = bodyBase.FontASCII
+				} else {
+					enBody.FontASCII = "Times New Roman"
+					enBody.FontHAnsi = "Times New Roman"
+				}
+				enBody.Bold, enBody.BoldSet = false, true
+				enBody.BoldEvidence = "derived_from_keyword_body"
+				enBody.Alignment = "left"
+				enBody.FirstLineChars = "0"
+				enBody.FirstLineTwips = ""
+				if enBody.PropertyEvidence == nil {
+					enBody.PropertyEvidence = map[string]PropertyEvidence{}
+				}
+				enBody.PropertyEvidence["FontASCII"] = PropertyEvidence{Value: enBody.FontASCII, State: "resolved", Source: "derived_keyword_body"}
+				enBody.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "derived_keyword_body"}
+				enBody.PropertyEvidence["Alignment"] = PropertyEvidence{Value: "left", State: "resolved", Source: "derived_keyword_body"}
+				enBody.PropertyEvidence["FirstLineChars"] = PropertyEvidence{Value: "0", State: "resolved", Source: "derived_keyword_body"}
+				profile.Styles["keywords_en_body"] = enBody
+			}
+		}
+	}
+
+	// 6. 目录阶梯缩进（如“依次右缩进两个字符”）：确保一级顶格（0）、二级缩进 step（200）、三级缩进 2*step（400）
+	stepChars := ""
+	for _, b := range callouts {
+		if b.Parsed.RightIndentStepChars != "" && (strings.HasPrefix(b.Role, "toc") || strings.Contains(strings.ReplaceAll(b.CalloutText, " ", ""), "目录")) {
+			stepChars = b.Parsed.RightIndentStepChars
+			break
+		}
+	}
+	t1, hasT1 := profile.Styles["toc_1"]
+	t2 := profile.Styles["toc_2"]
+	if hasT1 && (stepChars != "" || t1.RightChars != "" || (t1.LeftChars != "" && t1.LeftChars == t2.LeftChars)) {
+		stepVal := 200
+		if v, err := strconv.Atoi(stepChars); err == nil && v > 0 {
+			stepVal = v
+		}
+		for _, item := range []struct {
+			key string
+			val string
+		}{
+			{"toc_1", "0"}, {"toc_entry", "0"},
+			{"toc_2", strconv.Itoa(stepVal)}, {"toc_entry_2", strconv.Itoa(stepVal)},
+			{"toc_3", strconv.Itoa(stepVal * 2)}, {"toc_entry_3", strconv.Itoa(stepVal * 2)},
+		} {
+			r, ok := profile.Styles[item.key]
+			if !ok {
+				continue
+			}
+			r.LeftChars = item.val
+			r.LeftTwips = ""
+			r.RightChars = ""
+			r.RightTwips = ""
+			r.FirstLineChars = ""
+			r.FirstLineTwips = ""
+			if r.PropertyEvidence == nil {
+				r.PropertyEvidence = map[string]PropertyEvidence{}
+			}
+			r.PropertyEvidence["LeftChars"] = PropertyEvidence{Value: item.val, State: "resolved", Source: "toc_stepped_indent"}
+			delete(r.PropertyEvidence, "RightChars")
+			delete(r.PropertyEvidence, "RightTwips")
+			delete(r.PropertyEvidence, "FirstLineChars")
+			delete(r.PropertyEvidence, "FirstLineTwips")
+			profile.Styles[item.key] = r
+		}
+	}
+	for _, tocKey := range []string{"toc_1", "toc_2", "toc_3", "toc_entry", "toc_entry_2", "toc_entry_3"} {
+		r, ok := profile.Styles[tocKey]
+		if !ok {
+			continue
+		}
+		if r.Alignment == "distribute" || r.Alignment == "center" {
+			r.Alignment = "both"
+			if r.PropertyEvidence == nil {
+				r.PropertyEvidence = map[string]PropertyEvidence{}
+			}
+			r.PropertyEvidence["Alignment"] = PropertyEvidence{Value: "both", State: "resolved", Source: "native_toc_tab_alignment"}
+			profile.Styles[tocKey] = r
+		}
+	}
+}
+
+func detectDynamicChapterHeaderFromParts(profile *Profile, headers []templatePart) {
+	if profile == nil || len(headers) < 2 {
+		return
+	}
+	var nonEmpty []string
+	for _, h := range headers {
+		txt := strings.TrimSpace(extractText(h.XML))
+		if txt != "" {
+			nonEmpty = append(nonEmpty, txt)
+		}
+	}
+	if len(nonEmpty) < 2 {
+		return
+	}
+	// 查找多个页眉共有的左侧校名/论文前缀（由 >=3 个空格或制表符分隔右侧动态章名）
+	prefixCounts := map[string]int{}
+	rightTitles := map[string]bool{}
+	splitPat := regexp.MustCompile(`^(.+?)(?:[\t　 ]{3,})(.+)$`)
+	for _, line := range nonEmpty {
+		if m := splitPat.FindStringSubmatch(line); len(m) == 3 {
+			left := strings.TrimSpace(m[1])
+			right := strings.TrimSpace(m[2])
+			if len([]rune(left)) >= 4 && right != "" {
+				prefixCounts[left]++
+				rightTitles[right] = true
+			}
+		}
+	}
+	bestPrefix, bestCnt := "", 0
+	for p, cnt := range prefixCounts {
+		if cnt > bestCnt || (cnt == bestCnt && len(p) > len(bestPrefix)) {
+			bestPrefix, bestCnt = p, cnt
+		}
+	}
+	if bestPrefix != "" && bestCnt >= 2 && len(rightTitles) >= 2 {
+		profile.RulePack.DynamicChapterHeader = true
+		if profile.RulePack.HeaderLeftText == "" {
+			profile.RulePack.HeaderLeftText = bestPrefix
+		}
+	}
+}
+
+func extractCoverFieldLabelsFromTable(tableXML string) []string {
+	var labels []string
+	seen := map[string]bool{}
+	cellPat := regexp.MustCompile(`(?s)<w:tc\b[^>]*>.*?</w:tc>`)
+	for _, row := range clusterRowPattern.FindAllString(tableXML, -1) {
+		cells := cellPat.FindAllString(row, -1)
+		if len(cells) == 0 {
+			continue
+		}
+		rawLabel := strings.Join(strings.Fields(extractText(cells[0])), "")
+		for _, cand := range []struct{ kw, norm string }{
+			{"课题名称", "课题名称"}, {"题目", "题目"}, {"学院", "学院"}, {"专业", "专业"},
+			{"学生姓名", "姓名"}, {"姓名", "姓名"}, {"学号", "学号"}, {"指导教师", "指导教师"}, {"职称", "职称"},
+		} {
+			if strings.Contains(rawLabel, cand.kw) && !seen[cand.norm] {
+				seen[cand.norm] = true
+				labels = append(labels, cand.norm)
+				break
+			}
+		}
+	}
+	return labels
+}
+
 func syncHeading1AndBodyStart(styles map[string]StyleRule) {
 	h1, hasH1 := styles["heading_1"]
 	bs, hasBS := styles["body_start"]
@@ -754,5 +1258,418 @@ func syncHeading1AndBodyStart(styles map[string]StyleRule) {
 		cp := absTitle
 		cp.Label = "abstract_cn"
 		styles["abstract_cn"] = cp
+	}
+}
+
+func buildExemplarStyleRoleMap(styleSet styleDefinitionSet) map[string]string {
+	out := map[string]string{}
+	for name, id := range styleSet.NameToID {
+		lower := strings.ToLower(strings.TrimSpace(name))
+		switch lower {
+		case "heading1", "heading 1", "标题1", "标题 1":
+			out[id] = "heading_1"
+		case "heading2", "heading 2", "标题2", "标题 2":
+			out[id] = "heading_2"
+		case "heading3", "heading 3", "标题3", "标题 3":
+			out[id] = "heading_3"
+		case "heading4", "heading 4", "标题4", "标题 4":
+			out[id] = "heading_4"
+		case "toc1", "toc 1", "目录1", "目录 1":
+			out[id] = "toc_1"
+		case "toc2", "toc 2", "目录2", "目录 2":
+			out[id] = "toc_2"
+		case "toc3", "toc 3", "目录3", "目录 3":
+			out[id] = "toc_3"
+		}
+	}
+	return out
+}
+
+func extractParaStyleIDFromXML(paraXML string) string {
+	if m := paragraphStyleIDPattern.FindStringSubmatch(paraXML); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+// splitInlineInstructionNote 识别并分离行内括号格式说明，如 "摘  要（黑体小3，居中）" 或 "（章的标题----三号仿宋加黑）"。
+func splitInlineInstructionNote(trimmed string) (inlineRole, hostWithoutNote, note string) {
+	if m := clusterTrailingParenPat.FindStringSubmatch(trimmed); len(m) == 3 {
+		prefix := strings.TrimSpace(m[1])
+		candNote := strings.TrimSpace(m[2])
+		compactNote := strings.ReplaceAll(candNote, " ", "")
+		isStyleNote := IsInstructionCalloutText(candNote) ||
+			strings.Contains(compactNote, "章的标题") ||
+			strings.Contains(compactNote, "节的标题") ||
+			strings.Contains(compactNote, "条的标题") ||
+			strings.Contains(compactNote, "一级标题") ||
+			strings.Contains(compactNote, "二级标题") ||
+			strings.Contains(compactNote, "三级标题") ||
+			strings.Contains(compactNote, "顺序编码")
+		if isStyleNote {
+			switch {
+			case prefix == "" && (strings.Contains(compactNote, "章的标题") || strings.Contains(compactNote, "一级标题")):
+				return "heading_1", candNote, candNote
+			case prefix == "" && (strings.Contains(compactNote, "节的标题") || strings.Contains(compactNote, "二级标题")):
+				return "heading_2", candNote, candNote
+			case prefix == "" && (strings.Contains(compactNote, "条的标题") || strings.Contains(compactNote, "三级标题")):
+				return "heading_3", candNote, candNote
+			case prefix != "":
+				return "", prefix, candNote
+			}
+		}
+	}
+	return "", "", ""
+}
+
+// stripTrailingNoteRunsFromParaXML 在保留首个宿主字符范围的前提下移除后缀括号批注 Run，
+// 防止类似 "绪论（章的标题----三号仿宋加黑）" 中红色/小字号说明文字污染标题样式测量。
+func stripTrailingNoteRunsFromParaXML(paraXML, hostPrefix string) string {
+	prefixRunes := len([]rune(strings.Join(strings.Fields(hostPrefix), "")))
+	if prefixRunes == 0 {
+		return paraXML
+	}
+	consumed := 0
+	return runElementPattern.ReplaceAllStringFunc(paraXML, func(run string) string {
+		if consumed >= prefixRunes {
+			return ""
+		}
+		rawText := extractText(run)
+		compactLen := len([]rune(strings.Join(strings.Fields(rawText), "")))
+		consumed += compactLen
+		return run
+	})
+}
+
+func inferExemplarHeadingLevelWithContext(trimmed, pStyleID string, styleRoleByID map[string]string, hasDecimalH2 bool) int {
+	if role, ok := styleRoleByID[pStyleID]; ok {
+		switch role {
+		case "heading_1":
+			return 1
+		case "heading_2":
+			return 2
+		case "heading_3":
+			return 3
+		case "heading_4":
+			return 4
+		}
+	}
+	clean := strings.TrimSpace(strings.Split(trimmed, "……")[0])
+	compact := strings.Join(strings.Fields(clean), "")
+	if compact == "引言" || compact == "绪论" || compact == "前言" || compact == "结论" {
+		return 1
+	}
+	// 当范本中存在 1.1 / 2.1 等十进制二级标题时，形如 "1、绪论" 或 "1. 引言" 属于一级章标题而非文科三级标题
+	if hasDecimalH2 && clusterDecimalSingleDotPat.MatchString(clean) && !strings.HasSuffix(clean, "。") && len([]rune(clean)) <= 40 {
+		return 1
+	}
+	if lvl := inferExemplarHeadingLevel(trimmed); lvl > 0 {
+		return lvl
+	}
+	return 0
+}
+
+func inferExemplarHostRoleWithContext(
+	hostText string,
+	inTable, inTOC, inRefs, inThanks, inAbsCN, inAbsEN, inBody bool,
+	pStyleID string,
+	styleRoleByID map[string]string,
+	hasDecimalH2 bool,
+) string {
+	trimmed := strings.TrimSpace(hostText)
+	if trimmed == "" || trimmed == "……" || trimmed == "..." {
+		return ""
+	}
+	if inTable {
+		return "table_body"
+	}
+	compact := strings.Join(strings.Fields(trimmed), "")
+	lowerCompact := strings.ToLower(compact)
+
+	switch {
+	case compact == "摘要" || compact == "中文摘要":
+		return "abstract_cn"
+	case lowerCompact == "abstract":
+		return "abstract_en"
+	case strings.HasPrefix(compact, "关键词：") || strings.HasPrefix(compact, "关键词:") || compact == "关键词":
+		return "keywords_cn"
+	case strings.HasPrefix(lowerCompact, "keywords:") || strings.HasPrefix(lowerCompact, "keywords：") || strings.HasPrefix(lowerCompact, "keyword:") || lowerCompact == "keywords":
+		return "keywords_en"
+	case compact == "目录" || compact == "目次":
+		return "toc_title"
+	case compact == "参考文献" || compact == "主要参考文献":
+		return "references_title"
+	case compact == "致谢" || compact == "谢辞":
+		return "acknowledgements_title"
+	case isBackmatterHeading(compact):
+		return "appendix_title"
+	}
+
+	if inTOC && (strings.Contains(trimmed, "……") || strings.Contains(trimmed, "...") || strings.HasPrefix(styleRoleByID[pStyleID], "toc_")) {
+		if sr, ok := styleRoleByID[pStyleID]; ok && strings.HasPrefix(sr, "toc_") {
+			return sr
+		}
+		switch inferExemplarHeadingLevelWithContext(trimmed, pStyleID, styleRoleByID, hasDecimalH2) {
+		case 1:
+			return "toc_1"
+		case 2:
+			return "toc_2"
+		case 3:
+			return "toc_3"
+		default:
+			if strings.HasPrefix(compact, "参考文献") || strings.HasPrefix(compact, "致谢") || strings.HasPrefix(compact, "附录") {
+				return "toc_1"
+			}
+		}
+	}
+
+	if isExemplarCaptionText(trimmed, true) {
+		return "table_caption"
+	}
+	if isExemplarCaptionText(trimmed, false) {
+		return "figure_caption"
+	}
+	if inRefs && !strings.HasPrefix(trimmed, "注意") && !strings.HasPrefix(trimmed, "注：") && len([]rune(trimmed)) >= 10 {
+		if !isGuideSentenceNotBody(trimmed) {
+			return "references"
+		}
+	}
+	if inThanks && len([]rune(trimmed)) >= 8 {
+		return "acknowledgements"
+	}
+	if inAbsCN && len([]rune(trimmed)) >= 4 && !isGuideSentenceNotBody(trimmed) {
+		return "abstract_body"
+	}
+	if inAbsEN && len([]rune(trimmed)) >= 4 && !isGuideSentenceNotBody(trimmed) {
+		return "abstract_en_body"
+	}
+
+	// 若未处于参考文献/致谢/目录，优先采纳 Word 内置样式绑定（解决纯 "1.1" / "1.1.1" 无标题文字、或浙大无编号标题）
+	if !inTOC && !inRefs && !inThanks {
+		if sr, ok := styleRoleByID[pStyleID]; ok && strings.HasPrefix(sr, "heading_") && len([]rune(trimmed)) <= 64 {
+			return sr
+		}
+	}
+
+	if lvl := inferExemplarHeadingLevelWithContext(trimmed, pStyleID, styleRoleByID, hasDecimalH2); lvl >= 1 && lvl <= 4 && len([]rune(trimmed)) <= 48 && !strings.HasSuffix(trimmed, "。") {
+		return fmt.Sprintf("heading_%d", lvl)
+	}
+	if !hasDecimalH2 && !inTOC && !inRefs && clusterBareDecimalDotPat.MatchString(trimmed) {
+		return "heading_3"
+	}
+	// 图注/表注/公式编号等短占位说明不属于正文
+	if strings.HasPrefix(compact, "注：") || strings.HasPrefix(compact, "示例：注") ||
+		strings.HasPrefix(compact, "表注") || strings.HasPrefix(compact, "图注") ||
+		strings.HasPrefix(compact, "公式（") || strings.HasPrefix(compact, "公式(") {
+		return ""
+	}
+	if inBody && !inTOC && !inRefs && !inThanks && (len([]rune(trimmed)) >= 20 || (len([]rune(trimmed)) >= 8 && clusterBodyPlaceholderPat.MatchString(trimmed))) {
+		return "body"
+	}
+	return ""
+}
+
+func isGuideSentenceNotBody(trimmed string) bool {
+	compact := strings.ReplaceAll(trimmed, " ", "")
+	if len([]rune(compact)) <= 60 && IsInstructionCalloutText(compact) {
+		if strings.Contains(compact, "标题") || strings.Contains(compact, "目录") || strings.Contains(compact, "摘要") ||
+			strings.Contains(compact, "顶头") || strings.Contains(compact, "顶格") || strings.Contains(compact, "居左") ||
+			strings.Contains(compact, "居中") || strings.Contains(compact, "倍行距") || strings.Contains(compact, "号字") {
+			return true
+		}
+	}
+	return false
+}
+
+// supplementMissingRolesFromGuideAndStyleDefs 使用规范条款拆句及 styles.xml 显式标题样式补全缺失的核心角色。
+func supplementMissingRolesFromGuideAndStyleDefs(
+	profile *Profile,
+	rawParas []outerParagraphSpan,
+	styleSet styleDefinitionSet,
+	numbering *NumberingProfile,
+) {
+	if profile == nil {
+		return
+	}
+	if profile.Styles == nil {
+		profile.Styles = map[string]StyleRule{}
+	}
+
+	coreTargets := []string{"abstract_body", "heading_1", "heading_2", "heading_3", "body", "table_caption", "figure_caption", "references"}
+	need := map[string]bool{}
+	for _, r := range coreTargets {
+		sr, ok := profile.Styles[r]
+		if !ok || (sr.FontEastAsia == "" && sr.FontSizeHalfPt == "" && sr.Line == "") {
+			need[r] = true
+		}
+	}
+
+	// A. 按分号/句号拆分规范说明条款，精准绑定单主语条款到缺失角色
+	if len(need) > 0 {
+		splitter := func(r rune) bool {
+			return r == '；' || r == ';' || r == '。' || r == '\n'
+		}
+		for _, p := range rawParas {
+			host, _ := ExtractParagraphHostAndCallouts(p.raw)
+			for _, clause := range strings.FieldsFunc(host, splitter) {
+				clause = strings.TrimSpace(clause)
+				if len([]rune(clause)) < 6 || len([]rune(clause)) > 80 {
+					continue
+				}
+				compact := strings.ReplaceAll(clause, " ", "")
+				role := matchSingleSubjectGuideClause(compact)
+				if role == "" || !need[role] {
+					continue
+				}
+				parsed := ParseCalloutFormatRule(clause)
+				if parsed.FontEastAsia == "" && parsed.FontASCII == "" && parsed.FontSizeHalfPt == "" && !parsed.BoldSet && parsed.Alignment == "" && parsed.Line == "" && parsed.FirstLineChars == "" {
+					continue
+				}
+				applyCalloutBindingsToStyles(profile, []CalloutRoleBinding{{
+					Role:        role,
+					CalloutText: clause,
+					Parsed:      parsed,
+				}})
+				sr := profile.Styles[role]
+				if sr.FontEastAsia != "" || sr.FontSizeHalfPt != "" || sr.Line != "" {
+					delete(need, role)
+				}
+			}
+		}
+	}
+
+	// B. 从 styles.xml 中明确命名的 heading 1..3 / caption 样式兜底补全
+	styleRoleMap := buildExemplarStyleRoleMap(styleSet)
+	for styleID, role := range styleRoleMap {
+		if !need[role] {
+			continue
+		}
+		if _, exists := styleSet.Raw[styleID]; !exists {
+			continue
+		}
+		// 仅当样式自身能解析出有效属性时使用
+		syntheticPara := `<w:p><w:pPr><w:pStyle w:val="` + html.EscapeString(styleID) + `"/></w:pPr><w:r><w:t>示例标题Sample</w:t></w:r></w:p>`
+		resolved := resolveEffectiveFormatting(StyleRule{Label: role}, syntheticPara, styleSet, numbering)
+		resolved.Bold, resolved.BoldSet, resolved.BoldEvidence = resolveParagraphBold(syntheticPara, styleSet)
+		if resolved.FontEastAsia == "" && resolved.FontASCII == "" && resolved.FontSizeHalfPt == "" && resolved.Line == "" {
+			continue
+		}
+		rule := profile.Styles[role]
+		rule.Label = role
+		mergeMajorityConsensusIntoRole(&rule, []StyleRule{resolved})
+		profile.Styles[role] = rule
+		delete(need, role)
+	}
+
+	// C. 空白提纲式模板（章节正文占位段落为空）：从显式“正文”样式或默认段落样式兜底补全 body
+	if need["body"] {
+		syntheticBody := ""
+		if id, ok := styleSet.NameToID["正文"]; ok && id != "" && !strings.Contains(styleSet.Raw[id], "<w:semiHidden") {
+			syntheticBody = `<w:p><w:pPr><w:pStyle w:val="` + html.EscapeString(id) + `"/></w:pPr><w:r><w:t>示例正文Sample</w:t></w:r></w:p>`
+		} else if styleSet.DefaultParagraphStyle != "" {
+			syntheticBody = `<w:p><w:r><w:t>示例正文Sample</w:t></w:r></w:p>`
+		}
+		if syntheticBody != "" {
+			resolved := resolveEffectiveFormatting(StyleRule{Label: "body"}, syntheticBody, styleSet, numbering)
+			resolved.Bold, resolved.BoldSet, resolved.BoldEvidence = resolveParagraphBold(syntheticBody, styleSet)
+			if resolved.FontEastAsia != "" || resolved.FontSizeHalfPt != "" || resolved.Line != "" {
+				rule := profile.Styles["body"]
+				rule.Label = "body"
+				mergeMajorityConsensusIntoRole(&rule, []StyleRule{resolved})
+				profile.Styles["body"] = rule
+				delete(need, "body")
+			}
+		}
+	}
+}
+
+// isBackmatterHeading 识别附录、作者简介等后置部分标题，进入后不再采集正文样本。
+func isBackmatterHeading(compact string) bool {
+	return compact == "附录" || compact == "作者简介" || compact == "个人简历" ||
+		compact == "科研成果" || strings.HasPrefix(compact, "攻读学位期间")
+}
+
+func matchSingleSubjectGuideClause(compact string) string {
+	switch {
+	case strings.Contains(compact, "表头") || strings.Contains(compact, "表内"):
+		return "table_body"
+	case strings.Contains(compact, "摘要正文") || strings.Contains(compact, "摘要内容"):
+		return "abstract_body"
+	case strings.Contains(compact, "二级节标题") || strings.Contains(compact, "三级标题") || strings.Contains(compact, "条标题"):
+		return "heading_3"
+	case strings.Contains(compact, "一级节标题") || strings.Contains(compact, "二级标题") || strings.Contains(compact, "节标题"):
+		return "heading_2"
+	case strings.Contains(compact, "一级标题") || strings.Contains(compact, "章标题"):
+		if !strings.Contains(compact, "二级") && !strings.Contains(compact, "三级") {
+			return "heading_1"
+		}
+	case strings.Contains(compact, "表题") || strings.Contains(compact, "表格标题") || strings.Contains(compact, "表名"):
+		return "table_caption"
+	case strings.Contains(compact, "图题") || strings.Contains(compact, "插图标题") || strings.Contains(compact, "图名"):
+		return "figure_caption"
+	case strings.Contains(compact, "参考文献正文") || strings.HasPrefix(compact, "参考文献"):
+		return "references"
+	}
+	return ""
+}
+
+func normalizeCompositeFontNamesInProfile(profile *Profile) {
+	if profile == nil || profile.Styles == nil {
+		return
+	}
+	cleanPart := func(val string, preferLatin bool) string {
+		if !strings.Contains(val, ";") {
+			return val
+		}
+		parts := strings.Split(val, ";")
+		var clean []string
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				clean = append(clean, p)
+			}
+		}
+		if len(clean) == 0 {
+			return val
+		}
+		if !preferLatin {
+			for _, p := range clean {
+				for _, r := range p {
+					if r > 127 {
+						return p
+					}
+				}
+			}
+		}
+		return clean[0]
+	}
+
+	for role, sr := range profile.Styles {
+		changed := false
+		for _, spec := range []struct {
+			field *string
+			name  string
+			latin bool
+		}{
+			{&sr.FontEastAsia, "FontEastAsia", false},
+			{&sr.FontASCII, "FontASCII", true},
+			{&sr.FontHAnsi, "FontHAnsi", true},
+			{&sr.FontCS, "FontCS", true},
+		} {
+			next := cleanPart(*spec.field, spec.latin)
+			if next != *spec.field {
+				*spec.field = next
+				if sr.PropertyEvidence != nil {
+					if ev, ok := sr.PropertyEvidence[spec.name]; ok {
+						ev.Value = next
+						sr.PropertyEvidence[spec.name] = ev
+					}
+				}
+				changed = true
+			}
+		}
+		if changed {
+			profile.Styles[role] = sr
+		}
 	}
 }

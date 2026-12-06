@@ -2031,7 +2031,7 @@ func copyTemplateHeaderFooterPackage(templatePath, outputPath string) error {
 	}
 
 	outputXML := string(outputEntries["word/document.xml"])
-	profile, err := templateprofile.Extract(templatePath)
+	profile, err := templateprofile.Build(context.Background(), templatePath, templateprofile.Options{})
 	if err != nil {
 		return fmt.Errorf("extract template section requirements: %w", err)
 	}

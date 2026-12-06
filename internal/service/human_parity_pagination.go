@@ -1,0 +1,153 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"strings"
+
+	"github.com/paper-format-checker/backend/internal/core/renderverify"
+	"github.com/paper-format-checker/backend/internal/core/templateapply"
+)
+
+const fitzTOCObserverScript = `
+import hashlib, io, json, re, sys, zipfile, xml.etree.ElementTree as ET
+from collections import Counter
+from pathlib import Path
+import fitz
+
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+ASCII_BOOKMARK = re.compile(r"[A-Za-z0-9_-]+\Z")
+ROMAN = re.compile(r"M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})\Z")
+MAX_BYTES = 128 * 1024 * 1024
+
+def lo_name(name):
+    if not ASCII_BOOKMARK.fullmatch(name):
+        raise ValueError("unsupported_source_bookmark_characters")
+    return name.replace("_", "5F")
+
+def source_bookmarks(data):
+    names = []
+    with zipfile.ZipFile(io.BytesIO(data)) as pkg:
+        for part in pkg.infolist():
+            if not part.filename.startswith("word/") or not part.filename.endswith(".xml"):
+                continue
+            if part.file_size > MAX_BYTES:
+                raise ValueError("docx_xml_too_large")
+            root = ET.fromstring(pkg.read(part))
+            starts = list(root.iter(W + "bookmarkStart"))
+            ends = Counter(node.get(W + "id") for node in root.iter(W + "bookmarkEnd"))
+            ids = Counter(node.get(W + "id") for node in starts)
+            for node in starts:
+                name, mid = node.get(W + "name"), node.get(W + "id")
+                if not name or mid is None or ids[mid] != 1 or ends[mid] != 1:
+                    raise ValueError("malformed_source_bookmark")
+                names.append(name)
+    return dict(zip(names, [lo_name(n) for n in names]))
+
+def extract_footer_label(page):
+    h = page.rect.height
+    blocks = sorted(page.get_text("blocks"), key=lambda b: -b[1])
+    for b in blocks:
+        if b[1] < h * 0.85:
+            continue
+        for line in reversed(b[4].splitlines()):
+            v = line.strip()
+            if not v:
+                continue
+            if re.fullmatch(r"[1-9][0-9]*", v):
+                return v
+            if (v.isupper() or v.islower()) and ROMAN.fullmatch(v.upper()):
+                return v
+    raise ValueError("printed_footer_page_label_missing")
+
+req = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+docx_path, pdf_path, targets = Path(req["docx"]), Path(req["pdf"]), req["targets"]
+source, rendered = docx_path.read_bytes(), pdf_path.read_bytes()
+evidence = {
+    "document_sha256": hashlib.sha256(source).hexdigest(),
+    "pdf_sha256": hashlib.sha256(rendered).hexdigest(),
+    "engine": "pymupdf",
+    "page_count": 0,
+    "observations": [],
+}
+bookmarks = source_bookmarks(source)
+doc = fitz.open(stream=rendered, filetype="pdf")
+try:
+    producer = str((doc.metadata or {}).get("producer", ""))
+    evidence["engine"] = "PDF producer metadata: " + producer
+    if not producer.startswith("LibreOffice "):
+        raise ValueError("unsupported_pdf_producer")
+    evidence["page_count"] = len(doc)
+    dests = doc.resolve_names()
+    footers = {}
+    unverified = []
+    for row in targets:
+        try:
+            name = bookmarks.get(row["anchor"])
+            if name is None or name not in dests:
+                raise ValueError("exact_named_bookmark_destination_missing")
+            physical = int(dests[name]["page"]) + 1
+            if physical not in footers:
+                footers[physical] = extract_footer_label(doc[physical - 1])
+            evidence["observations"].append({
+                "node_id": row["node_id"],
+                "anchor": row["anchor"],
+                "cached_text": row["cached_text"],
+                "cached_page": row["cached_page"],
+                "page_label": footers[physical],
+                "physical_page": physical,
+            })
+        except Exception as exc:
+            unverified.append({"node_id": row["node_id"], "reason": str(exc)})
+finally:
+    doc.close()
+sys.stdout.buffer.write(json.dumps({"evidence": evidence, "unverified": unverified}, ensure_ascii=False).encode("utf-8"))
+`
+
+// humanParityFitzTOCExtractor 优先复用严格 pypdf 观测器；当本地环境仅安装 PyMuPDF（fitz）
+// 或 LibreOffice 26+ 未产出 /Subtype /Footer 时，回退到本地 fitz 书签+页脚坐标确定性解析。
+type humanParityFitzTOCExtractor struct{ binary string }
+
+var _ tocPaginationObserver = humanParityFitzTOCExtractor{}
+
+func (e humanParityFitzTOCExtractor) ExtractPageTexts(pdf string) ([]string, error) {
+	return (renderverify.PythonPDFTextExtractor{Binary: e.binary}).ExtractPageTexts(pdf)
+}
+
+func (e humanParityFitzTOCExtractor) ObserveTOCPagination(ctx context.Context, docx, pdf string, targets []templateapply.TOCPageCacheTarget) (templateapply.TOCPageEvidence, error) {
+	if ev, err := (bookmarkPDFTOCExtractor{binary: e.binary}).ObserveTOCPagination(ctx, docx, pdf, targets); err == nil {
+		return ev, nil
+	}
+	input, err := json.Marshal(struct {
+		DOCX    string                             `json:"docx"`
+		PDF     string                             `json:"pdf"`
+		Targets []templateapply.TOCPageCacheTarget `json:"targets"`
+	}{docx, pdf, targets})
+	if err != nil {
+		return templateapply.TOCPageEvidence{}, err
+	}
+	cmd := exec.CommandContext(ctx, e.binary, "-c", fitzTOCObserverScript)
+	cmd.Stdin = bytes.NewReader(input)
+	var out, diag bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &diag
+	if err := cmd.Run(); err != nil {
+		return templateapply.TOCPageEvidence{}, fmt.Errorf("fitz TOC observer: %w: %s", err, strings.TrimSpace(diag.String()))
+	}
+	var res struct {
+		Evidence   templateapply.TOCPageEvidence `json:"evidence"`
+		Unverified []struct {
+			NodeID string `json:"node_id"`
+			Reason string `json:"reason"`
+		} `json:"unverified"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		return templateapply.TOCPageEvidence{}, fmt.Errorf("decode fitz TOC observer: %w", err)
+	}
+	if len(res.Unverified) > 0 {
+		return res.Evidence, fmt.Errorf("fitz TOC observer unverified (%d entries): %s", len(res.Unverified), res.Unverified[0].Reason)
+	}
+	return res.Evidence, nil
+}

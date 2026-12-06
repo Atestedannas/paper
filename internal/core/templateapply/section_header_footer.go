@@ -244,8 +244,10 @@ func buildSectionHeaderFooterSpecs(profile *templateprofile.Profile, kinds []sec
 			})
 		case sectionKindFrontmatter:
 			spec := ooxmlpatch.SectionHeaderFooterSpec{
-				SectionIndex: i,
-				ClearHeader:  true,
+				SectionIndex:     i,
+				ClearHeader:      true,
+				ClearEvenFooter:  !profile.FooterEven.Exists,
+				ClearFirstFooter: !profile.FooterFirst.Exists,
 			}
 			if frontFmt != "" {
 				spec.DefaultFooterXML = frontFooterXML
@@ -255,12 +257,17 @@ func buildSectionHeaderFooterSpecs(profile *templateprofile.Profile, kinds []sec
 					firstFrontAssigned = true
 				}
 			}
-			if spec.ClearHeader || spec.DefaultFooterXML != "" || spec.PageNumberFormat != "" {
+			if spec.ClearHeader || spec.DefaultFooterXML != "" || spec.PageNumberFormat != "" || spec.ClearEvenFooter || spec.ClearFirstFooter {
 				specs = append(specs, spec)
 			}
 		case sectionKindBody:
 			spec := ooxmlpatch.SectionHeaderFooterSpec{
 				SectionIndex:     i,
+				ClearHeader:      !wantBodyHeader,
+				ClearEvenHeader:  wantBodyHeader && bodyEvenHeaderXML == "",
+				ClearFirstHeader: wantBodyHeader && !profile.HeaderFirst.Exists,
+				ClearEvenFooter:  !profile.FooterEven.Exists,
+				ClearFirstFooter: !profile.FooterFirst.Exists,
 				DefaultHeaderXML: bodyDefaultHeaderXML,
 				EvenHeaderXML:    bodyEvenHeaderXML,
 				DefaultFooterXML: bodyFooterXML,
@@ -270,7 +277,8 @@ func buildSectionHeaderFooterSpecs(profile *templateprofile.Profile, kinds []sec
 				spec.PageNumberStart = bodyStart
 				firstBodyAssigned = true
 			}
-			if spec.DefaultHeaderXML != "" || spec.EvenHeaderXML != "" || spec.DefaultFooterXML != "" || spec.PageNumberFormat != "" {
+			if spec.ClearHeader || spec.ClearEvenHeader || spec.ClearFirstHeader || spec.ClearEvenFooter || spec.ClearFirstFooter ||
+				spec.DefaultHeaderXML != "" || spec.EvenHeaderXML != "" || spec.DefaultFooterXML != "" || spec.PageNumberFormat != "" {
 				specs = append(specs, spec)
 			}
 		}

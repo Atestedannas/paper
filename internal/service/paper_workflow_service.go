@@ -1476,6 +1476,17 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		if builtTOCEntries > 0 {
 			fileprocessor.FormatLogPrintf(ctx, "手敲目录已转换为标准原生 Word TOC 域：生成条目=%d；已启用 updateFields 双重兜底", builtTOCEntries)
 		}
+		if profile != nil && profile.RulePack.DynamicChapterHeader {
+			if _, sbErr := templateapply.ApplyChapterSectionBreaksAndBlankLines(ctx, outputPath, profile); sbErr != nil {
+				return nil, fmt.Errorf("apply chapter section breaks and blank lines: %w", sbErr)
+			}
+			if _, stErr := templateapply.InjectCleanRoleStyles(ctx, outputPath, profile); stErr != nil {
+				return nil, fmt.Errorf("inject clean role styles: %w", stErr)
+			}
+			if _, dhErr := templateapply.ApplyDynamicPerChapterHeadersAndFooters(ctx, outputPath, profile, 0); dhErr != nil {
+				return nil, fmt.Errorf("apply dynamic per-chapter headers: %w", dhErr)
+			}
+		}
 	}
 	tocTabRepairs, tocTabErr := repairWorkflowTOCPageTabs(outputPath)
 	if tocTabErr != nil {
@@ -1497,6 +1508,11 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		result.VerifyResult.ComplianceStatus = "review_required"
 	}
 	fileprocessor.FormatLogPrintf(ctx, "本地目录页码：条目=%d 已验证=%d 缓存修改=%t 复核原因=%s", tocReport.Entries, tocReport.Verified, tocReport.Changed, tocReport.Reason)
+	if !transplantEnabled && profile != nil && profile.RulePack.DynamicChapterHeader && profile.RulePack.DuplexPageThreshold > 0 && tocReport.PageCount >= profile.RulePack.DuplexPageThreshold {
+		if _, dhErr := templateapply.ApplyDynamicPerChapterHeadersAndFooters(ctx, outputPath, profile, tocReport.PageCount); dhErr != nil {
+			return nil, fmt.Errorf("switch duplex headers for >=%d pages: %w", profile.RulePack.DuplexPageThreshold, dhErr)
+		}
+	}
 	if tocReport.Changed && len(roleAssignments) > 0 {
 		issues, err := templateapply.ValidateRoleFormatPlan(ctx, outputPath, profile, roleAssignments)
 		if err != nil {

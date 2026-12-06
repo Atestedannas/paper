@@ -311,10 +311,12 @@ func RebuildManualTOCToNativeFieldInXML(
 	}
 	tocBlock.WriteString(`<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`)
 
-	// 保留被替换区间内携带的 sectPr 分节符
-	for j := tocTitleElemIdx + 1; j < tocEndElemIdx; j++ {
-		if sect := extractInlineSectPrFromPara(patchedElements[j]); sect != "" {
-			tocBlock.WriteString(`<w:p><w:pPr>` + sect + `</w:pPr></w:p>`)
+	// 保留被替换区间内携带的 sectPr 分节符（启用按章动态页眉时由后续按章分节器统一管理）
+	if profile == nil || !profile.RulePack.DynamicChapterHeader {
+		for j := tocTitleElemIdx + 1; j < tocEndElemIdx; j++ {
+			if sect := extractInlineSectPrFromPara(patchedElements[j]); sect != "" {
+				tocBlock.WriteString(`<w:p><w:pPr>` + sect + `</w:pPr></w:p>`)
+			}
 		}
 	}
 
@@ -421,11 +423,14 @@ func defaultTOCRightTabTwips(profile *templateprofile.Profile) int {
 func buildTOCEntryStyleXML(profile *templateprofile.Profile, level int, tabPos int) (string, string) {
 	eastAsia := "宋体"
 	ascii := "Times New Roman"
+	csFont := "Times New Roman"
 	sz := "24" // 小四 12pt
 	line := "400"
 	lineRule := "exact"
+	jc := "both"
 	bold := false
 	leftChars := 0
+	explicitZeroIndent := false
 	if level == 2 {
 		leftChars = 200
 	} else if level >= 3 {
@@ -447,6 +452,10 @@ func buildTOCEntryStyleXML(profile *templateprofile.Profile, level int, tabPos i
 			}
 			if rule.FontASCII != "" {
 				ascii = rule.FontASCII
+				csFont = rule.FontASCII
+			}
+			if rule.FontCS != "" {
+				csFont = rule.FontCS
 			}
 			if rule.FontSizeHalfPt != "" {
 				sz = rule.FontSizeHalfPt
@@ -459,11 +468,28 @@ func buildTOCEntryStyleXML(profile *templateprofile.Profile, level int, tabPos i
 					lineRule = "auto"
 				}
 			}
+			if rule.Alignment != "" && rule.Alignment != "distribute" && rule.Alignment != "center" {
+				jc = rule.Alignment
+			}
 			if rule.BoldSet {
 				bold = rule.Bold
 			}
 			if v, err := strconv.Atoi(rule.LeftChars); err == nil && v >= 0 {
 				leftChars = v
+				if v == 0 {
+					explicitZeroIndent = true
+				}
+			}
+		}
+		// 角色计划与核验器对一级条目使用 toc_entry / toc_1；若期望明确含 leftChars="0" 则显式写出
+		if level == 1 {
+			if te, hasTE := profile.Styles["toc_entry"]; hasTE {
+				if te.FontCS != "" {
+					csFont = te.FontCS
+				}
+				if te.LeftChars == "0" {
+					explicitZeroIndent = true
+				}
 			}
 		}
 	}
@@ -471,10 +497,12 @@ func buildTOCEntryStyleXML(profile *templateprofile.Profile, level int, tabPos i
 	indXML := ""
 	if leftChars > 0 {
 		indXML = fmt.Sprintf(`<w:ind w:leftChars="%d" w:left="%d"/>`, leftChars, leftChars*12/5)
+	} else if explicitZeroIndent {
+		indXML = `<w:ind w:leftChars="0" w:left="0"/>`
 	}
 	pPrXML := fmt.Sprintf(
-		`<w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="%d"/></w:tabs><w:spacing w:line="%s" w:lineRule="%s"/>%s<w:jc w:val="both"/></w:pPr>`,
-		tabPos, html.EscapeString(line), html.EscapeString(lineRule), indXML,
+		`<w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="%d"/></w:tabs><w:spacing w:line="%s" w:lineRule="%s"/>%s<w:jc w:val="%s"/></w:pPr>`,
+		tabPos, html.EscapeString(line), html.EscapeString(lineRule), indXML, html.EscapeString(jc),
 	)
 
 	bXML := ""
@@ -482,8 +510,8 @@ func buildTOCEntryStyleXML(profile *templateprofile.Profile, level int, tabPos i
 		bXML = `<w:b/>`
 	}
 	rPrXML := fmt.Sprintf(
-		`<w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s"/>%s<w:sz w:val="%s"/><w:szCs w:val="%s"/></w:rPr>`,
-		html.EscapeString(ascii), html.EscapeString(ascii), html.EscapeString(eastAsia), bXML, html.EscapeString(sz), html.EscapeString(sz),
+		`<w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s" w:cs="%s"/>%s<w:sz w:val="%s"/><w:szCs w:val="%s"/></w:rPr>`,
+		html.EscapeString(ascii), html.EscapeString(ascii), html.EscapeString(eastAsia), html.EscapeString(csFont), bXML, html.EscapeString(sz), html.EscapeString(sz),
 	)
 	return pPrXML, rPrXML
 }

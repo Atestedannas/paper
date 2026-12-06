@@ -59,11 +59,12 @@ func mixedBodyRule(rule templateprofile.StyleRule) templateprofile.StyleRule {
 	if rule.PropertyEvidence == nil {
 		rule.PropertyEvidence = make(map[string]templateprofile.PropertyEvidence)
 	}
-	for _, name := range []string{"Bold", "Italic", "FontHint"} {
+	for _, name := range []string{"Bold", "Italic", "FontHint", "FontCS", "FontCSTheme", "ComplexSizeHalfPt"} {
 		delete(rule.PropertyEvidence, name)
 	}
 	rule.Bold, rule.BoldSet, rule.Italic, rule.ItalicSet = false, false, false, false
 	rule.BoldEvidence, rule.ItalicEvidence, rule.FontHint = "", "", ""
+	rule.FontCS, rule.FontCSTheme, rule.ComplexSizeHalfPt = "", "", ""
 	block := func(name string) {
 		evidence := rule.PropertyEvidence[name]
 		evidence.State = "unresolved"

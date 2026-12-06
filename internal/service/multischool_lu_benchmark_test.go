@@ -110,6 +110,27 @@ func TestLuThesisAcrossAllUniversityTemplatesDiagnostic(t *testing.T) {
 		raw, _ := json.MarshalIndent(reports, "", "  ")
 		_ = os.WriteFile(dumpPath, raw, 0o644)
 	}
+
+	for _, rep := range reports {
+		if rep.Error != "" {
+			t.Errorf("[%s] pipeline error: %s", rep.Code, rep.Error)
+		}
+		if !rep.ContentPreserved {
+			t.Errorf("[%s] content not preserved: diffs=%v", rep.Code, rep.TopMismatches)
+		}
+		if !rep.PageSetupMatched {
+			t.Errorf("[%s] page setup mismatch", rep.Code)
+		}
+		if rep.OldCQHeaderResidual {
+			t.Errorf("[%s] residual CQ header leaked into target school output", rep.Code)
+		}
+		if rep.RolePlanPassRate < 95.0 {
+			t.Errorf("[%s] RolePlan pass rate %.2f%% < 95%% (diffs=%v)", rep.Code, rep.RolePlanPassRate, rep.TopMismatches)
+		}
+		if rep.ExemplarAtomMatchRate < 95.0 {
+			t.Errorf("[%s] ExemplarAtomMatchRate %.2f%% < 95%% (diffs=%v)", rep.Code, rep.ExemplarAtomMatchRate, rep.TopMismatches)
+		}
+	}
 }
 
 func runSingleSchoolComparison(
@@ -230,18 +251,17 @@ func runSingleSchoolComparison(
 			}
 		}
 		if sc.Code != "CQIE" {
+			if slots, slotErr := templateprofile.ReadHeaderFooterSlots(outDocx); slotErr == nil {
+				for _, s := range slots {
+					if s.Kind == "header" && strings.Contains(s.Rule.Text, "重庆工程学院") {
+						rep.OldCQHeaderResidual = true
+					}
+				}
+			}
 			for _, part := range outPkg.Names() {
 				if strings.HasPrefix(part, "word/header") && strings.HasSuffix(part, ".xml") {
 					if hdrBytes, ok := outPkg.Get(part); ok && strings.Contains(string(hdrBytes), "重庆工程学院") {
-						// 检查该 header 是否仍被 document.xml 引用
-						if docBytes, ok2 := outPkg.Get("word/document.xml"); ok2 {
-							if relBytes, ok3 := outPkg.Get("word/_rels/document.xml.rels"); ok3 {
-								targetRel := strings.TrimPrefix(part, "word/")
-								if strings.Contains(string(relBytes), targetRel) && strings.Contains(string(docBytes), "headerReference") {
-									rep.OldCQHeaderResidual = true
-								}
-							}
-						}
+						rep.OldCQHeaderResidual = true
 					}
 				}
 			}

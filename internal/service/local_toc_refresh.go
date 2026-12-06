@@ -18,7 +18,7 @@ import (
 
 type tocRefreshReport struct {
 	Changed                         bool
-	Entries, Verified               int
+	Entries, Verified, PageCount    int
 	Reason                          string
 	Unverified                      []string
 	ObservedSourceSHA256, PDFSHA256 string
@@ -43,6 +43,19 @@ func refreshLocalTOC(ctx context.Context, path string) (tocRefreshReport, error)
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("LOCAL_TOC_BOOKMARK_PDF_ENABLED")), "true") {
 		options.Renderer = renderverify.LibreOfficeRenderer{BookmarkDestinations: true}
 		options.TextExtractor = bookmarkPDFTOCExtractor{binary: binary}
+	}
+	return refreshLocalTOCWithOptions(ctx, path, options)
+}
+
+func refreshHumanParityTOCAndPageCount(ctx context.Context, path string) (tocRefreshReport, error) {
+	binary := os.Getenv("PDF_TEXT_PYTHON")
+	if binary == "" {
+		binary = "python"
+	}
+	options := renderverify.Options{
+		Enabled:       true,
+		Renderer:      renderverify.LibreOfficeRenderer{BookmarkDestinations: true},
+		TextExtractor: humanParityFitzTOCExtractor{binary: binary},
 	}
 	return refreshLocalTOCWithOptions(ctx, path, options)
 }
@@ -218,7 +231,7 @@ func refreshLocalTOCWithOptions(ctx context.Context, path string, options render
 					return report, fmt.Errorf("commit stable TOC candidate: %w", err)
 				}
 			}
-			report.Changed, report.Verified = stagedChange, len(evidence.Observations)
+			report.Changed, report.Verified, report.PageCount = stagedChange, len(evidence.Observations), evidence.PageCount
 			report.ObservedSourceSHA256, report.PDFSHA256 = sourceSHA, pdfSHA
 			return report, nil
 		}

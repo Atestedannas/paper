@@ -108,3 +108,32 @@ func TestExemplarClusterRealCQAndLuTemplates(t *testing.T) {
 		}
 	}
 }
+
+func TestExemplarClusterMultiSchoolCoreRoles(t *testing.T) {
+	cases := []struct {
+		code string
+		rel  string
+		want []string
+	}{
+		{"CAU", filepath.Join("..", "..", "..", "output", "official-schools-20261007", "cau-template.docx"), []string{"heading_1", "heading_2", "heading_3", "body", "table_caption", "figure_caption"}},
+		{"SDU_EX", filepath.Join("..", "..", "..", "output", "accuracy-20261004", "sdu-windpower-example-2.docx"), []string{"heading_1", "heading_2", "heading_3", "body", "figure_caption", "references"}},
+		{"SEU", filepath.Join("..", "..", "..", "output", "university-review-20261012", "东南大学", "作者公开原件", "（含AI说明表）东南大学本科毕业设计（论文）参考模板（2025年3月修订）.docx"), []string{"heading_1", "heading_2", "heading_3", "body", "table_caption", "figure_caption", "references"}},
+		{"JXUFE", filepath.Join("..", "..", "..", "output", "university-review-20261012", "江西财经大学", "转换副本", "硕士学位论文写作规范.docx"), []string{"heading_1", "heading_2", "heading_3", "body", "references"}},
+	}
+	for _, tc := range cases {
+		if _, err := os.Stat(tc.rel); err != nil {
+			continue
+		}
+		prof, err := Build(context.Background(), tc.rel, Options{})
+		if err != nil {
+			t.Fatalf("%s Build() error = %v", tc.code, err)
+		}
+		t.Logf("%s body = %+v", tc.code, prof.Styles["body"])
+		for _, r := range tc.want {
+			sr, ok := prof.Styles[r]
+			if !ok || (sr.FontEastAsia == "" && sr.FontASCII == "" && sr.FontSizeHalfPt == "" && sr.Line == "") {
+				t.Errorf("%s missing %s: got %+v", tc.code, r, sr)
+			}
+		}
+	}
+}

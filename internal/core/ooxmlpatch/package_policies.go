@@ -483,7 +483,11 @@ func escapeText(text string) string {
 type SectionHeaderFooterSpec struct {
 	SectionIndex     int
 	ClearHeader      bool
+	ClearEvenHeader  bool
+	ClearFirstHeader bool
 	ClearFooter      bool
+	ClearEvenFooter  bool
+	ClearFirstFooter bool
 	ClearPageNumber  bool
 	DefaultHeaderXML string
 	EvenHeaderXML    string
@@ -494,6 +498,13 @@ type SectionHeaderFooterSpec struct {
 	PageNumberFormat string
 	PageNumberStart  int // <= 0 表示延续上一节页码，不写入 w:start
 }
+
+var (
+	anyEvenHeaderFooterRefPattern = regexp.MustCompile(`<w:(?:header|footer)Reference\b[^>]*\bw:type="even"[^>]*/>`)
+	anyHeaderFooterRefIDPattern   = regexp.MustCompile(`<w:(?:header|footer)Reference\b[^>]*\br:id="([^"]+)"`)
+	evenAndOddHeadersTagPattern   = regexp.MustCompile(`(?s)<w:evenAndOddHeaders\b[^>]*/>|<w:evenAndOddHeaders\b[^>]*>.*?</w:evenAndOddHeaders>`)
+	relTargetAttrPattern          = regexp.MustCompile(`\bTarget="([^"]+)"`)
+)
 
 // ApplySectionHeaderFooterSpecs 按节索引精细应用页眉、页脚与页码格式（支持封面无页眉页码、前置罗马、正文阿拉伯分节）。
 func ApplySectionHeaderFooterSpecs(pkg *ooxmlpkg.DocxPackage, documentTarget string, specs []SectionHeaderFooterSpec) (int, error) {
@@ -566,11 +577,25 @@ func ApplySectionHeaderFooterSpecs(pkg *ooxmlpkg.DocxPackage, documentTarget str
 			section = removeSectionReference(section, "header", "default")
 			section = removeSectionReference(section, "header", "even")
 			section = removeSectionReference(section, "header", "first")
+		} else {
+			if spec.ClearEvenHeader {
+				section = removeSectionReference(section, "header", "even")
+			}
+			if spec.ClearFirstHeader {
+				section = removeSectionReference(section, "header", "first")
+			}
 		}
 		if spec.ClearFooter {
 			section = removeSectionReference(section, "footer", "default")
 			section = removeSectionReference(section, "footer", "even")
 			section = removeSectionReference(section, "footer", "first")
+		} else {
+			if spec.ClearEvenFooter {
+				section = removeSectionReference(section, "footer", "even")
+			}
+			if spec.ClearFirstFooter {
+				section = removeSectionReference(section, "footer", "first")
+			}
 		}
 		if spec.ClearPageNumber {
 			section = pageNumberTypeElement.ReplaceAllString(section, "")
@@ -621,10 +646,17 @@ func ApplySectionHeaderFooterSpecs(pkg *ooxmlpkg.DocxPackage, documentTarget str
 		u := updatedSections[i]
 		documentXML = documentXML[:u.start] + u.text + documentXML[u.end:]
 	}
-	if needEvenOdd {
+	hasAnyEvenRef := anyEvenHeaderFooterRefPattern.MatchString(documentXML)
+	if needEvenOdd || hasAnyEvenRef {
 		settingsXML := ensureSettingsXML(pkg)
 		if updated, ok := ApplySettingsProperties(settingsXML, SettingsPropertiesSpec{EvenAndOddHeaders: true}); ok {
 			pkg.Set(settingsTarget, []byte(updated))
+			changed++
+		}
+	} else if rawSettings, hasSettings := pkg.Get(settingsTarget); hasSettings {
+		cleanedSettings := evenAndOddHeadersTagPattern.ReplaceAllString(string(rawSettings), "")
+		if cleanedSettings != string(rawSettings) {
+			pkg.Set(settingsTarget, []byte(cleanedSettings))
 			changed++
 		}
 	}
@@ -632,5 +664,94 @@ func ApplySectionHeaderFooterSpecs(pkg *ooxmlpkg.DocxPackage, documentTarget str
 		pkg.Set(documentTarget, []byte(documentXML))
 		changed++
 	}
+	if pruneUnreferencedHeaderFooterParts(pkg, documentXML) > 0 {
+		changed++
+	}
 	return changed, nil
+}
+
+// pruneUnreferencedHeaderFooterParts 剥离不再被 document.xml 任何分节引用的孤立页眉/页脚关系与部件，
+// 防止跨校格式化后包内残留原稿旧学校的页眉页脚文件。
+func pruneUnreferencedHeaderFooterParts(pkg *ooxmlpkg.DocxPackage, documentXML string) int {
+	relsBytes, ok := pkg.Get(documentRelationshipsTarget)
+	if !ok {
+		return 0
+	}
+	activeIDs := map[string]bool{}
+	for _, m := range anyHeaderFooterRefIDPattern.FindAllStringSubmatch(documentXML, -1) {
+		if len(m) == 2 && m[1] != "" {
+			activeIDs[m[1]] = true
+		}
+	}
+	relsXML := string(relsBytes)
+	origRelsXML := relsXML
+	keptTargets := map[string]bool{}
+	removedTargets := map[string]bool{}
+
+	for _, rel := range relationshipElement.FindAllString(relsXML, -1) {
+		isHdrFtr := strings.Contains(rel, `Type="`+headerRelationship+`"`) || strings.Contains(rel, `Type="`+footerRelationship+`"`)
+		if !isHdrFtr {
+			continue
+		}
+		idMatch := relationshipIDAttr.FindStringSubmatch(rel)
+		tgtMatch := relTargetAttrPattern.FindStringSubmatch(rel)
+		if len(idMatch) != 2 || len(tgtMatch) != 2 {
+			continue
+		}
+		relID := idMatch[1]
+		partName := "word/" + strings.TrimPrefix(strings.ReplaceAll(tgtMatch[1], `\`, "/"), "/")
+		partName = strings.TrimPrefix(strings.ReplaceAll(partName, "word/word/", "word/"), "/")
+		if activeIDs[relID] {
+			keptTargets[partName] = true
+			continue
+		}
+		relsXML = strings.Replace(relsXML, rel, "", 1)
+		removedTargets[partName] = true
+	}
+	pruned := 0
+	if relsXML != origRelsXML {
+		_ = pkg.Set(documentRelationshipsTarget, []byte(relsXML))
+		pruned++
+	}
+	contentTypesBytes, hasCT := pkg.Get(contentTypesTarget)
+	ctXML := string(contentTypesBytes)
+	origCT := ctXML
+	for partName := range removedTargets {
+		if keptTargets[partName] {
+			continue
+		}
+		if !strings.HasPrefix(partName, "word/header") && !strings.HasPrefix(partName, "word/footer") {
+			continue
+		}
+		pkg.Delete(partName)
+		base := strings.TrimPrefix(partName, "word/")
+		pkg.Delete("word/_rels/" + base + ".rels")
+		if hasCT {
+			overridePat := regexp.MustCompile(`<Override\b[^>]*\bPartName="/` + regexp.QuoteMeta(partName) + `"[^>]*/>`)
+			ctXML = overridePat.ReplaceAllString(ctXML, "")
+		}
+		pruned++
+	}
+	// 同时清理此前由其他步骤（如 CopyTemplateHeaderFooter）提前从 document.xml.rels 移除关系
+	// 但仍残留在压缩包内的孤立 word/header*.xml 与 word/footer*.xml 部件，防止旧校名页眉残留在包中。
+	for _, partName := range pkg.Names() {
+		if keptTargets[partName] || !strings.HasSuffix(partName, ".xml") {
+			continue
+		}
+		if !strings.HasPrefix(partName, "word/header") && !strings.HasPrefix(partName, "word/footer") {
+			continue
+		}
+		pkg.Delete(partName)
+		base := strings.TrimPrefix(partName, "word/")
+		pkg.Delete("word/_rels/" + base + ".rels")
+		if hasCT {
+			overridePat := regexp.MustCompile(`<Override\b[^>]*\bPartName="/` + regexp.QuoteMeta(partName) + `"[^>]*/>`)
+			ctXML = overridePat.ReplaceAllString(ctXML, "")
+		}
+		pruned++
+	}
+	if hasCT && ctXML != origCT {
+		_ = pkg.Set(contentTypesTarget, []byte(ctXML))
+	}
+	return pruned
 }

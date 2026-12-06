@@ -19,6 +19,7 @@ type CalloutParsedRule struct {
 	BoldSet                 bool
 	Alignment               string
 	FirstLineChars          string
+	LeftChars               string
 	HangingChars            string
 	RightIndentStepChars    string
 	Line                    string
@@ -59,7 +60,8 @@ var (
 	calloutMultiLinePattern = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*倍行距`)
 	calloutIndentPattern    = regexp.MustCompile(`首行缩进\s*([一二三四两1-9])\s*个?(?:字符|字|格)`)
 	calloutHangingPattern   = regexp.MustCompile(`悬挂缩进\s*([一二三四两1-9])\s*个?(?:字符|字|格)`)
-	calloutStepIndentPat    = regexp.MustCompile(`依次(?:右|左)?缩进\s*([一二三四两1-9])\s*个?(?:字符|字|格)`)
+	calloutStepIndentPat    = regexp.MustCompile(`依次(?:向?右|左)?缩进\s*([一二三四两1-9])\s*个?(?:字符|字|格)`)
+	calloutLeftIndentPat    = regexp.MustCompile(`(?:向?右缩进|左缩进)\s*([一二三四两1-9])\s*个?(?:字符|字|格)`)
 )
 
 var chineseSizeToHalfPt = []struct {
@@ -67,27 +69,40 @@ var chineseSizeToHalfPt = []struct {
 	halfPt string
 }{
 	{"小初", "72"},
+	{"小0", "72"},
 	{"初号", "84"},
 	{"小一", "48"},
+	{"小1", "48"},
 	{"一号", "52"},
+	{"1号", "52"},
 	{"小二", "36"},
+	{"小2", "36"},
 	{"二号", "44"},
+	{"2号", "44"},
 	{"小三", "30"},
+	{"小3", "30"},
 	{"三号", "32"},
+	{"3号", "32"},
 	{"小四", "24"},
+	{"小4", "24"},
 	{"四号", "28"},
+	{"4号", "28"},
 	{"小五", "18"},
+	{"小5", "18"},
 	{"五号", "21"},
+	{"5号", "21"},
 	{"小六", "13"},
+	{"小6", "13"},
 	{"六号", "15"},
+	{"6号", "15"},
 }
 
 var calloutInstructionKeywords = []string{
-	"宋体", "黑体", "楷体", "仿宋", "雅黑", "Times New Roman", "TimesNewRoman", "Arial",
-	"初号", "小初", "一号", "小一", "二号", "小二", "三号", "小三", "四号", "小四", "五号", "小五",
-	"居中", "左对齐", "右对齐", "两端对齐", "首行缩进", "顶格", "加粗", "粗体",
+	"宋体", "黑体", "楷体", "仿宋", "仿宋_GB2312", "楷体_GB2312", "雅黑", "Times New Roman", "TimesNewRoman", "Arial",
+	"初号", "小初", "一号", "小一", "小1", "1号", "二号", "小二", "小2", "2号", "三号", "小三", "小3", "3号", "四号", "小四", "小4", "4号", "五号", "小五", "小5", "5号", "小六", "小6", "6号",
+	"居中", "居左", "居右", "左对齐", "右对齐", "两端对齐", "首行缩进", "顶格", "加粗", "加黑", "粗体",
 	"空一行", "行距", "固定值", "间隔两字符", "间隔一字符", "空一个字符",
-	"下划线", "罗马字母", "阿拉伯数字", "依次右缩进", "依次缩进", "页眉为一级标题", "逐章单独编序",
+	"下划线", "罗马字母", "阿拉伯数字", "依次右缩进", "依次缩进", "页眉为一级标题", "逐章单独编序", "横线取消", "只有一行",
 }
 
 // ExtractParagraphHostAndCallouts 从单个 <w:p> XML 中分离宿主段落纯文本与内嵌浮动文本框批注（自动跳过 mc:Fallback 重复副本）。
@@ -314,6 +329,10 @@ func ParseCalloutFormatRule(text string) CalloutParsedRule {
 		rule.FontEastAsia = "华文中宋"
 	case strings.Contains(compact, "微软雅黑") || strings.Contains(compact, "雅黑"):
 		rule.FontEastAsia = "微软雅黑"
+	case strings.Contains(compact, "仿宋_gb2312") || strings.Contains(compact, "仿宋_GB2312"):
+		rule.FontEastAsia = "仿宋_GB2312"
+	case strings.Contains(compact, "楷体_gb2312") || strings.Contains(compact, "楷体_GB2312"):
+		rule.FontEastAsia = "楷体_GB2312"
 	case strings.Contains(compact, "仿宋"):
 		rule.FontEastAsia = "仿宋"
 	case strings.Contains(compact, "楷体"):
@@ -348,10 +367,10 @@ func ParseCalloutFormatRule(text string) CalloutParsedRule {
 		}
 	}
 
-	if strings.Contains(compact, "不加粗") || strings.Contains(compact, "非加粗") {
+	if strings.Contains(compact, "不加粗") || strings.Contains(compact, "非加粗") || strings.Contains(compact, "不加黑") || strings.Contains(compact, "非加黑") {
 		rule.Bold = false
 		rule.BoldSet = true
-	} else if strings.Contains(compact, "加粗") || strings.Contains(compact, "粗体") {
+	} else if strings.Contains(compact, "加粗") || strings.Contains(compact, "粗体") || strings.Contains(compact, "加黑") {
 		rule.Bold = true
 		rule.BoldSet = true
 	}
@@ -361,9 +380,9 @@ func ParseCalloutFormatRule(text string) CalloutParsedRule {
 		rule.Alignment = "center"
 	case strings.Contains(compact, "两端对齐"):
 		rule.Alignment = "both"
-	case strings.Contains(compact, "右对齐"):
+	case strings.Contains(compact, "右对齐") || strings.Contains(compact, "居右"):
 		rule.Alignment = "right"
-	case strings.Contains(compact, "左对齐"):
+	case strings.Contains(compact, "左对齐") || strings.Contains(compact, "居左"):
 		rule.Alignment = "left"
 	}
 
@@ -382,6 +401,10 @@ func ParseCalloutFormatRule(text string) CalloutParsedRule {
 	if m := calloutStepIndentPat.FindStringSubmatch(compact); len(m) == 2 {
 		if n := chineseDigitToInt(m[1]); n > 0 {
 			rule.RightIndentStepChars = strconv.Itoa(n * 100)
+		}
+	} else if m := calloutLeftIndentPat.FindStringSubmatch(compact); len(m) == 2 {
+		if n := chineseDigitToInt(m[1]); n > 0 {
+			rule.LeftChars = strconv.Itoa(n * 100)
 		}
 	}
 
@@ -439,11 +462,11 @@ func chineseDigitToInt(tok string) int {
 }
 
 var (
-	exemplarTableCaptionLinePattern  = regexp.MustCompile(`^表\s*\d+(?:[-.．]\d+)?(?:\s+|\S)`)
-	exemplarFigureCaptionLinePattern = regexp.MustCompile(`^图\s*\d+(?:[-.．]\d+)?(?:\s+|\S)`)
+	exemplarTableCaptionLinePattern  = regexp.MustCompile(`^(?:示例[：:]\s*)?(?:续)?表\s*\d+(?:[-.．]\s*\d+)?(?:\s+\S.*|\S.*|$)`)
+	exemplarFigureCaptionLinePattern = regexp.MustCompile(`^(?:示例[：:]\s*)?图\s*\d+(?:[-.．]\s*\d+)?(?:\s+\S.*|\S.*|$)`)
 	exemplarSciH4Pattern             = regexp.MustCompile(`^\d+\.\d+\.\d+\.\d+\s*\S`)
-	exemplarSciH3Pattern             = regexp.MustCompile(`^\d+\.\d+\.\d+\s*\S`)
-	exemplarSciH2Pattern             = regexp.MustCompile(`^\d+\.\d+\s*\S`)
+	exemplarSciH3Pattern             = regexp.MustCompile(`^\d+\.\d+\.\d+(?:\s*\S|$)`)
+	exemplarSciH2Pattern             = regexp.MustCompile(`^\d+\.\d+(?:\s*\S|$)`)
 	exemplarSciH1Pattern             = regexp.MustCompile(`^(?:第\s*[0-9一二三四五六七八九十]+\s*章|\d+\s+\S)`)
 	exemplarArtsH1Pattern            = regexp.MustCompile(`^[一二三四五六七八九十]+[\s、．.]+\S`)
 	exemplarArtsH2Pattern            = regexp.MustCompile(`^[（(][一二三四五六七八九十]+[）)]\s*\S`)
@@ -518,10 +541,10 @@ func inferExemplarHostRole(hostText string, inTable, inTOC, inRefs, inThanks, in
 		}
 	}
 
-	if exemplarTableCaptionLinePattern.MatchString(trimmed) {
+	if isExemplarCaptionText(trimmed, true) {
 		return "table_caption"
 	}
-	if exemplarFigureCaptionLinePattern.MatchString(trimmed) {
+	if isExemplarCaptionText(trimmed, false) {
 		return "figure_caption"
 	}
 	if inRefs && strings.HasPrefix(trimmed, "[") {
@@ -607,7 +630,7 @@ func ExtractCalloutRoleBindings(documentXML string, scope *TemplateScope, target
 	if len(rawParas) == 0 {
 		return nil
 	}
-	startIdx, endIdx := resolveSampleParagraphBounds(len(rawParas), scope, targetSample)
+	startIdx, endIdx := resolveSampleParagraphBoundsWithGuide(rawParas, scope, targetSample)
 
 	obs := make([]calloutParaObservation, 0, endIdx-startIdx)
 	var inTOC, inRefs, inThanks, inAbsCN, inAbsEN bool
@@ -693,23 +716,112 @@ func ExtractCalloutRoleBindings(documentXML string, scope *TemplateScope, target
 }
 
 func resolveSampleParagraphBounds(total int, scope *TemplateScope, targetSample string) (int, int) {
-	if scope == nil {
-		return 0, total
-	}
-	pick := strings.TrimSpace(targetSample)
-	if pick == "" {
-		pick = scope.SelectedSample
-	}
-	if pick == SampleArts && scope.ArtsSampleRange[1] > scope.ArtsSampleRange[0] {
-		return clampBounds(scope.ArtsSampleRange[0], scope.ArtsSampleRange[1], total)
-	}
-	if pick == SampleScience && scope.ScienceSampleRange[1] > scope.ScienceSampleRange[0] {
-		return clampBounds(scope.ScienceSampleRange[0], scope.ScienceSampleRange[1], total)
-	}
-	if scope.EmbeddedSampleRange[1] > scope.EmbeddedSampleRange[0] {
-		return clampBounds(scope.EmbeddedSampleRange[0], scope.EmbeddedSampleRange[1], total)
+	if scope != nil {
+		pick := strings.TrimSpace(targetSample)
+		if pick == "" {
+			pick = scope.SelectedSample
+		}
+		if pick == SampleArts && scope.ArtsSampleRange[1] > scope.ArtsSampleRange[0] {
+			return clampBounds(scope.ArtsSampleRange[0], scope.ArtsSampleRange[1], total)
+		}
+		if pick == SampleScience && scope.ScienceSampleRange[1] > scope.ScienceSampleRange[0] {
+			return clampBounds(scope.ScienceSampleRange[0], scope.ScienceSampleRange[1], total)
+		}
+		if scope.EmbeddedSampleRange[1] > scope.EmbeddedSampleRange[0] {
+			return clampBounds(scope.EmbeddedSampleRange[0], scope.EmbeddedSampleRange[1], total)
+		}
 	}
 	return 0, total
+}
+
+func resolveSampleParagraphBoundsWithGuide(rawParas []outerParagraphSpan, scope *TemplateScope, targetSample string) (int, int) {
+	lo, hi := resolveSampleParagraphBounds(len(rawParas), scope, targetSample)
+	if lo > 0 {
+		return lo, hi
+	}
+	if start := detectImplicitGuideSampleStart(rawParas); start > 0 && start < hi {
+		return start, hi
+	}
+	return lo, hi
+}
+
+func detectImplicitGuideSampleStart(rawParas []outerParagraphSpan) int {
+	hasGuideHeader := false
+	nonEmptyCount := 0
+	for i := 0; i < len(rawParas) && nonEmptyCount < 15; i++ {
+		if rawParas[i].inTable {
+			continue
+		}
+		host, _ := ExtractParagraphHostAndCallouts(rawParas[i].raw)
+		compact := strings.Join(strings.Fields(host), "")
+		if compact == "" {
+			continue
+		}
+		nonEmptyCount++
+		if strings.Contains(compact, "撰写规范") || strings.Contains(compact, "写作规范") ||
+			strings.Contains(compact, "写作要求") || strings.Contains(compact, "撰写要求") ||
+			strings.Contains(compact, "格式要求") || strings.Contains(compact, "排版要求") {
+			hasGuideHeader = true
+			break
+		}
+	}
+	if !hasGuideHeader {
+		return 0
+	}
+	for i := 10; i < len(rawParas); i++ {
+		if rawParas[i].inTable {
+			continue
+		}
+		host, _ := ExtractParagraphHostAndCallouts(rawParas[i].raw)
+		compact := strings.Join(strings.Fields(host), "")
+		if compact == "" || len([]rune(compact)) > 30 {
+			continue
+		}
+		if !(strings.Contains(compact, "毕业论文") || strings.Contains(compact, "毕业设计") || strings.Contains(compact, "学位论文")) {
+			continue
+		}
+		if strings.Contains(compact, "规范") || strings.Contains(compact, "要求") || strings.Contains(compact, "办法") || strings.Contains(compact, "通知") || strings.Contains(compact, "细则") {
+			continue
+		}
+		hasFrontMarker := false
+		for j := i + 1; j < len(rawParas) && j <= i+120; j++ {
+			if rawParas[j].inTable {
+				continue
+			}
+			t, _ := ExtractParagraphHostAndCallouts(rawParas[j].raw)
+			c := strings.Join(strings.Fields(t), "")
+			if c == "目录" || c == "目次" || c == "摘要" || strings.HasPrefix(c, "摘要（") || strings.HasPrefix(c, "摘要(") {
+				hasFrontMarker = true
+				break
+			}
+		}
+		if !hasFrontMarker {
+			continue
+		}
+		start := i
+		for k := i - 1; k >= 0 && k >= i-10; k-- {
+			t, _ := ExtractParagraphHostAndCallouts(rawParas[k].raw)
+			c := strings.Join(strings.Fields(t), "")
+			if strings.Contains(c, "学号") || strings.Contains(c, "分类号") || strings.Contains(c, "学校代码") || strings.Contains(c, "密级") {
+				start = k
+			}
+		}
+		return start
+	}
+	return 0
+}
+
+func isExemplarCaptionText(trimmed string, isTable bool) bool {
+	if trimmed == "" || len([]rune(trimmed)) > 60 {
+		return false
+	}
+	if strings.HasSuffix(trimmed, "。") || strings.HasSuffix(trimmed, "；") || strings.Contains(trimmed, "：") && !strings.HasPrefix(trimmed, "示例") {
+		return false
+	}
+	if isTable {
+		return exemplarTableCaptionLinePattern.MatchString(trimmed)
+	}
+	return exemplarFigureCaptionLinePattern.MatchString(trimmed)
 }
 
 func clampBounds(lo, hi, total int) (int, int) {
@@ -724,6 +836,9 @@ func clampBounds(lo, hi, total int) (int, int) {
 
 func resolveAdjacentCalloutTargetRole(callout string, obs []calloutParaObservation, pos int) (string, string) {
 	compact := strings.ReplaceAll(callout, " ", "")
+	if strings.Contains(compact, "表头") || strings.Contains(compact, "表内") {
+		return "table_body", ""
+	}
 	if strings.Contains(compact, "表格") || strings.Contains(compact, "表题") {
 		return "table_caption", ""
 	}
