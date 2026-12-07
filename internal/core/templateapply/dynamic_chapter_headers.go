@@ -558,14 +558,16 @@ func ApplyDynamicPerChapterHeadersAndFooters(
 			`<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr>%s<w:jc w:val="center"/></w:pPr><w:r>%s<w:t>%s</w:t></w:r></w:p></w:hdr>`,
 			borderXML, rPr, html.EscapeString(centerText))
 	}
-	stdFooterXML := fmt.Sprintf(
-		`<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s"/><w:sz w:val="%s"/><w:szCs w:val="%s"/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s"/><w:sz w:val="%s"/><w:szCs w:val="%s"/></w:rPr><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s"/><w:sz w:val="%s"/><w:szCs w:val="%s"/></w:rPr><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s"/><w:sz w:val="%s"/><w:szCs w:val="%s"/></w:rPr><w:t>1</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s"/><w:sz w:val="%s"/><w:szCs w:val="%s"/></w:rPr><w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>`,
-		html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontEA), html.EscapeString(hdrSize), html.EscapeString(hdrSize),
-		html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontEA), html.EscapeString(hdrSize), html.EscapeString(hdrSize),
-		html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontEA), html.EscapeString(hdrSize), html.EscapeString(hdrSize),
-		html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontEA), html.EscapeString(hdrSize), html.EscapeString(hdrSize),
-		html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontEA), html.EscapeString(hdrSize), html.EscapeString(hdrSize),
-	)
+	buildFooterWithCache := func(initText string) string {
+		rPr := fmt.Sprintf(`<w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s"/><w:sz w:val="%s"/><w:szCs w:val="%s"/></w:rPr>`,
+			html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontEA), html.EscapeString(hdrSize), html.EscapeString(hdrSize))
+		return fmt.Sprintf(
+			`<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r>%s<w:fldChar w:fldCharType="begin"/></w:r><w:r>%s<w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r>%s<w:fldChar w:fldCharType="separate"/></w:r><w:r>%s<w:t>%s</w:t></w:r><w:r>%s<w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>`,
+			rPr, rPr, rPr, rPr, html.EscapeString(initText), rPr,
+		)
+	}
+	frontFooterXML := buildFooterWithCache("I")
+	bodyFooterXML := buildFooterWithCache("1")
 
 	frontFmt := detectFrontPageFormat(profile)
 	if frontFmt == "" {
@@ -606,7 +608,7 @@ func ApplyDynamicPerChapterHeadersAndFooters(
 				DefaultHeaderXML: buildRightTabHeader(secTitle),
 				ClearEvenHeader:  !duplex,
 				ClearFirstHeader: true,
-				DefaultFooterXML: stdFooterXML,
+				DefaultFooterXML: frontFooterXML,
 				ClearEvenFooter:  true,
 				ClearFirstFooter: true,
 				PageNumberFormat: frontFmt,
@@ -629,7 +631,7 @@ func ApplyDynamicPerChapterHeadersAndFooters(
 				DefaultHeaderXML: buildRightTabHeader(secTitle),
 				ClearEvenHeader:  !duplex,
 				ClearFirstHeader: true,
-				DefaultFooterXML: stdFooterXML,
+				DefaultFooterXML: bodyFooterXML,
 				ClearEvenFooter:  true,
 				ClearFirstFooter: true,
 				PageNumberFormat: bodyFmt,

@@ -273,6 +273,11 @@ type RulePack struct {
 	DuplexPageThreshold        int      `json:"duplex_page_threshold,omitempty"`
 	KeywordsPrefixBold         bool     `json:"keywords_prefix_bold,omitempty"`
 	CoverRequiredFields        []string `json:"cover_required_fields,omitempty"`
+	HeaderStartsAtAbstract     bool     `json:"header_starts_at_abstract,omitempty"`
+	TOCNoFooter                bool     `json:"toc_no_footer,omitempty"`
+	StaticHeaderText           string   `json:"static_header_text,omitempty"`
+	TwoCharTitleSpaces         int      `json:"two_char_title_spaces,omitempty"`
+	FooterFontSizeHalfPt       string   `json:"footer_font_size_half_pt,omitempty"`
 	BlindReview                bool     `json:"blind_review,omitempty"`
 	BlindReviewSet             bool     `json:"blind_review_set,omitempty"`
 }

@@ -265,9 +265,10 @@ type WorkflowJobView struct {
 	PreviewCorrectedURL string `json:"preview_corrected_url,omitempty"`
 
 	// 差异明细走独立的 /diff 分页接口；轮询接口只带聚合统计，不返回几百 KB 的原文。
-	Summary    *WorkflowJobSummary `json:"summary,omitempty"`
-	HasDiff    bool                `json:"has_diff"`
-	VerifyPass bool                `json:"verify_passed"`
+	Summary      *WorkflowJobSummary `json:"summary,omitempty"`
+	HasDiff      bool                `json:"has_diff"`
+	VerifyPass   bool                `json:"verify_passed"`
+	ErrorMessage string              `json:"error_message,omitempty"`
 }
 
 // WorkflowJobSummary 是后端聚合好的修正统计，前端直接展示，不做二次计算。
@@ -675,6 +676,29 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	if err != nil {
 		return nil, err
 	}
+	failureAlreadyPersisted := false
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			msg := fmt.Sprintf("panic: %v", recovered)
+			var latest model.PaperWorkflowJob
+			existingJSON := job.VerifyResultJSON
+			if loadErr := s.db.Select("verify_result_json").First(&latest, "id = ?", job.ID).Error; loadErr == nil && latest.VerifyResultJSON != "" {
+				existingJSON = latest.VerifyResultJSON
+			}
+			_ = workflow.NewStore(s.db).MarkJobFailed(context.Background(), job.ID, job.PaperID, existingJSON, msg)
+			panic(recovered)
+		}
+		if retErr != nil && !failureAlreadyPersisted && !errors.Is(retErr, ErrWorkflowInputsChanged) {
+			var latest model.PaperWorkflowJob
+			existingJSON := job.VerifyResultJSON
+			if loadErr := s.db.Select("verify_result_json").First(&latest, "id = ?", job.ID).Error; loadErr == nil && latest.VerifyResultJSON != "" {
+				existingJSON = latest.VerifyResultJSON
+			}
+			if markErr := workflow.NewStore(s.db).MarkJobFailed(context.Background(), job.ID, job.PaperID, existingJSON, retErr.Error()); markErr != nil {
+				log.Printf("[WORKFLOW_FLOW] mark job failed DB writeback error job=%s err=%v", job.ID, markErr)
+			}
+		}
+	}()
 
 	// ── 阶段 1.5：创建格式运行日志（format run log） ──
 	// 每次 RunJob 调用都生成独立的诊断日志，记录格式化全过程的输入输出
@@ -850,7 +874,11 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 				studentHeadingSamples = append(studentHeadingSamples, node.Text)
 			}
 		}
-		preferredSample := templateprofile.DetectStudentPreferredSample(studentHeadingSamples)
+		coverMajor := ""
+		if skel, skelErr := roleclassify.AnalyzeDocumentSkeleton(job.Paper.FilePath, nil); skelErr == nil {
+			coverMajor = skel.Cover.Major
+		}
+		preferredSample := templateprofile.DetectStudentPreferredSampleWithMajor(coverMajor, studentHeadingSamples)
 		templateprofile.ApplyExemplarClusterAndPrecedence(profile, job.CompiledTemplate.SourceFilePath, preferredSample)
 		if confirmedFormatRulesRaw != "" {
 			// 确保用户显式确认覆盖始终保持最高优先级（第 1 优先级）
@@ -1092,6 +1120,19 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		}
 		fileprocessor.FormatLogPrintf(ctx, "stable-node FormatPlan 幂等复检：通过；再次应用修改=0")
 
+		if polishRewrites, polishErr := templateapply.PolishInPlaceParagraphsPreservingCount(ctx, outputPath, profile); polishErr != nil {
+			return nil, fmt.Errorf("polish in-place structure preserving count: %w", polishErr)
+		} else if len(polishRewrites) > 0 {
+			for _, rw := range polishRewrites {
+				authorizedTextRewrites = append(authorizedTextRewrites, repaircontract.AuthorizedTextRewrite{
+					Before: rw.Before,
+					After:  rw.After,
+					Reason: rw.Reason,
+				})
+			}
+			fileprocessor.FormatLogPrintf(ctx, "就地结构微调（封面分节/校徽画布居中/标题题注表面微调）：实际修改=%d", len(polishRewrites))
+		}
+
 		tableChanges, tableErr := templateapply.ApplyTableFormatting(ctx, outputPath, profile)
 		if tableErr != nil {
 			return nil, fmt.Errorf("apply table formatting: %w", tableErr)
@@ -1113,6 +1154,11 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	normalized, err := transplant.NormalizeFinalDOCX(outputPath)
 	if err != nil {
 		return nil, fmt.Errorf("normalize final OOXML: %w", err)
+	}
+	if applyInPlacePostStages {
+		if _, tableErr := templateapply.ApplyTableFormatting(ctx, outputPath, profile); tableErr != nil {
+			return nil, fmt.Errorf("re-apply table formatting after normalize: %w", tableErr)
+		}
 	}
 	// 属性顺序修复：确保 OOXML 元素属性按规范顺序排列（兼容不同解析器的序列化差异）
 	coverNormalized, err := templateapply.NormalizeCoverTitleFormat(ctx, outputPath)
@@ -1151,8 +1197,8 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	logWorkflowVerifyResult(ctx, "首次验证", result.VerifyResult)
 
 	// ── 阶段 12：修复验证中发现的特定问题 ──
-	// 12a：修复手动题注编号（如"图1-1"、"表2-3"等）
-	if !transplantEnabled {
+	// 12a：修复手动题注编号（如"图1-1"、"表2-3"等）；仅当文档一级标题绑定内置 Heading1 时启用，避免 \s 1 未按章复位导致跨章错号
+	if !transplantEnabled && documentUsesBuiltInHeading1(outputPath) {
 		if repaired, repairErr := repairManualCaptionFields(outputPath, result.VerifyResult); repairErr != nil {
 			return nil, repairErr
 		} else if repaired {
@@ -1468,6 +1514,14 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		fileprocessor.FormatLogPrintf(ctx, "封面真实题名独立计划：%d 项；横幅、表单题名与段落布局保留独立复核", len(coverTitlePlan))
 	}
 	if !transplantEnabled {
+		if removedBlanks, mergedTables, polishErr := templateapply.PolishPostValidationLayoutInPlace(ctx, outputPath, profile); polishErr != nil {
+			return nil, fmt.Errorf("polish post-validation layout: %w", polishErr)
+		} else if removedBlanks > 0 || mergedTables > 0 {
+			fileprocessor.FormatLogPrintf(ctx, "后置布局净化：清理野生空行=%d；合并手工续表=%d", removedBlanks, mergedTables)
+			if postAST, astErr := paperast.Extract(outputPath); astErr == nil {
+				roleAssignments = roleclassify.Freeze(roleclassify.EnforceDocumentTree(postAST.Nodes))
+			}
+		}
 		builtTOCEntries, updatedAssigns, rebuildTOCErr := templateapply.RebuildManualTOCToNativeField(ctx, outputPath, profile, roleAssignments)
 		if rebuildTOCErr != nil {
 			return nil, fmt.Errorf("rebuild manual TOC to native field: %w", rebuildTOCErr)
@@ -1555,6 +1609,7 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		return nil, hashErr
 	}
 	if err := s.verifyWorkflowFormatBindings(ctx, &job, diagnosis); err != nil {
+		failureAlreadyPersisted = true
 		return nil, err
 	}
 	finalAST, finalErr := paperast.Extract(outputPath)
@@ -1823,6 +1878,19 @@ func replaceTOCTabbedWorkflowText(paragraph string, text string) string {
 	updated := paragraph[:last[2]] + html.EscapeString(page) + paragraph[last[3]:]
 	first = workflowTextValuePattern.FindAllStringSubmatchIndex(updated, -1)[0]
 	return updated[:first[2]] + html.EscapeString(heading) + updated[first[3]:]
+}
+
+func documentUsesBuiltInHeading1(outputPath string) bool {
+	pkg, err := ooxmlpkg.Open(outputPath)
+	if err != nil {
+		return false
+	}
+	content, ok := pkg.Get("word/document.xml")
+	if !ok {
+		return false
+	}
+	s := string(content)
+	return strings.Contains(s, `w:pStyle w:val="Heading1"`) || strings.Contains(s, `w:pStyle w:val="heading 1"`)
 }
 
 func repairManualCaptionFields(outputPath string, result verify.Result) (bool, error) {
@@ -2982,6 +3050,13 @@ func (s *paperWorkflowService) getJobView(query any, args ...any) (*WorkflowJobV
 	var verification verify.Result
 	if err := json.Unmarshal([]byte(job.VerifyResultJSON), &verification); err == nil {
 		view.FormatCompliance = verification.FormatCompliance
+		if job.Status == string(workflow.StatusFailed) {
+			if msg := strings.TrimSpace(verification.ComplianceReason); msg != "" {
+				view.ErrorMessage = msg
+			} else if len(verification.FatalIssues) > 0 {
+				view.ErrorMessage = strings.TrimSpace(verification.FatalIssues[0].Message)
+			}
+		}
 	}
 	if view.Summary != nil && view.PageCount == 0 {
 		view.PageCount = view.Summary.PageCount

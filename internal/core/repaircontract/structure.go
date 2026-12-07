@@ -158,7 +158,7 @@ func ValidateStructurePreserved(before, after StructureSnapshot) []ValidationIss
 	}
 	issues = appendMissing(issues, "structure_bookmarks", "bookmarks", before.Bookmarks, after.Bookmarks, true)
 	issues = appendMissing(issues, "structure_bookmark_ends", "bookmark end markers", before.BookmarkEnds, after.BookmarkEnds, true)
-	issues = appendMissing(issues, "structure_fields", "fields", before.Fields, after.Fields, true)
+	issues = appendMissingNonRunningFields(issues, before.Fields, after.Fields)
 	issues = appendCountLoss(issues, "structure_formulas", "formulas", before.Formulas, after.Formulas)
 	issues = appendMissing(issues, "structure_formula_content", "formula content", before.FormulaContent, after.FormulaContent, true)
 	issues = appendMissing(issues, "structure_table_topology", "table row/cell and merge structure", before.TableTopology, after.TableTopology, true)
@@ -579,6 +579,53 @@ func appendMissing(issues []ValidationIssue, kind, label string, before, after m
 		if (!compareCounts && after[value] == 0) || (compareCounts && after[value] < count) {
 			return append(issues, structureIssue(kind,
 				fmt.Sprintf("%s lost %q: source=%d output=%d", label, value, count, after[value])))
+		}
+	}
+	return issues
+}
+
+// runningPaginationFieldKind 识别页眉/页脚运行期页码域（PAGE / NUMPAGES / SECTIONPAGES）。
+// 多节共享或合并页脚时域实例个数可能由 N 合并为 1（只要仍保留该类域即合法），
+// 但若从 >=1 删减至 0 则代表页码能力完全丢失，必须拦截。
+func runningPaginationFieldKind(fieldKey string) string {
+	fields := strings.Fields(strings.TrimSpace(fieldKey))
+	if len(fields) == 0 {
+		return ""
+	}
+	switch strings.ToUpper(fields[0]) {
+	case "PAGE", "NUMPAGES", "SECTIONPAGES":
+		return strings.ToUpper(fields[0])
+	default:
+		return ""
+	}
+}
+
+func appendMissingNonRunningFields(issues []ValidationIssue, before, after map[string]int) []ValidationIssue {
+	afterRunningCounts := map[string]int{}
+	for k, c := range after {
+		if kind := runningPaginationFieldKind(k); kind != "" {
+			afterRunningCounts[kind] += c
+		}
+	}
+	checkedRunning := map[string]bool{}
+	for value, count := range before {
+		if count <= 0 {
+			continue
+		}
+		if kind := runningPaginationFieldKind(value); kind != "" {
+			if checkedRunning[kind] {
+				continue
+			}
+			checkedRunning[kind] = true
+			if afterRunningCounts[kind] == 0 {
+				return append(issues, structureIssue("structure_fields",
+					fmt.Sprintf("fields lost %q: source=%d output=0", value, count)))
+			}
+			continue
+		}
+		if after[value] < count {
+			return append(issues, structureIssue("structure_fields",
+				fmt.Sprintf("fields lost %q: source=%d output=%d", value, count, after[value])))
 		}
 	}
 	return issues

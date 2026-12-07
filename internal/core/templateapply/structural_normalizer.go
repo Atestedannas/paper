@@ -212,7 +212,7 @@ func NormalizeDocumentStructureToTemplate(
 			}
 
 		case "figure_canvas":
-			centered := centerFigureCanvasParagraphOnly(raw)
+			centered := centerFigureCanvasParagraphOnly(raw, false)
 			if centered != raw {
 				report.CenteredFigureCanvases++
 			}
@@ -838,24 +838,31 @@ func mergeMainAndContinuationTables(mainTbl, subTbl string) string {
 	})
 }
 
-func centerFigureCanvasParagraphOnly(paraXML string) string {
+func centerFigureCanvasParagraphOnly(paraXML string, isCoverLogo bool) string {
 	// 仅修改最外层 <w:p> 的直接 <w:pPr>，100% 不碰 <mc:AlternateContent>/<w:drawing> 内部
 	openEnd := strings.Index(paraXML, ">")
 	if openEnd < 0 {
 		return paraXML
 	}
 	rest := paraXML[openEnd+1:]
+	spacingXML := `<w:spacing w:beforeLines="0" w:before="0" w:afterLines="0" w:after="0" w:line="240" w:lineRule="auto"/>`
+	keepXML := ""
+	if !isCoverLogo {
+		spacingXML = `<w:spacing w:beforeLines="100" w:afterLines="100" w:line="240" w:lineRule="auto"/>`
+		keepXML = `<w:keepLines/>`
+	}
 	if strings.HasPrefix(rest, "<w:pPr") {
 		if endPPr := strings.Index(rest, "</w:pPr>"); endPPr >= 0 {
 			inner := rest[strings.Index(rest, ">")+1 : endPPr]
 			inner = regexp.MustCompile(`<w:jc\b[^>]*/>`).ReplaceAllString(inner, "")
 			inner = regexp.MustCompile(`<w:ind\b[^>]*/>`).ReplaceAllString(inner, "")
-			// 若有 outlineLvl/sectPr，放前面安全位置
-			newPPr := `<w:pPr>` + inner + `<w:ind w:firstLine="0" w:firstLineChars="0" w:left="0" w:leftChars="0"/><w:jc w:val="center"/></w:pPr>`
+			inner = regexp.MustCompile(`<w:spacing\b[^>]*/>`).ReplaceAllString(inner, "")
+			inner = regexp.MustCompile(`<w:keepLines\b[^>]*/>`).ReplaceAllString(inner, "")
+			newPPr := `<w:pPr>` + keepXML + inner + spacingXML + `<w:ind w:firstLine="0" w:firstLineChars="0" w:left="0" w:leftChars="0"/><w:jc w:val="center"/></w:pPr>`
 			return paraXML[:openEnd+1] + newPPr + rest[endPPr+len("</w:pPr>"):]
 		}
 	}
-	return paraXML[:openEnd+1] + `<w:pPr><w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="center"/></w:pPr>` + rest
+	return paraXML[:openEnd+1] + `<w:pPr>` + keepXML + spacingXML + `<w:ind w:firstLine="0" w:firstLineChars="0" w:left="0" w:leftChars="0"/><w:jc w:val="center"/></w:pPr>` + rest
 }
 
 func normalizeHeadingSurfaceText(paraXML string, level int) string {
@@ -960,4 +967,258 @@ func skelTextQuick(fragment string) string {
 		}
 	}
 	return b.String()
+}
+
+// PolishInPlaceParagraphsPreservingCount 在不增减任何顶层段落数量的前提下，就地完成：
+// 1. 为尚未分节的封面区域在最后一个非空封面段尾安全补写 nextPage 分节符（使封面严格自成 Section 0 且无页眉页脚）；
+// 2. 居中封面校徽段落与顶层自绘流程图画布外层 <w:pPr>；
+// 3. 消除封面“本科毕业论文/设计”歧义选择、规范标题序号空格与末尾多余冒号、清理参考文献序号多空格；
+// 返回完整受控文本重写列表以通过内容保全验证门禁。
+func PolishInPlaceParagraphsPreservingCount(
+	ctx context.Context,
+	path string,
+	profile *templateprofile.Profile,
+) ([]NumberingRewrite, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	skeleton, err := roleclassify.AnalyzeDocumentSkeleton(path, profile)
+	if err != nil {
+		return nil, err
+	}
+	pkg, err := ooxmlpkg.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	docBytes, ok := pkg.Get(documentTarget)
+	if !ok {
+		return nil, fmt.Errorf("missing %s", documentTarget)
+	}
+	docXML := string(docBytes)
+	spans, err := roleclassify.ExtractBodyChildSpans(docXML)
+	if err != nil {
+		return nil, err
+	}
+	var contentIndices []int
+	for si, sp := range spans {
+		if sp.LocalName == "p" || sp.LocalName == "tbl" || sp.LocalName == "sdt" {
+			contentIndices = append(contentIndices, si)
+		}
+	}
+	if len(contentIndices) != len(skeleton.Nodes) {
+		return nil, nil
+	}
+
+	// 检测封面区域（cover_region / declaration_region）是否已有分节符，否则定位最后一段非空封面段落
+	coverHasSectPr := false
+	lastCoverParaIdx := -1
+	for i, n := range skeleton.Nodes {
+		if n.Role != "cover_region" && n.Role != "declaration_region" {
+			break
+		}
+		if n.HasSectPr {
+			coverHasSectPr = true
+		}
+		if n.NodeType == "paragraph" && (strings.TrimSpace(n.Text) != "" || n.HasMedia) {
+			lastCoverParaIdx = i
+		}
+	}
+
+	var rewrites []NumberingRewrite
+	spanReplacements := map[int]string{}
+	for i, n := range skeleton.Nodes {
+		si := contentIndices[i]
+		orig := spans[si].RawXML
+		cur := orig
+
+		switch n.Role {
+		case "cover_region", "declaration_region":
+			if n.NodeType == "paragraph" && n.HasMedia {
+				cur = centerFigureCanvasParagraphOnly(cur, true)
+			}
+			if !coverHasSectPr && i == lastCoverParaIdx && n.NodeType == "paragraph" {
+				cur = attachSectPrIntoParagraph(cur, buildCleanCoverSectPr(profile))
+			}
+
+		case "figure_canvas":
+			cur = centerFigureCanvasParagraphOnly(cur, false)
+
+		case "heading_1", "heading_2", "heading_3", "heading_4":
+			before := strings.TrimSpace(paragraphPlainText(cur))
+			cur = normalizeHeadingSurfaceText(cur, n.Level)
+			after := strings.TrimSpace(paragraphPlainText(cur))
+			if after != before {
+				rewrites = append(rewrites, NumberingRewrite{
+					Before: before, After: after, Reason: "heading_surface_normalize",
+				})
+			}
+
+		case "references":
+			before := strings.TrimSpace(paragraphPlainText(cur))
+			cur = normalizeReferenceSpacing(cur)
+			after := strings.TrimSpace(paragraphPlainText(cur))
+			if after != before {
+				rewrites = append(rewrites, NumberingRewrite{
+					Before: before, After: after, Reason: "reference_number_spacing",
+				})
+			}
+		}
+
+		if cur != orig {
+			spanReplacements[si] = cur
+		}
+	}
+
+	if len(spanReplacements) == 0 {
+		return nil, nil
+	}
+	var out strings.Builder
+	out.Grow(len(docXML))
+	cursor := 0
+	for si, sp := range spans {
+		if sp.Start > cursor {
+			out.WriteString(docXML[cursor:sp.Start])
+		}
+		if rep, ok := spanReplacements[si]; ok {
+			out.WriteString(rep)
+		} else {
+			out.WriteString(sp.RawXML)
+		}
+		cursor = sp.End
+	}
+	if cursor < len(docXML) {
+		out.WriteString(docXML[cursor:])
+	}
+	if err := pkg.Set(documentTarget, []byte(out.String())); err != nil {
+		return nil, err
+	}
+	if err := pkg.Write(path); err != nil {
+		return nil, err
+	}
+	return rewrites, nil
+}
+
+// PolishPostValidationLayoutInPlace 在内容与结构保全校验通过之后执行纯布局级清理（不改变文章语义）：
+// 1. 清除正文与前后置区内多余的连续野生空回车（保留携带分节符的 sectPr 到前续非空段，零空白页）；
+// 2. 合并手工拆分的“表X + 续表X”跨页表格并重刷三线表/表头重复/<w:cantSplit/>。
+func PolishPostValidationLayoutInPlace(
+	ctx context.Context,
+	path string,
+	profile *templateprofile.Profile,
+) (removedBlanks int, mergedTables int, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	skeleton, err := roleclassify.AnalyzeDocumentSkeleton(path, profile)
+	if err != nil {
+		return 0, 0, err
+	}
+	pkg, err := ooxmlpkg.Open(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	docBytes, ok := pkg.Get(documentTarget)
+	if !ok {
+		return 0, 0, fmt.Errorf("missing %s", documentTarget)
+	}
+	docXML := string(docBytes)
+	spans, err := roleclassify.ExtractBodyChildSpans(docXML)
+	if err != nil {
+		return 0, 0, err
+	}
+	bodyOpenIdx := strings.Index(docXML, "<w:body")
+	bodyOpenEnd := strings.Index(docXML[bodyOpenIdx:], ">")
+	bodyCloseIdx := strings.LastIndex(docXML, "</w:body>")
+	if bodyOpenIdx < 0 || bodyOpenEnd < 0 || bodyCloseIdx < 0 {
+		return 0, 0, nil
+	}
+	docPrefix := docXML[:bodyOpenIdx+bodyOpenEnd+1]
+	docSuffix := docXML[bodyCloseIdx:]
+
+	var finalSectPr string
+	var contentSpans []roleclassify.BodyChildSpan
+	for _, sp := range spans {
+		if sp.LocalName == "sectPr" {
+			finalSectPr = sp.RawXML
+		} else if sp.LocalName == "p" || sp.LocalName == "tbl" || sp.LocalName == "sdt" {
+			contentSpans = append(contentSpans, sp)
+		}
+	}
+	if len(contentSpans) != len(skeleton.Nodes) {
+		return 0, 0, nil
+	}
+
+	contByMain := map[int]roleclassify.ContinuationTableGroup{}
+	contDrop := map[int]bool{}
+	for _, grp := range skeleton.ContinuationTables {
+		if grp.ContinueTblIndex < len(contentSpans) && len(tblRowPattern.FindAllString(contentSpans[grp.ContinueTblIndex].RawXML, -1)) > 1 {
+			contByMain[grp.MainTableIndex] = grp
+			contDrop[grp.ContinueCapIndex] = true
+			contDrop[grp.ContinueTblIndex] = true
+		}
+	}
+
+	var outElems []string
+	for i, n := range skeleton.Nodes {
+		raw := contentSpans[i].RawXML
+		if contDrop[i] {
+			continue
+		}
+		if n.Role == "wild_blank" {
+			removedBlanks++
+			if sect := docSectPrPattern.FindString(raw); sect != "" {
+				attachedToPrev := false
+				if len(outElems) > 0 && strings.HasPrefix(outElems[len(outElems)-1], "<w:p") && !strings.Contains(outElems[len(outElems)-1], "<w:sectPr") {
+					prevCompact := strings.Join(strings.Fields(paragraphPlainText(outElems[len(outElems)-1])), "")
+					if prevCompact != "目录" && prevCompact != "目次" {
+						outElems[len(outElems)-1] = attachSectPrIntoParagraph(outElems[len(outElems)-1], sect)
+						attachedToPrev = true
+					}
+				}
+				if !attachedToPrev {
+					outElems = append(outElems, `<w:p><w:pPr>`+sect+`</w:pPr></w:p>`)
+				}
+			}
+			continue
+		}
+		if grp, isMain := contByMain[i]; isMain {
+			merged := mergeMainAndContinuationTables(raw, contentSpans[grp.ContinueTblIndex].RawXML)
+			outElems = append(outElems, merged)
+			mergedTables++
+			continue
+		}
+		outElems = append(outElems, raw)
+	}
+	if removedBlanks == 0 && mergedTables == 0 {
+		return 0, 0, nil
+	}
+
+	rebuilt := docPrefix + strings.Join(outElems, "") + finalSectPr + docSuffix
+	if err := pkg.Set(documentTarget, []byte(rebuilt)); err != nil {
+		return 0, 0, err
+	}
+	if err := pkg.Write(path); err != nil {
+		return 0, 0, err
+	}
+	if mergedTables > 0 {
+		if _, tblErr := ApplyTableFormatting(ctx, path, profile); tblErr != nil {
+			return removedBlanks, mergedTables, tblErr
+		}
+	}
+	_, _ = ooxmlpkg.RepairPropertyOrder(path)
+	return removedBlanks, mergedTables, nil
+}
+
+func attachSectPrIntoParagraph(paraXML, sectPr string) string {
+	if sectPr == "" || strings.Contains(paraXML, "<w:sectPr") {
+		return paraXML
+	}
+	if pPrLoc := paragraphPropertiesPattern.FindStringIndex(paraXML); pPrLoc != nil {
+		inner := elementInnerBody(paraXML[pPrLoc[0]:pPrLoc[1]], "w:pPr")
+		return paraXML[:pPrLoc[0]] + `<w:pPr>` + inner + sectPr + `</w:pPr>` + paraXML[pPrLoc[1]:]
+	}
+	if openEnd := strings.Index(paraXML, ">"); openEnd >= 0 {
+		return paraXML[:openEnd+1] + `<w:pPr>` + sectPr + `</w:pPr>` + paraXML[openEnd+1:]
+	}
+	return paraXML
 }

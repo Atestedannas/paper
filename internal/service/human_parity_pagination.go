@@ -59,6 +59,9 @@ def extract_footer_label(page):
                 continue
             if re.fullmatch(r"[1-9][0-9]*", v):
                 return v
+            m = re.fullmatch(r"第\s*([1-9][0-9]*)\s*页\s*共\s*([1-9][0-9]*)\s*页", v)
+            if m and int(m.group(1)) <= int(m.group(2)):
+                return m.group(1)
             if (v.isupper() or v.islower()) and ROMAN.fullmatch(v.upper()):
                 return v
     raise ValueError("printed_footer_page_label_missing")

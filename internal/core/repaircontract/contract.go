@@ -198,9 +198,9 @@ func isAcademicCorePreserved(before, after string) bool {
 	if normCapBefore == normCapAfter {
 		return true
 	}
-	// 3. 章节标题编号前缀规范化（如“第一章 绪论” <-> “1 绪论”），核心标题词必须逐字一致
-	coreB := strings.TrimSpace(authHeadingPrefixStrip.ReplaceAllString(before, ""))
-	coreA := strings.TrimSpace(authHeadingPrefixStrip.ReplaceAllString(after, ""))
+	// 3. 章节标题编号前缀与末尾多余冒号规范化（如“第一章 绪论” <-> “1 绪论”、“1.3国内外现状：” <-> “1.3 国内外现状”），核心标题词必须逐字一致
+	coreB := strings.TrimSpace(strings.TrimRight(authHeadingPrefixStrip.ReplaceAllString(before, ""), ":："))
+	coreA := strings.TrimSpace(strings.TrimRight(authHeadingPrefixStrip.ReplaceAllString(after, ""), ":："))
 	return coreB != "" && coreB == coreA
 }
 

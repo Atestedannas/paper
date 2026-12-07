@@ -493,6 +493,9 @@ func applyRoleFormatPlanToDocumentXML(documentXML string, profile *templateprofi
 		if strings.HasPrefix(paragraph, "<w:tbl") {
 			return paragraph
 		}
+		if strings.Contains(paragraph, "<mc:AlternateContent") && (strings.Contains(paragraph, "<wps:wsp") || strings.Contains(paragraph, "<w:txbxContent")) {
+			return centerFigureCanvasParagraphOnly(paragraph, false)
+		}
 		item, ok := byIndex[elementIndex]
 		if id := ooxmlpkg.ParagraphParaID(paragraph); id != "" {
 			if stable, found := byID["P:"+strings.ToUpper(id)]; found {
@@ -554,6 +557,10 @@ func applyRoleFormatPlanToDocumentXML(documentXML string, profile *templateprofi
 				next = split
 			}
 		}
+		if item.Role == "abstract_cn" || item.Role == "abstract_body" {
+			next = applyInlineLabel(next, profile, "abstract_cn", "摘要：")
+			next = applyInlineLabel(next, profile, "abstract_cn", "摘要:")
+		}
 		if item.Role == "keywords_cn" {
 			next = applyInlineLabel(next, profile, "keywords_cn", "关键词：")
 			next = applyInlineLabel(next, profile, "keywords_cn", "关键词:")
@@ -561,10 +568,6 @@ func applyRoleFormatPlanToDocumentXML(documentXML string, profile *templateprofi
 		if item.Role == "keywords_en" {
 			next = applyInlineLabel(next, profile, "keywords_en", "Key words:")
 			next = applyInlineLabel(next, profile, "keywords_en", "Keywords:")
-		}
-		if item.Role == "keywords_cn" {
-			next = applyInlineLabel(next, profile, "keywords_cn", "关键词：")
-			next = applyInlineLabel(next, profile, "keywords_cn", "关键词:")
 		}
 		if item.Flow != nil && item.Flow.PageBreakBefore && !hasRolePageBoundary(paragraphs, elementIndex) {
 			next, _ = applyLegacyParagraphSpec(next, ooxmlpatch.ParagraphPropertiesSpec{PageBreakBefore: true})

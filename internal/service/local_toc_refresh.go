@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +33,26 @@ type tocPaginationObserver interface {
 	ObserveTOCPagination(context.Context, string, string, []templateapply.TOCPageCacheTarget) (templateapply.TOCPageEvidence, error)
 }
 
+func hasLocalLibreOfficeBinary() bool {
+	if b := strings.TrimSpace(os.Getenv("LIBREOFFICE_BIN")); b != "" {
+		if _, err := os.Stat(b); err == nil {
+			return true
+		}
+	}
+	for _, name := range []string{"soffice", "libreoffice"} {
+		if _, err := exec.LookPath(name); err == nil {
+			return true
+		}
+	}
+	if runtime.GOOS == "windows" {
+		p := filepath.Join(os.Getenv("ProgramFiles"), "LibreOffice", "program", "soffice.com")
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func refreshLocalTOC(ctx context.Context, path string) (tocRefreshReport, error) {
 	binary := os.Getenv("PDF_TEXT_PYTHON")
 	if binary == "" {
@@ -40,9 +62,10 @@ func refreshLocalTOC(ctx context.Context, path string) (tocRefreshReport, error)
 		Enabled:  !strings.EqualFold(strings.TrimSpace(os.Getenv("LOCAL_TOC_REFRESH_ENABLED")), "false"),
 		Renderer: renderverify.LibreOfficeRenderer{}, TextExtractor: renderverify.PythonPDFTextExtractor{Binary: binary},
 	}
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("LOCAL_TOC_BOOKMARK_PDF_ENABLED")), "true") {
+	bookmarkEnv := strings.TrimSpace(os.Getenv("LOCAL_TOC_BOOKMARK_PDF_ENABLED"))
+	if strings.EqualFold(bookmarkEnv, "true") || (!strings.EqualFold(bookmarkEnv, "false") && hasLocalLibreOfficeBinary()) {
 		options.Renderer = renderverify.LibreOfficeRenderer{BookmarkDestinations: true}
-		options.TextExtractor = bookmarkPDFTOCExtractor{binary: binary}
+		options.TextExtractor = humanParityFitzTOCExtractor{binary: binary}
 	}
 	return refreshLocalTOCWithOptions(ctx, path, options)
 }

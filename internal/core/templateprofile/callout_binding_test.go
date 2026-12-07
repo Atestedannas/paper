@@ -105,3 +105,63 @@ func TestRealCQTemplateCalloutBindingsAndStrip(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractAllTemplateAnnotationsAndMultiSubjectRouting(t *testing.T) {
+	tplPath := filepath.Join("..", "..", "..", "uploads", "template.docx")
+	if _, err := os.Stat(tplPath); err != nil {
+		t.Skipf("uploads/template.docx unavailable: %v", err)
+	}
+	annotations, err := ExtractAllTemplateAnnotations(tplPath)
+	if err != nil {
+		t.Fatalf("ExtractAllTemplateAnnotations() error = %v", err)
+	}
+	if len(annotations) < 15 {
+		t.Fatalf("ExtractAllTemplateAnnotations() len = %d, want >= 15", len(annotations))
+	}
+
+	routedRoles := map[string]bool{}
+	for _, ann := range annotations {
+		for _, cl := range ann.Clauses {
+			if cl.TargetRole != "" {
+				routedRoles[cl.TargetRole] = true
+			}
+		}
+	}
+	for _, wantRole := range []string{"title", "subtitle", "cover_title", "toc_title", "toc_entry", "heading_2", "heading_3", "references_title", "acknowledgements_title", "acknowledgements", "appendix_title"} {
+		if !routedRoles[wantRole] {
+			t.Errorf("ExtractAllTemplateAnnotations() missing routed role %q (got=%v)", wantRole, routedRoles)
+		}
+	}
+
+	// 验证 Word 审阅批注 (word/comments.xml) 提取与多主语拆分子句
+	sampleDoc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>致谢内容</w:t></w:r><w:r><w:commentReference w:id="7"/></w:r></w:p></w:body></w:document>`
+	sampleComments := `<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="7"><w:p><w:r><w:t>致谢内容：首行缩进两字符，用宋体五号字、1.5倍行距。</w:t></w:r></w:p></w:comment></w:comments>`
+	commentAnns, err := extractAllTemplateAnnotationsFromXML(sampleDoc, sampleComments)
+	if err != nil || len(commentAnns) != 1 || commentAnns[0].SourceType != "word_comment" {
+		t.Fatalf("extractAllTemplateAnnotationsFromXML(comments) = %+v, err=%v", commentAnns, err)
+	}
+	if len(commentAnns[0].Clauses) == 0 || commentAnns[0].Clauses[0].TargetRole != "acknowledgements" || commentAnns[0].Clauses[0].Parsed.FontSizeHalfPt != "21" {
+		t.Errorf("word_comment routing mismatch: %+v", commentAnns[0].Clauses)
+	}
+
+	pkg, err := ooxmlpkg.Open(tplPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	docBytes, _ := pkg.Get("word/document.xml")
+	docXML := string(docBytes)
+	scope, _ := SelectTemplateScope(collectParagraphs(docXML))
+	bindings := ExtractCalloutRoleBindings(docXML, &scope, "")
+	ackHasFivePt := false
+	for _, b := range bindings {
+		if b.Role == "acknowledgements" && strings.Contains(b.CalloutText, "致谢内容") && b.Parsed.FontSizeHalfPt == "21" {
+			ackHasFivePt = true
+		}
+		if b.Role == "appendix_title" && strings.Contains(b.CalloutText, "致谢内容") {
+			t.Errorf("misanchored acknowledgement clause leaked into appendix_title: %+v", b)
+		}
+	}
+	if !ackHasFivePt {
+		t.Errorf("ExtractCalloutRoleBindings() failed to route explicit 致谢内容 clause to acknowledgements (sz=21)")
+	}
+}

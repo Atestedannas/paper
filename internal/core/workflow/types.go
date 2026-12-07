@@ -13,9 +13,11 @@ const (
 	StatusPatched       Status = "patched"
 	StatusVerifiedPass  Status = "verified_pass"
 	StatusManualReview  Status = "manual_review"
+	StatusFailed        Status = "failed"
 	StageVerified       string = "verified"
 	StageManualReview   string = "manual_review"
 	StagePatchAttempted string = "patch_attempted"
+	StageFailed         string = "failed"
 )
 
 type RunInput struct {

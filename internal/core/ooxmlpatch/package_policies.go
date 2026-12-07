@@ -45,8 +45,8 @@ type FixedRelationshipPartSpec struct {
 }
 
 var (
-	relationshipElement = regexp.MustCompile(`<Relationship\b[^>]*/>`)
-	relationshipIDAttr  = regexp.MustCompile(`\bId="(rId\d+)"`)
+	relationshipElement = regexp.MustCompile(`(?s)<Relationship\b[^>]*(?:/>|>.*?</Relationship>)`)
+	relationshipIDAttr  = regexp.MustCompile(`\bId="([^"]+)"`)
 	sectionStartElement = regexp.MustCompile(`(?s)<w:sectPr\b[^>]*>`)
 	numberingEndElement = regexp.MustCompile(`</w:numbering>`)
 	stylesEndElement    = regexp.MustCompile(`</w:styles>`)
@@ -62,11 +62,12 @@ type HeaderFooterPolicySpec struct {
 }
 
 type PageNumberingPolicySpec struct {
-	Policy      string
-	FrontFormat string
-	BodyFormat  string
-	BodyStart   int
-	BodyWrapper string
+	Policy       string
+	FrontFormat  string
+	BodyFormat   string
+	BodyStart    int
+	BodyWrapper  string
+	FontSizeHalf int
 }
 
 func ApplyHeaderFooterAndPageNumbering(pkg *ooxmlpkg.DocxPackage, documentTarget string, header HeaderFooterPolicySpec, page PageNumberingPolicySpec) (int, error) {
@@ -231,8 +232,11 @@ func ensureRelationshipsXML(pkg *ooxmlpkg.DocxPackage) string {
 func nextRelationshipID(rels string) string {
 	maxID := 0
 	for _, match := range relationshipIDAttr.FindAllStringSubmatch(rels, -1) {
-		n, _ := strconv.Atoi(strings.TrimPrefix(match[1], "rId"))
-		if n > maxID {
+		if !strings.HasPrefix(match[1], "rId") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimPrefix(match[1], "rId"))
+		if err == nil && n > maxID {
 			maxID = n
 		}
 	}
@@ -285,7 +289,7 @@ func ensureLastSectionReferences(documentXML string, refs []sectionReference) st
 }
 
 func removeSectionReference(section, kind, refType string) string {
-	pattern := regexp.MustCompile(fmt.Sprintf(`<w:%sReference\b[^>]*\bw:type="%s"[^>]*/>`, regexp.QuoteMeta(kind), regexp.QuoteMeta(refType)))
+	pattern := regexp.MustCompile(fmt.Sprintf(`<w:%sReference\b[^>]*\bw:type="%s"[^>]*(?:/>|></w:%sReference>)`, regexp.QuoteMeta(kind), regexp.QuoteMeta(refType), regexp.QuoteMeta(kind)))
 	return pattern.ReplaceAllString(section, "")
 }
 
@@ -402,13 +406,18 @@ func footerXML(page PageNumberingPolicySpec) string {
 		return `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>-</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>-</w:t></w:r></w:p></w:ftr>`
 	}
 	if page.BodyWrapper == "chinese_total" || page.Policy == "chinese_page_total" {
-		runPr := `<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体" w:hAnsi="Times New Roman"/><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr>`
-		return `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体" w:hAnsi="Times New Roman"/><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr></w:pPr>` +
-			`<w:r>` + runPr + `<w:t>第 </w:t></w:r>` +
-			`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE \* MERGEFORMAT </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>` +
-			`<w:r>` + runPr + `<w:t> 页 共 </w:t></w:r>` +
-			`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SECTIONPAGES \* MERGEFORMAT </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>` +
-			`<w:r>` + runPr + `<w:t> 页</w:t></w:r>` +
+		sz := page.FontSizeHalf
+		if sz <= 0 {
+			sz = 21
+		}
+		szStr := strconv.Itoa(sz)
+		runPr := `<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体" w:hAnsi="Times New Roman"/><w:sz w:val="` + szStr + `"/><w:szCs w:val="` + szStr + `"/></w:rPr>`
+		return `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/>` + runPr + `</w:pPr>` +
+			`<w:r>` + runPr + `<w:t xml:space="preserve">第 </w:t></w:r>` +
+			`<w:r>` + runPr + `<w:fldChar w:fldCharType="begin"/></w:r><w:r>` + runPr + `<w:instrText xml:space="preserve"> PAGE \* MERGEFORMAT </w:instrText></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="separate"/></w:r><w:r>` + runPr + `<w:t>1</w:t></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="end"/></w:r>` +
+			`<w:r>` + runPr + `<w:t xml:space="preserve"> 页 共 </w:t></w:r>` +
+			`<w:r>` + runPr + `<w:fldChar w:fldCharType="begin"/></w:r><w:r>` + runPr + `<w:instrText xml:space="preserve"> SECTIONPAGES \* MERGEFORMAT </w:instrText></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="separate"/></w:r><w:r>` + runPr + `<w:t>1</w:t></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="end"/></w:r>` +
+			`<w:r>` + runPr + `<w:t xml:space="preserve"> 页</w:t></w:r>` +
 			`</w:p></w:ftr>`
 	}
 	return `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>`
@@ -701,7 +710,8 @@ func pruneUnreferencedHeaderFooterParts(pkg *ooxmlpkg.DocxPackage, documentXML s
 		relID := idMatch[1]
 		partName := "word/" + strings.TrimPrefix(strings.ReplaceAll(tgtMatch[1], `\`, "/"), "/")
 		partName = strings.TrimPrefix(strings.ReplaceAll(partName, "word/word/", "word/"), "/")
-		if activeIDs[relID] {
+		_, partExists := pkg.Get(partName)
+		if activeIDs[relID] && partExists {
 			keptTargets[partName] = true
 			continue
 		}
@@ -727,13 +737,13 @@ func pruneUnreferencedHeaderFooterParts(pkg *ooxmlpkg.DocxPackage, documentXML s
 		base := strings.TrimPrefix(partName, "word/")
 		pkg.Delete("word/_rels/" + base + ".rels")
 		if hasCT {
-			overridePat := regexp.MustCompile(`<Override\b[^>]*\bPartName="/` + regexp.QuoteMeta(partName) + `"[^>]*/>`)
+			overridePat := regexp.MustCompile(`(?s)<Override\b[^>]*\bPartName="/` + regexp.QuoteMeta(partName) + `"[^>]*(?:/>|>.*?</Override>)`)
 			ctXML = overridePat.ReplaceAllString(ctXML, "")
 		}
 		pruned++
 	}
 	// 同时清理此前由其他步骤（如 CopyTemplateHeaderFooter）提前从 document.xml.rels 移除关系
-	// 但仍残留在压缩包内的孤立 word/header*.xml 与 word/footer*.xml 部件，防止旧校名页眉残留在包中。
+	// 但仍残留在压缩包内的孤立 word/header*.xml 与 word/footer*.xml 部件，以及 [Content_Types].xml 中的悬空覆盖项。
 	for _, partName := range pkg.Names() {
 		if keptTargets[partName] || !strings.HasSuffix(partName, ".xml") {
 			continue
@@ -745,10 +755,26 @@ func pruneUnreferencedHeaderFooterParts(pkg *ooxmlpkg.DocxPackage, documentXML s
 		base := strings.TrimPrefix(partName, "word/")
 		pkg.Delete("word/_rels/" + base + ".rels")
 		if hasCT {
-			overridePat := regexp.MustCompile(`<Override\b[^>]*\bPartName="/` + regexp.QuoteMeta(partName) + `"[^>]*/>`)
+			overridePat := regexp.MustCompile(`(?s)<Override\b[^>]*\bPartName="/` + regexp.QuoteMeta(partName) + `"[^>]*(?:/>|>.*?</Override>)`)
 			ctXML = overridePat.ReplaceAllString(ctXML, "")
 		}
 		pruned++
+	}
+	if hasCT {
+		headerFooterOverridePat := regexp.MustCompile(`(?s)<Override\b[^>]*\bPartName="/(word/(?:header|footer)[^"]+\.xml)"[^>]*(?:/>|>.*?</Override>)`)
+		for _, m := range headerFooterOverridePat.FindAllStringSubmatch(ctXML, -1) {
+			if len(m) != 2 {
+				continue
+			}
+			partName := m[1]
+			if keptTargets[partName] {
+				continue
+			}
+			if _, exists := pkg.Get(partName); !exists {
+				ctXML = strings.Replace(ctXML, m[0], "", 1)
+				pruned++
+			}
+		}
 	}
 	if hasCT && ctXML != origCT {
 		_ = pkg.Set(contentTypesTarget, []byte(ctXML))

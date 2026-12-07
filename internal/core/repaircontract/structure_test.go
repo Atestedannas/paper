@@ -90,6 +90,38 @@ func TestValidateStructurePreservedRejectsProtectedObjectLoss(t *testing.T) {
 	}
 }
 
+func TestValidateStructurePreservedRunningPaginationConsolidation(t *testing.T) {
+	// 多节共享/合并页脚将 3 个 PAGE 域合并为 1 个 PAGE \* MERGEFORMAT 应通过；
+	// 删除至 0 个 PAGE 或减少正文非页码域 REF 必须继续失败。
+	before := newStructureSnapshot()
+	before.Sections = 4
+	before.Fields["PAGE"] = 3
+	before.Fields["REF fig1"] = 2
+
+	consolidated := newStructureSnapshot()
+	consolidated.Sections = 4
+	consolidated.Fields[`PAGE \* MERGEFORMAT`] = 1
+	consolidated.Fields["REF fig1"] = 2
+	if issues := ValidateStructurePreserved(before, consolidated); len(issues) != 0 {
+		t.Fatalf("consolidated PAGE field should pass structure preservation, got %+v", issues)
+	}
+
+	lostAllPages := newStructureSnapshot()
+	lostAllPages.Sections = 4
+	lostAllPages.Fields["REF fig1"] = 2
+	if issues := ValidateStructurePreserved(before, lostAllPages); !hasStructureIssue(issues, "structure_fields") {
+		t.Fatalf("removing all PAGE fields must still fail, got %+v", issues)
+	}
+
+	lostRef := newStructureSnapshot()
+	lostRef.Sections = 4
+	lostRef.Fields["PAGE"] = 3
+	lostRef.Fields["REF fig1"] = 1
+	if issues := ValidateStructurePreserved(before, lostRef); !hasStructureIssue(issues, "structure_fields") {
+		t.Fatalf("decreasing non-running REF field must still fail, got %+v", issues)
+	}
+}
+
 func TestCaptureStructureProtectsUnknownPartsAndLookalikeRelationships(t *testing.T) {
 	const document = `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:sectPr/></w:body></w:document>`
 	const relationships = `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">

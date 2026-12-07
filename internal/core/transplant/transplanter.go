@@ -727,26 +727,76 @@ func removeDanglingStyleReferences(pkg *ooxmlpkg.DocxPackage) int {
 }
 
 func constrainOversizedDrawings(content string) string {
-	maxWidth := documentTextWidthTwips(content) * 635
+	maxWidth := int64(documentTextWidthTwips(content)) * 635
 	if maxWidth <= 0 {
 		return content
 	}
+	maxHeight := int64(documentTextHeightTwips(content)) * 635
+	grpSpPrExtPattern := regexp.MustCompile(`(?s)(<wpg:grpSpPr\b[^>]*>.*?<a:xfrm\b[^>]*>.*?<a:ext\b[^>]*\bcx=")\d+("\s+\bcy=")\d+(")`)
 	return replaceTopLevelParagraphs(content, func(paragraph string) string {
+		if strings.Contains(paragraph, "<v:group") && !strings.Contains(paragraph, "<wpg:wgp") {
+			return paragraph
+		}
 		match := drawingExtentPattern.FindStringSubmatch(paragraph)
 		if len(match) != 3 {
 			return paragraph
 		}
 		width, widthErr := strconv.ParseInt(match[1], 10, 64)
 		height, heightErr := strconv.ParseInt(match[2], 10, 64)
-		if widthErr != nil || heightErr != nil || width <= int64(maxWidth) || width <= 0 {
+		if widthErr != nil || heightErr != nil || width <= 0 || height <= 0 {
 			return paragraph
 		}
-		newWidth := int64(maxWidth)
-		newHeight := height * newWidth / width
+		needScale := width > maxWidth || (maxHeight > 0 && height > maxHeight)
+		isWPG := strings.Contains(paragraph, "<wpg:wgp")
+		if !needScale && !isWPG {
+			return paragraph
+		}
+		newWidth, newHeight := width, height
+		if newWidth > maxWidth {
+			newHeight = newHeight * maxWidth / newWidth
+			newWidth = maxWidth
+		}
+		if maxHeight > 0 && newHeight > maxHeight {
+			newWidth = newWidth * maxHeight / newHeight
+			newHeight = maxHeight
+		}
+		if newWidth <= 0 || newHeight <= 0 {
+			return paragraph
+		}
+		if !needScale && isWPG {
+			// 即使外层 wp:extent 未超限，也同步对齐 grpSpPr/a:ext 防止画布外框与组容器尺寸错位裁切
+			return grpSpPrExtPattern.ReplaceAllString(paragraph, fmt.Sprintf("${1}%d${2}%d${3}", newWidth, newHeight))
+		}
 		oldPair := fmt.Sprintf(`cx="%d" cy="%d"`, width, height)
 		newPair := fmt.Sprintf(`cx="%d" cy="%d"`, newWidth, newHeight)
+		if isWPG {
+			// 组合画布仅联动外层 wp:extent 与 wpg:grpSpPr 下的 xfrm a:ext，严禁篡改 a:chExt 子坐标系导致图形被裁切
+			updated := strings.Replace(paragraph, oldPair, newPair, 1)
+			updated = grpSpPrExtPattern.ReplaceAllString(updated, fmt.Sprintf("${1}%d${2}%d${3}", newWidth, newHeight))
+			return updated
+		}
 		return strings.ReplaceAll(paragraph, oldPair, newPair)
 	})
+}
+
+func documentTextHeightTwips(content string) int {
+	height := 0
+	for _, section := range finalSectPrPattern.FindAllString(content, -1) {
+		size := xmlAttributes(pageSizePattern.FindString(section))
+		margin := xmlAttributes(pageMarginPattern.FindString(section))
+		pageHeight, _ := strconv.Atoi(size["w:h"])
+		top, _ := strconv.Atoi(margin["w:top"])
+		bottom, _ := strconv.Atoi(margin["w:bottom"])
+		textHeight := pageHeight - top - bottom
+		if textHeight > 0 && (height == 0 || textHeight < height) {
+			height = textHeight
+		}
+	}
+	if height <= 0 {
+		height = 13500
+	}
+	// 预留单页 85% 安全高度，确保流程图与周围空白/段落完整同页展示
+	return height * 85 / 100
 }
 
 func documentTextWidthTwips(content string) int {

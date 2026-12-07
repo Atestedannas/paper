@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
+	"github.com/paper-format-checker/backend/internal/core/templateprofile"
 	"github.com/paper-format-checker/backend/internal/database"
 	"github.com/paper-format-checker/backend/internal/model"
 	"github.com/paper-format-checker/backend/internal/utils"
@@ -227,6 +228,10 @@ func (h *PaperHandler) processTemplateSample(c *gin.Context, filePath, ext, extr
 		h.processTemplateText(c, extractedText, docxPath)
 		return
 	}
+	if prof, profErr := templateprofile.Build(c.Request.Context(), docxPath, templateprofile.Options{}); profErr == nil && prof != nil {
+		annotations, _ := templateprofile.ExtractAllTemplateAnnotations(docxPath)
+		mergeTemplateProfileAndCalloutsIntoFormatRules(docxRules, prof, annotations)
+	}
 
 	log.Printf("[格式范例] DOCX直接解析成功，提取到 %d 个顶层规则", len(docxRules))
 
@@ -321,6 +326,75 @@ func (h *PaperHandler) processTemplateSample(c *gin.Context, filePath, ext, extr
 	}
 
 	utils.Created(c, templateUploadResponse("格式模板已创建（格式范例模式）", newTemplate.ID, "sample", university, documentType, subject))
+}
+
+// mergeTemplateProfileAndCalloutsIntoFormatRules 将新版标注气泡与范例聚类提取的权威格式规范同步并入上传展示 JSON，
+// 防止旧版 TemplateParser 忽略蓝色标注气泡或被模板说明污染导致规则与真实执行引擎不一致。
+func mergeTemplateProfileAndCalloutsIntoFormatRules(
+	rules map[string]interface{},
+	profile *templateprofile.Profile,
+	annotations []templateprofile.TemplateAnnotation,
+) {
+	if rules == nil || profile == nil {
+		return
+	}
+	toMap := func(sr templateprofile.StyleRule) map[string]interface{} {
+		m := map[string]interface{}{}
+		if sr.FontEastAsia != "" {
+			m["font_name"] = sr.FontEastAsia
+		}
+		if sr.FontASCII != "" {
+			m["font_name_latin"] = sr.FontASCII
+		}
+		if sr.FontSizeHalfPt != "" {
+			m["font_size_half_pt"] = sr.FontSizeHalfPt
+		}
+		if sr.BoldSet {
+			m["bold"] = sr.Bold
+		}
+		if sr.Alignment != "" {
+			m["alignment"] = sr.Alignment
+		}
+		if sr.Line != "" {
+			m["line_twips"] = sr.Line
+			m["line_rule"] = sr.LineRule
+		}
+		if sr.FirstLineChars != "" {
+			m["first_line_chars"] = sr.FirstLineChars
+		}
+		if sr.HangingChars != "" {
+			m["hanging_chars"] = sr.HangingChars
+		}
+		if sr.AfterLines != "" {
+			m["after_lines"] = sr.AfterLines
+		}
+		return m
+	}
+	roleMap := map[string]string{
+		"body":                   "body",
+		"abstract_body":          "abstract_body",
+		"abstract_en_body":       "abstract_en_body",
+		"table_body":             "table_body",
+		"table_caption":          "table_caption",
+		"figure_caption":         "figure_caption",
+		"references_title":       "references_title",
+		"references":             "references",
+		"acknowledgements_title": "acknowledgements_title",
+		"acknowledgements":       "acknowledgements",
+	}
+	profileStyles := map[string]interface{}{}
+	for rk, jsonKey := range roleMap {
+		if sr, ok := profile.Styles[rk]; ok {
+			profileStyles[jsonKey] = toMap(sr)
+		}
+	}
+	if len(profileStyles) > 0 {
+		rules["template_profile_styles"] = profileStyles
+	}
+	if len(annotations) > 0 {
+		rules["callout_annotations"] = annotations
+	}
+	rules["rule_pack"] = profile.RulePack
 }
 
 func persistTemplateDOCX(templateID uuid.UUID, sourcePath string) (string, error) {

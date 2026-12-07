@@ -117,29 +117,39 @@ func AlignNumberingAndCaptionsInDocumentXML(
 			role = roleByIndex[elemIdx]
 		}
 
-		// 1. 双字居中大标题间隔两字符
+		// 1. 双字居中大标题间隔字符对齐（默认 2 空格，或遵循模板如字间空 6 格）
 		if wantTwoCharSpaced && (role == "abstract_cn" || role == "abstract_title" || role == "toc_title" || role == "acknowledgements_title") {
+			gapCount := profile.RulePack.TwoCharTitleSpaces
+			if gapCount <= 0 {
+				gapCount = 2
+			}
+			gap := strings.Repeat(" ", gapCount)
 			if next, before, after, ok := rewriteSimpleParagraphPreservingBookmarks(elem, func(vis string) (string, bool) {
 				switch strings.Join(strings.Fields(vis), "") {
 				case "摘要":
-					if strings.TrimSpace(vis) != "摘  要" {
-						return "摘  要", true
+					want := "摘" + gap + "要"
+					if strings.TrimSpace(vis) != want {
+						return want, true
 					}
 				case "目录":
-					if strings.TrimSpace(vis) != "目  录" {
-						return "目  录", true
+					want := "目" + gap + "录"
+					if strings.TrimSpace(vis) != want {
+						return want, true
 					}
 				case "目次":
-					if strings.TrimSpace(vis) != "目  次" {
-						return "目  次", true
+					want := "目" + gap + "次"
+					if strings.TrimSpace(vis) != want {
+						return want, true
 					}
 				case "致谢":
-					if strings.TrimSpace(vis) != "致  谢" {
-						return "致  谢", true
+					want := "致" + gap + "谢"
+					if strings.TrimSpace(vis) != want {
+						return want, true
 					}
 				case "谢辞":
-					if strings.TrimSpace(vis) != "谢  辞" {
-						return "谢  辞", true
+					want := "谢" + gap + "辞"
+					if strings.TrimSpace(vis) != want {
+						return want, true
 					}
 				}
 				return vis, false
@@ -259,10 +269,109 @@ func AlignNumberingAndCaptionsInDocumentXML(
 				return nextElem
 			}
 		}
+		// 兜底处理跨 <w:t> 切分的引用（例如 "见表 " + "4-1" 位于两个 run 中），按字符映射原地写回对应 <w:t> 避免合并 run 丢失上标/下标
+		if updatedPara, replacedWhole, changed := replaceCrossRunInlineCaptionRefs(elem, rewrittenCaptionTargets); changed {
+			rewrites = append(rewrites, NumberingRewrite{
+				Before: beforeVisible, After: replacedWhole, Reason: "template_caption_crossref_sync:" + wantSep,
+			})
+			return updatedPara
+		}
 		return elem
 	})
 
 	return stage2XML, rewrites
+}
+
+func replaceCrossRunInlineCaptionRefs(paraXML string, rewrittenTargets map[string]string) (string, string, bool) {
+	if len(rewrittenTargets) == 0 || strings.Contains(paraXML, "<w:drawing") || strings.Contains(paraXML, "<w:pict") || strings.Contains(paraXML, "<m:oMath") {
+		return paraXML, "", false
+	}
+	matches := alignSimpleTextTagPattern.FindAllStringSubmatchIndex(paraXML, -1)
+	if len(matches) < 2 {
+		return paraXML, "", false
+	}
+	segs := make([]string, len(matches))
+	var concat strings.Builder
+	for i, loc := range matches {
+		decoded := html.UnescapeString(paraXML[loc[2]:loc[3]])
+		segs[i] = decoded
+		concat.WriteString(decoded)
+	}
+	concatStr := concat.String()
+	type spanRepl struct {
+		start int
+		end   int
+		val   string
+	}
+	var reps []spanRepl
+	for _, m := range alignInlineRefPattern.FindAllStringSubmatchIndex(concatStr, -1) {
+		if len(m) != 12 {
+			continue
+		}
+		key := concatStr[m[2]:m[3]] + "|" + concatStr[m[4]:m[5]] + "|" + concatStr[m[8]:m[9]]
+		targetLabel, exists := rewrittenTargets[key]
+		if !exists {
+			continue
+		}
+		suffix := ""
+		if m[10] >= 0 && m[11] >= m[10] {
+			suffix = concatStr[m[10]:m[11]]
+		}
+		outLabel := targetLabel + suffix
+		if concatStr[m[0]:m[1]] != outLabel {
+			reps = append(reps, spanRepl{start: m[0], end: m[1], val: outLabel})
+		}
+	}
+	if len(reps) == 0 {
+		return paraXML, "", false
+	}
+
+	outSegs := make([]strings.Builder, len(segs))
+	repIdx, p := 0, 0
+	for k, seg := range segs {
+		for i := 0; i < len(seg); {
+			for repIdx < len(reps) && reps[repIdx].end <= p {
+				repIdx++
+			}
+			if repIdx < len(reps) && p >= reps[repIdx].start && p < reps[repIdx].end {
+				if p == reps[repIdx].start {
+					outSegs[k].WriteString(reps[repIdx].val)
+				}
+				skip := reps[repIdx].end - p
+				if rem := len(seg) - i; skip > rem {
+					skip = rem
+				}
+				i += skip
+				p += skip
+				continue
+			}
+			nextStop := len(seg)
+			if repIdx < len(reps) && reps[repIdx].start > p && reps[repIdx].start-p < nextStop-i {
+				nextStop = i + (reps[repIdx].start - p)
+			}
+			outSegs[k].WriteString(seg[i:nextStop])
+			p += nextStop - i
+			i = nextStop
+		}
+	}
+
+	var rebuilt strings.Builder
+	rebuilt.Grow(len(paraXML) + 16)
+	cursor := 0
+	for i, loc := range matches {
+		rebuilt.WriteString(paraXML[cursor:loc[0]])
+		segVal := outSegs[i].String()
+		escaped := html.EscapeString(segVal)
+		if strings.HasPrefix(segVal, " ") || strings.HasSuffix(segVal, " ") {
+			rebuilt.WriteString(`<w:t xml:space="preserve">` + escaped + `</w:t>`)
+		} else {
+			rebuilt.WriteString(`<w:t>` + escaped + `</w:t>`)
+		}
+		cursor = loc[1]
+	}
+	rebuilt.WriteString(paraXML[cursor:])
+	updatedPara := rebuilt.String()
+	return updatedPara, strings.TrimSpace(paragraphPlainText(updatedPara)), true
 }
 
 func looksLikeStandaloneManualCaption(paraXML, role string) bool {

@@ -49,7 +49,7 @@ func RebuildManualTOCToNativeField(
 	// 无论是否重建目录，只要包含域（TOC / PAGE / NUMPAGES / STYLEREF）均确保开启打开时自动更新域兜底
 	settingsUpdated := ensurePackageUpdateFieldsOnOpen(pkg)
 
-	if nativeTOCFieldDetectPattern.MatchString(docXML) {
+	if nativeTOCFieldDetectPattern.MatchString(docXML) && !hasBrokenOrStaleTOCSDT(docXML) {
 		if settingsUpdated {
 			if err := pkg.Write(path); err != nil {
 				return 0, assignments, err
@@ -97,15 +97,15 @@ func ensurePackageUpdateFieldsOnOpen(pkg *ooxmlpkg.DocxPackage) bool {
 }
 
 func ensureDocumentW14Namespace(docXML string) string {
-	if strings.Contains(docXML, `xmlns:w14=`) {
-		return docXML
-	}
 	openIdx := strings.Index(docXML, "<w:document")
 	if openIdx < 0 {
 		return docXML
 	}
 	endIdx := strings.Index(docXML[openIdx:], ">")
 	if endIdx < 0 {
+		return docXML
+	}
+	if strings.Contains(docXML[openIdx:openIdx+endIdx], `xmlns:w14=`) {
 		return docXML
 	}
 	insertPos := openIdx + endIdx
@@ -126,8 +126,14 @@ func RebuildManualTOCToNativeFieldInXML(
 	profile *templateprofile.Profile,
 	assignments []roleclassify.Assignment,
 ) (string, int, []roleclassify.Assignment, bool) {
-	if strings.TrimSpace(docXML) == "" || nativeTOCFieldDetectPattern.MatchString(docXML) {
+	if strings.TrimSpace(docXML) == "" {
 		return docXML, 0, assignments, false
+	}
+	if nativeTOCFieldDetectPattern.MatchString(docXML) {
+		if !hasBrokenOrStaleTOCSDT(docXML) {
+			return docXML, 0, assignments, false
+		}
+		docXML = unwrapBrokenTOCSDT(docXML)
 	}
 	locs := templateProfileDocElementPattern.FindAllStringIndex(docXML, -1)
 	if len(locs) < 2 {
@@ -174,7 +180,8 @@ func RebuildManualTOCToNativeFieldInXML(
 		}
 		role := lookupElemRole(elem, j, roleByParaID, roleByIndex)
 		plain := strings.TrimSpace(paragraphPlainText(elem))
-		if role == "toc_entry" || strings.HasPrefix(role, "toc_") || plain == "" || manualTOCDottedLinePattern.MatchString(plain) {
+		if role == "toc_entry" || strings.HasPrefix(role, "toc_") || plain == "" || manualTOCDottedLinePattern.MatchString(plain) ||
+			strings.Contains(elem, "PAGEREF") || strings.Contains(elem, "<w:hyperlink") || strings.Contains(elem, "<w:fldChar") {
 			tocEndElemIdx = j + 1
 			if pid := ooxmlpkg.ParagraphParaID(elem); pid != "" {
 				removedParaIDs["P:"+strings.ToUpper(pid)] = true
@@ -311,7 +318,17 @@ func RebuildManualTOCToNativeFieldInXML(
 	}
 	tocBlock.WriteString(`<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`)
 
+	// 若目 录标题段自身误带了 sectPr，剥离并迁移到整个目录区尾部（绝不能留在目 录标题上导致目录独占一页）
+	var detachedTitleSect string
+	if sect := extractInlineSectPrFromPara(patchedElements[tocTitleElemIdx]); sect != "" {
+		detachedTitleSect = sect
+		patchedElements[tocTitleElemIdx] = inlineSectPrExtractPattern.ReplaceAllString(patchedElements[tocTitleElemIdx], "")
+	}
+
 	// 保留被替换区间内携带的 sectPr 分节符（启用按章动态页眉时由后续按章分节器统一管理）
+	if detachedTitleSect != "" && (profile == nil || !profile.RulePack.DynamicChapterHeader) {
+		tocBlock.WriteString(`<w:p><w:pPr>` + detachedTitleSect + `</w:pPr></w:p>`)
+	}
 	if profile == nil || !profile.RulePack.DynamicChapterHeader {
 		for j := tocTitleElemIdx + 1; j < tocEndElemIdx; j++ {
 			if sect := extractInlineSectPrFromPara(patchedElements[j]); sect != "" {
@@ -352,6 +369,42 @@ func RebuildManualTOCToNativeFieldInXML(
 		filtered = append(filtered, a)
 	}
 	return out.String(), len(headings), filtered, true
+}
+
+var tocSDTBlockPattern = regexp.MustCompile(`(?s)<w:sdt\b[^>]*>.*?</w:sdt>`)
+var tocSDTContentInnerPattern = regexp.MustCompile(`(?s)<w:sdtContent\b[^>]*>(.*?)</w:sdtContent>`)
+
+// hasBrokenOrStaleTOCSDT 检测原稿 <w:sdt> 自动目录是否混入了不属于正文章节的摘要/关键词条目或含无空格旧标题。
+func hasBrokenOrStaleTOCSDT(docXML string) bool {
+	for _, sdt := range tocSDTBlockPattern.FindAllString(docXML, -1) {
+		if !nativeTOCFieldDetectPattern.MatchString(sdt) {
+			continue
+		}
+		plain := paragraphPlainText(sdt)
+		compact := strings.Join(strings.Fields(plain), "")
+		if strings.Contains(compact, "摘要：") || strings.Contains(compact, "关键词：") ||
+			strings.Contains(strings.ToLower(compact), "abstract:") || strings.Contains(strings.ToLower(compact), "keywords:") {
+			return true
+		}
+		if regexp.MustCompile(`\d+\.\d+[\p{Han}]`).MatchString(compact) {
+			return true
+		}
+	}
+	return false
+}
+
+// unwrapBrokenTOCSDT 将包含过时/错页/错条目目录的 <w:sdt> 拆壳，使其后续区间由原生 TOC 重建器干净重生成。
+func unwrapBrokenTOCSDT(docXML string) string {
+	return tocSDTBlockPattern.ReplaceAllStringFunc(docXML, func(sdt string) string {
+		if !nativeTOCFieldDetectPattern.MatchString(sdt) {
+			return sdt
+		}
+		m := tocSDTContentInnerPattern.FindStringSubmatch(sdt)
+		if len(m) != 2 {
+			return sdt
+		}
+		return m[1]
+	})
 }
 
 func lookupElemRole(elem string, elemIdx int, byParaID map[string]string, byIdx map[int]string) string {

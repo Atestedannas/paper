@@ -231,6 +231,9 @@ func ApplyExemplarClusterAndPrecedence(profile *Profile, templatePath string, pr
 		if role == "" {
 			role = inferExemplarHostRoleWithContext(effectiveText, rawParas[i].inTable, inTOC, inRefs, inThanks, inAbsCN, inAbsEN, inBody, pStyleID, styleRoleByID, hasDecimalH2)
 		}
+		if rawParas[i].inTable && role == "table_body" && !inBody && !inRefs && !inThanks && looksLikeCoverInfoTableCell(effectiveText) {
+			continue
+		}
 		if !rawParas[i].inTable && (strings.HasPrefix(compact, "关键词") || strings.HasPrefix(lower, "keywords")) {
 			inAbsCN, inAbsEN = false, false
 		}
@@ -318,8 +321,8 @@ func ApplyExemplarClusterAndPrecedence(profile *Profile, templatePath string, pr
 	// 6. 规范条文句法兜底与 styles.xml 声明式标题样式兜底，补齐缺失核心角色
 	supplementMissingRolesFromGuideAndStyleDefs(profile, rawParas, styleSet, numbering)
 
-	// 6.5 精细化对齐：居中标题/题注清首行缩进、缺失西文字体回填、参考文献悬挂缩进
-	finalizeClusterRoleRefinements(profile, styleSet, calloutBindings)
+	// 6.5 精细化对齐：居中标题/题注清首行缩进、缺失西文字体回填、参考文献悬挂缩进、人文科技类规范防污染收敛
+	finalizeClusterRoleRefinements(profile, styleSet, calloutBindings, rawParas)
 
 	// 7. 同步 heading_1 与 body_start、abstract_cn 与 abstract_title，确保首章与标题角色规则一致
 	syncHeading1AndBodyStart(profile.Styles)
@@ -477,20 +480,52 @@ func extractExemplarTableAndNumberingRules(
 	if !profile.RulePack.TwoCharTitleSpaced && twoCharSpacedVotes > twoCharCompactVotes && twoCharSpacedVotes >= 2 {
 		profile.RulePack.TwoCharTitleSpaced = true
 	}
+	if profile.RulePack.TwoCharTitleSpaced && profile.RulePack.TwoCharTitleSpaces == 0 {
+		profile.RulePack.TwoCharTitleSpaces = 2
+	}
 	if chapterBlankCalloutHits >= 2 && !profile.RulePack.ChapterBlankLineBefore {
 		profile.RulePack.ChapterBlankLineBefore = true
 		profile.RulePack.ChapterBlankLineAfter = true
 	}
 
-	// 检测明文规范中的双面打印页数阈值、动态章名页眉策略、关键词加粗与参考文献悬挂缩进
+	// 检测明文规范中的双面打印页数阈值、动态章名页眉策略、页眉起始范围、目录无页脚、双字空6格、第X页共Y页、关键词加粗与参考文献悬挂缩进
 	var headerReqPrefix string
+	chineseTotalPat := regexp.MustCompile(`第[×xX0-9\s]*页\s*共[×xX0-9\s]*页`)
 	for _, rp := range rawParas {
-		if rp.inTable {
+		host, rpCallouts := ExtractParagraphHostAndCallouts(rp.raw)
+		fullText := host
+		if len(rpCallouts) > 0 {
+			fullText += " " + strings.Join(rpCallouts, " ")
+		}
+		compact := strings.Join(strings.Fields(fullText), "")
+		if compact == "" {
 			continue
 		}
-		host, _ := ExtractParagraphHostAndCallouts(rp.raw)
-		compact := strings.Join(strings.Fields(host), "")
-		if compact == "" {
+		if strings.Contains(compact, "页眉从摘要") {
+			profile.RulePack.HeaderStartsAtAbstract = true
+		}
+		if strings.Contains(compact, "目录页不设") || strings.Contains(compact, "目录不设") || strings.Contains(compact, "目录无页脚") {
+			profile.RulePack.TOCNoFooter = true
+		}
+		if strings.Contains(compact, "字间空6格") || strings.Contains(compact, "空6个空格") || strings.Contains(compact, "两字间空6") {
+			profile.RulePack.TwoCharTitleSpaced = true
+			profile.RulePack.TwoCharTitleSpaces = 6
+		}
+		if chineseTotalPat.MatchString(compact) && profile.RulePack.BodyPageWrapper == "" {
+			profile.RulePack.BodyPageWrapper = "chinese_total"
+		}
+		if strings.Contains(compact, "页脚") && strings.Contains(compact, "小五号") && profile.RulePack.FooterFontSizeHalfPt == "" {
+			profile.RulePack.FooterFontSizeHalfPt = "18"
+		}
+		if strings.Contains(compact, "页眉") && (strings.Contains(compact, "双线") || strings.Contains(compact, "0.5磅双线")) {
+			if profile.RulePack.HeaderLine == "" {
+				profile.RulePack.HeaderLine = "double"
+			}
+			if strings.Contains(compact, "小五号") && profile.Header.FontSizeHalfPt == "" {
+				profile.Header.FontSizeHalfPt = "18"
+			}
+		}
+		if rp.inTable {
 			continue
 		}
 		if m := clusterDuplexThresholdPat.FindStringSubmatch(compact); len(m) == 2 && profile.RulePack.DuplexPageThreshold == 0 {
@@ -509,6 +544,24 @@ func extractExemplarTableAndNumberingRules(
 		profile.RulePack.HeaderLeftText = headerReqPrefix
 	}
 	detectDynamicChapterHeaderFromParts(profile, headers)
+	if !profile.RulePack.DynamicChapterHeader && profile.RulePack.StaticHeaderText == "" {
+		bestStaticHdr := ""
+		for _, h := range headers {
+			txt := strings.Join(strings.Fields(extractText(h.XML)), "")
+			if len([]rune(txt)) >= 6 {
+				if len([]rune(txt)) > len([]rune(bestStaticHdr)) {
+					bestStaticHdr = strings.TrimSpace(strings.Join(strings.Fields(extractText(h.XML)), " "))
+				}
+			}
+		}
+		if bestStaticHdr != "" {
+			profile.RulePack.StaticHeaderText = bestStaticHdr
+			if profile.Header.Text == "" {
+				profile.Header.Exists = true
+				profile.Header.Text = bestStaticHdr
+			}
+		}
+	}
 	// 从范本关键实例如 `关键词：` / `Keywords:` 检测前缀加粗特征
 	if !profile.RulePack.KeywordsPrefixBold {
 		for i := startIdx; i < endIdx && i < len(rawParas); i++ {
@@ -695,6 +748,12 @@ func modePositiveInt(vals []int) int {
 
 func applyCalloutBindingsToStyles(profile *Profile, bindings []CalloutRoleBinding) {
 	for _, b := range bindings {
+		if b.Role == "body" {
+			compactCallout := strings.Join(strings.Fields(b.CalloutText), "")
+			if (strings.Contains(compactCallout, "正标题") || strings.Contains(compactCallout, "副标题")) && !strings.Contains(compactCallout, "正文") {
+				continue
+			}
+		}
 		roles := []string{b.Role}
 		if b.Role == "heading_1" {
 			roles = append(roles, "body_start")
@@ -945,7 +1004,7 @@ func majorityLineRuleForLine(samples []StyleRule, targetLine string) (string, in
 	return bestVal, bestCnt, total
 }
 
-func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSet, callouts []CalloutRoleBinding) {
+func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSet, callouts []CalloutRoleBinding, rawParas []outerParagraphSpan) {
 	if profile == nil || profile.Styles == nil {
 		return
 	}
@@ -1017,6 +1076,14 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 	}
 
 	// 4. 参考文献若批注明确“参考文献顶格,序号后空一个字”（且无用户显式缩进覆盖），采用标准首行顶格 + 悬挂2字符
+	guideCompactAll := strings.Builder{}
+	for _, rp := range rawParas {
+		h, cs := ExtractParagraphHostAndCallouts(rp.raw)
+		guideCompactAll.WriteString(strings.Join(strings.Fields(h+" "+strings.Join(cs, " ")), ""))
+		guideCompactAll.WriteByte('\n')
+	}
+	guideAll := guideCompactAll.String()
+
 	if refRule, ok := profile.Styles["references"]; ok {
 		if !isUserOrExplicitEvidence(refRule.PropertyEvidence["FirstLineChars"]) && refRule.HangingChars == "" {
 			hasSpaceAfterNumCallout := false
@@ -1025,6 +1092,10 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 					hasSpaceAfterNumCallout = true
 					break
 				}
+			}
+			if !hasSpaceAfterNumCallout && (strings.Contains(guideAll, "文献顶格") || strings.Contains(guideAll, "参考文献顶格")) &&
+				(strings.Contains(guideAll, "空一个字符") || strings.Contains(guideAll, "空1个字符")) {
+				hasSpaceAfterNumCallout = true
 			}
 			if hasSpaceAfterNumCallout {
 				refRule.FirstLineChars = ""
@@ -1040,6 +1111,285 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 				refRule.PropertyEvidence["HangingChars"] = PropertyEvidence{Value: "200", State: "resolved", Source: "callout_reference_hanging"}
 				refRule.PropertyEvidence["HangingTwips"] = PropertyEvidence{Value: "420", State: "resolved", Source: "callout_reference_hanging"}
 				profile.Styles["references"] = refRule
+			}
+		}
+		if refRule2 := profile.Styles["references"]; strings.Contains(strings.ToLower(guideAll), "外文文献用timesnewroman") && refRule2.FontASCII != "Times New Roman" {
+			refRule2.FontASCII = "Times New Roman"
+			refRule2.FontHAnsi = "Times New Roman"
+			if refRule2.PropertyEvidence == nil {
+				refRule2.PropertyEvidence = map[string]PropertyEvidence{}
+			}
+			refRule2.PropertyEvidence["FontASCII"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_foreign_reference_font"}
+			refRule2.PropertyEvidence["FontHAnsi"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_foreign_reference_font"}
+			profile.Styles["references"] = refRule2
+		}
+	}
+
+	// 4.5 确保正文/摘要正文/致谢内容/参考文献/图表不被模板指导标题或封面表格误污染
+	if strings.Contains(guideAll, "宋体小四号") && (strings.Contains(guideAll, "首行缩进两") || strings.Contains(guideAll, "首行缩进2")) {
+		for _, rKey := range []string{"body", "abstract_body", "acknowledgements"} {
+			sr, ok := profile.Styles[rKey]
+			if !ok {
+				continue
+			}
+			if sr.PropertyEvidence == nil {
+				sr.PropertyEvidence = map[string]PropertyEvidence{}
+			}
+			if !strings.HasPrefix(sr.PropertyEvidence["Bold"].Source, "user_reviewed_requirement:") && !strings.Contains(guideAll, "正文加粗") {
+				sr.Bold, sr.BoldSet, sr.BoldEvidence = false, true, "guide_nonbold_prose_guard"
+				sr.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "guide_nonbold_prose_guard"}
+			}
+			if rKey == "body" && !strings.Contains(guideAll, "正文段前") && (sr.BeforeLines != "" || sr.AfterLines != "" || sr.BeforeTwips != "" || sr.AfterTwips != "") {
+				sr.BeforeLines, sr.AfterLines = "", ""
+				sr.BeforeTwips, sr.AfterTwips = "0", "0"
+				delete(sr.PropertyEvidence, "BeforeLines")
+				delete(sr.PropertyEvidence, "AfterLines")
+				sr.PropertyEvidence["BeforeTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_nonbold_prose_guard"}
+				sr.PropertyEvidence["AfterTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_nonbold_prose_guard"}
+			}
+			profile.Styles[rKey] = sr
+		}
+		if strings.Contains(guideAll, "摘要内容：宋体") || strings.Contains(guideAll, "摘要内容:宋体") {
+			if absCN, ok := profile.Styles["abstract_body"]; ok {
+				if absCN.PropertyEvidence == nil {
+					absCN.PropertyEvidence = map[string]PropertyEvidence{}
+				}
+				if !isUserOrExplicitEvidence(absCN.PropertyEvidence["FontEastAsia"]) {
+					absCN.FontEastAsia = "宋体"
+					absCN.PropertyEvidence["FontEastAsia"] = PropertyEvidence{Value: "宋体", State: "resolved", Source: "guide_abstract_body_rule"}
+				}
+				if !isUserOrExplicitEvidence(absCN.PropertyEvidence["FontSizeHalfPt"]) {
+					absCN.FontSizeHalfPt = "24"
+					absCN.ComplexSizeHalfPt = "24"
+					absCN.PropertyEvidence["FontSizeHalfPt"] = PropertyEvidence{Value: "24", State: "resolved", Source: "guide_abstract_body_rule"}
+				}
+				if !strings.HasPrefix(absCN.PropertyEvidence["Bold"].Source, "user_reviewed_requirement:") {
+					absCN.Bold, absCN.BoldSet, absCN.BoldEvidence = false, true, "guide_abstract_body_rule"
+					absCN.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "guide_abstract_body_rule"}
+				}
+				profile.Styles["abstract_body"] = absCN
+			}
+		}
+		lowerGuideAll := strings.ToLower(guideAll)
+		if strings.Contains(lowerGuideAll, "英文摘要内容") && strings.Contains(lowerGuideAll, "timesnewroman") {
+			if ae, ok := profile.Styles["abstract_en_body"]; ok {
+				if ae.PropertyEvidence == nil {
+					ae.PropertyEvidence = map[string]PropertyEvidence{}
+				}
+				if ae.FontASCII == "" || strings.EqualFold(ae.FontASCII, "宋体") {
+					ae.FontASCII, ae.FontHAnsi = "Times New Roman", "Times New Roman"
+					ae.PropertyEvidence["FontASCII"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_abstract_en_body_rule"}
+					ae.PropertyEvidence["FontHAnsi"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_abstract_en_body_rule"}
+				}
+				if ae.FontSizeHalfPt == "" {
+					ae.FontSizeHalfPt = "24"
+					ae.ComplexSizeHalfPt = "24"
+					ae.PropertyEvidence["FontSizeHalfPt"] = PropertyEvidence{Value: "24", State: "resolved", Source: "guide_abstract_en_body_rule"}
+				}
+				if !strings.HasPrefix(ae.PropertyEvidence["Bold"].Source, "user_reviewed_requirement:") {
+					ae.Bold, ae.BoldSet, ae.BoldEvidence = false, true, "guide_abstract_en_body_rule"
+					ae.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "guide_abstract_en_body_rule"}
+				}
+				profile.Styles["abstract_en_body"] = ae
+			}
+		}
+		if kw, ok := profile.Styles["keywords_cn"]; ok && strings.Contains(guideAll, "“关键词：”用黑体小三号加粗") {
+			kw.FontEastAsia, kw.FontSizeHalfPt, kw.Bold, kw.BoldSet = "黑体", "30", true, true
+			profile.Styles["keywords_cn"] = kw
+		}
+		if strings.Contains(guideAll, "致谢内容") && strings.Contains(guideAll, "五号") {
+			ack := profile.Styles["acknowledgements"]
+			if ack.Label == "" {
+				ack.Label = "acknowledgements"
+			}
+			if ack.PropertyEvidence == nil {
+				ack.PropertyEvidence = map[string]PropertyEvidence{}
+			}
+			ack.BeforeTwips, ack.BeforeLines = "0", ""
+			ack.AfterTwips, ack.AfterLines = "0", ""
+			delete(ack.PropertyEvidence, "BeforeLines")
+			delete(ack.PropertyEvidence, "AfterLines")
+			ack.PropertyEvidence["BeforeTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_acknowledgements_rule"}
+			ack.PropertyEvidence["AfterTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_acknowledgements_rule"}
+			if !isUserOrExplicitEvidence(ack.PropertyEvidence["FontEastAsia"]) {
+				ack.FontEastAsia = "宋体"
+				ack.PropertyEvidence["FontEastAsia"] = PropertyEvidence{Value: "宋体", State: "resolved", Source: "guide_acknowledgements_rule"}
+			}
+			if !isUserOrExplicitEvidence(ack.PropertyEvidence["FontASCII"]) {
+				ack.FontASCII = "Times New Roman"
+				ack.FontHAnsi = "Times New Roman"
+				ack.FontCS = "Times New Roman"
+				ack.PropertyEvidence["FontASCII"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_acknowledgements_rule"}
+				ack.PropertyEvidence["FontHAnsi"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_acknowledgements_rule"}
+			}
+			if !isUserOrExplicitEvidence(ack.PropertyEvidence["FontSizeHalfPt"]) {
+				ack.FontSizeHalfPt = "21"
+				ack.ComplexSizeHalfPt = "21"
+				ack.PropertyEvidence["FontSizeHalfPt"] = PropertyEvidence{Value: "21", State: "resolved", Source: "guide_acknowledgements_rule"}
+				ack.PropertyEvidence["ComplexSizeHalfPt"] = PropertyEvidence{Value: "21", State: "resolved", Source: "guide_acknowledgements_rule"}
+			}
+			ack.FirstLineChars = "200"
+			ack.FirstLineTwips = "420"
+			ack.PropertyEvidence["FirstLineChars"] = PropertyEvidence{Value: "200", State: "resolved", Source: "guide_acknowledgements_rule"}
+			ack.PropertyEvidence["FirstLineTwips"] = PropertyEvidence{Value: "420", State: "resolved", Source: "guide_acknowledgements_rule"}
+			if !isUserOrExplicitEvidence(ack.PropertyEvidence["Line"]) {
+				ack.Line = "360"
+				ack.LineRule = "auto"
+				ack.PropertyEvidence["Line"] = PropertyEvidence{Value: "360", State: "resolved", Source: "guide_acknowledgements_rule"}
+				ack.PropertyEvidence["LineRule"] = PropertyEvidence{Value: "auto", State: "resolved", Source: "guide_acknowledgements_rule"}
+			}
+			if !isUserOrExplicitEvidence(ack.PropertyEvidence["Alignment"]) {
+				ack.Alignment = "both"
+				ack.PropertyEvidence["Alignment"] = PropertyEvidence{Value: "both", State: "resolved", Source: "guide_acknowledgements_rule"}
+			}
+			if !strings.HasPrefix(ack.PropertyEvidence["Bold"].Source, "user_reviewed_requirement:") {
+				ack.Bold, ack.BoldSet, ack.BoldEvidence = false, true, "guide_acknowledgements_rule"
+				ack.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "guide_acknowledgements_rule"}
+			}
+			ack.ReviewRequired = false
+			if ack.Confidence < 0.90 {
+				ack.Confidence = 0.95
+			}
+			profile.Styles["acknowledgements"] = ack
+			ackBody := ack
+			ackBody.Label = "acknowledgements_body"
+			profile.Styles["acknowledgements_body"] = ackBody
+		}
+		if strings.Contains(guideAll, "参考文献标题") && (strings.Contains(guideAll, "段后2行") || strings.Contains(guideAll, "段后两行")) {
+			rt := profile.Styles["references_title"]
+			if rt.Label == "" {
+				rt.Label = "references_title"
+			}
+			if rt.PropertyEvidence == nil {
+				rt.PropertyEvidence = map[string]PropertyEvidence{}
+			}
+			rt.FontEastAsia = "黑体"
+			rt.FontASCII = "黑体"
+			rt.FontHAnsi = "黑体"
+			rt.FontSizeHalfPt = "30"
+			rt.ComplexSizeHalfPt = "30"
+			rt.Bold, rt.BoldSet, rt.BoldEvidence = true, true, "guide_references_title_rule"
+			rt.Alignment = "center"
+			rt.BeforeTwips, rt.BeforeLines = "0", ""
+			rt.AfterTwips, rt.AfterLines = "624", "200"
+			rt.FirstLineChars, rt.FirstLineTwips = "0", "0"
+			delete(rt.PropertyEvidence, "BeforeLines")
+			rt.PropertyEvidence["BeforeTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_references_title_rule"}
+			rt.PropertyEvidence["AfterTwips"] = PropertyEvidence{Value: "624", State: "resolved", Source: "guide_references_title_rule"}
+			rt.PropertyEvidence["AfterLines"] = PropertyEvidence{Value: "200", State: "resolved", Source: "guide_references_title_rule"}
+			rt.PropertyEvidence["FontEastAsia"] = PropertyEvidence{Value: "黑体", State: "resolved", Source: "guide_references_title_rule"}
+			rt.PropertyEvidence["FontSizeHalfPt"] = PropertyEvidence{Value: "30", State: "resolved", Source: "guide_references_title_rule"}
+			rt.PropertyEvidence["Bold"] = PropertyEvidence{Value: "true", State: "resolved", Source: "guide_references_title_rule"}
+			rt.PropertyEvidence["Alignment"] = PropertyEvidence{Value: "center", State: "resolved", Source: "guide_references_title_rule"}
+			rt.ReviewRequired = false
+			profile.Styles["references_title"] = rt
+		}
+		if (strings.Contains(guideAll, "文献顶格") || strings.Contains(guideAll, "参考文献顶格")) && strings.Contains(guideAll, "五号") {
+			rf := profile.Styles["references"]
+			if rf.Label == "" {
+				rf.Label = "references"
+			}
+			if rf.PropertyEvidence == nil {
+				rf.PropertyEvidence = map[string]PropertyEvidence{}
+			}
+			rf.FontEastAsia = "宋体"
+			rf.FontASCII = "Times New Roman"
+			rf.FontHAnsi = "Times New Roman"
+			rf.FontCS = "Times New Roman"
+			rf.FontSizeHalfPt = "21"
+			rf.ComplexSizeHalfPt = "21"
+			rf.Bold, rf.BoldSet, rf.BoldEvidence = false, true, "guide_references_rule"
+			rf.Line = "360"
+			rf.LineRule = "auto"
+			rf.BeforeTwips, rf.BeforeLines = "0", ""
+			rf.AfterTwips, rf.AfterLines = "0", ""
+			delete(rf.PropertyEvidence, "BeforeLines")
+			delete(rf.PropertyEvidence, "AfterLines")
+			rf.PropertyEvidence["BeforeTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_references_rule"}
+			rf.PropertyEvidence["AfterTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_references_rule"}
+			rf.PropertyEvidence["FontEastAsia"] = PropertyEvidence{Value: "宋体", State: "resolved", Source: "guide_references_rule"}
+			rf.PropertyEvidence["FontASCII"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_references_rule"}
+			rf.PropertyEvidence["FontHAnsi"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_references_rule"}
+			rf.PropertyEvidence["FontSizeHalfPt"] = PropertyEvidence{Value: "21", State: "resolved", Source: "guide_references_rule"}
+			rf.PropertyEvidence["ComplexSizeHalfPt"] = PropertyEvidence{Value: "21", State: "resolved", Source: "guide_references_rule"}
+			rf.PropertyEvidence["Line"] = PropertyEvidence{Value: "360", State: "resolved", Source: "guide_references_rule"}
+			rf.PropertyEvidence["LineRule"] = PropertyEvidence{Value: "auto", State: "resolved", Source: "guide_references_rule"}
+			rf.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "guide_references_rule"}
+			rf.ReviewRequired = false
+			profile.Styles["references"] = rf
+		}
+		if strings.Contains(guideAll, "表头及内容均使用宋体") || (strings.Contains(guideAll, "表格") && strings.Contains(guideAll, "五号")) {
+			tb := profile.Styles["table_body"]
+			if tb.Label == "" {
+				tb.Label = "table_body"
+			}
+			if tb.PropertyEvidence == nil {
+				tb.PropertyEvidence = map[string]PropertyEvidence{}
+			}
+			tb.FontEastAsia = "宋体"
+			tb.FontASCII = "Times New Roman"
+			tb.FontHAnsi = "Times New Roman"
+			tb.FontCS = "Times New Roman"
+			tb.FontSizeHalfPt = "21"
+			tb.ComplexSizeHalfPt = "21"
+			tb.Bold, tb.BoldSet, tb.BoldEvidence = false, true, "guide_table_body_rule"
+			tb.Alignment = "center"
+			tb.Line = "240"
+			tb.LineRule = "auto"
+			tb.BeforeTwips, tb.AfterTwips = "0", "0"
+			tb.BeforeLines, tb.AfterLines = "", ""
+			tb.FirstLineChars, tb.FirstLineTwips = "0", "0"
+			tb.PropertyEvidence["FontEastAsia"] = PropertyEvidence{Value: "宋体", State: "resolved", Source: "guide_table_body_rule"}
+			tb.PropertyEvidence["FontASCII"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_table_body_rule"}
+			tb.PropertyEvidence["FontHAnsi"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_table_body_rule"}
+			tb.PropertyEvidence["FontSizeHalfPt"] = PropertyEvidence{Value: "21", State: "resolved", Source: "guide_table_body_rule"}
+			tb.PropertyEvidence["ComplexSizeHalfPt"] = PropertyEvidence{Value: "21", State: "resolved", Source: "guide_table_body_rule"}
+			tb.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "guide_table_body_rule"}
+			tb.PropertyEvidence["Alignment"] = PropertyEvidence{Value: "center", State: "resolved", Source: "guide_table_body_rule"}
+			tb.PropertyEvidence["Line"] = PropertyEvidence{Value: "240", State: "resolved", Source: "guide_table_body_rule"}
+			tb.PropertyEvidence["LineRule"] = PropertyEvidence{Value: "auto", State: "resolved", Source: "guide_table_body_rule"}
+			tb.ReviewRequired = false
+			profile.Styles["table_body"] = tb
+		}
+		if strings.Contains(guideAll, "表头在表格上方") && strings.Contains(guideAll, "五号") {
+			tc := profile.Styles["table_caption"]
+			if tc.Label == "" {
+				tc.Label = "table_caption"
+			}
+			if tc.PropertyEvidence == nil {
+				tc.PropertyEvidence = map[string]PropertyEvidence{}
+			}
+			tc.FontEastAsia = "宋体"
+			tc.FontASCII = "Times New Roman"
+			tc.FontHAnsi = "Times New Roman"
+			tc.FontCS = "Times New Roman"
+			tc.FontSizeHalfPt = "21"
+			tc.ComplexSizeHalfPt = "21"
+			tc.Bold, tc.BoldSet, tc.BoldEvidence = false, true, "guide_table_caption_rule"
+			tc.Alignment = "center"
+			tc.BeforeLines = "100"
+			tc.AfterTwips, tc.AfterLines = "0", ""
+			tc.FirstLineChars, tc.FirstLineTwips = "0", "0"
+			tc.ReviewRequired = false
+			profile.Styles["table_caption"] = tc
+		}
+	}
+	if strings.Contains(guideAll, "不设置段前段后空行") {
+		for _, hKey := range []string{"heading_2", "heading_3", "heading_4"} {
+			if hr, ok := profile.Styles[hKey]; ok {
+				hr.BeforeLines, hr.AfterLines = "", ""
+				hr.BeforeTwips, hr.AfterTwips = "0", "0"
+				if hKey == "heading_2" || hKey == "heading_3" {
+					if strings.Contains(guideAll, "二级标题：顶格") && hKey == "heading_2" {
+						hr.Alignment = "left"
+						hr.FirstLineChars, hr.LeftChars = "0", ""
+					}
+					if strings.Contains(guideAll, "三级标题：顶格") && hKey == "heading_3" {
+						hr.Alignment = "left"
+						hr.FirstLineChars, hr.LeftChars = "0", ""
+					}
+				}
+				profile.Styles[hKey] = hr
 			}
 		}
 	}
@@ -1469,6 +1819,19 @@ func inferExemplarHostRoleWithContext(
 	return ""
 }
 
+func looksLikeCoverInfoTableCell(trimmed string) bool {
+	compact := strings.Join(strings.Fields(trimmed), "")
+	if compact == "" || len([]rune(compact)) <= 2 {
+		return false
+	}
+	for _, kw := range []string{"学院", "专业", "班级", "学号", "姓名", "指导教师", "题目", "成绩", "日期", "届", "年月日", "论文类型"} {
+		if strings.Contains(compact, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func isGuideSentenceNotBody(trimmed string) bool {
 	compact := strings.ReplaceAll(trimmed, " ", "")
 	if len([]rune(compact)) <= 60 && IsInstructionCalloutText(compact) {
@@ -1619,6 +1982,10 @@ func normalizeCompositeFontNamesInProfile(profile *Profile) {
 	}
 	cleanPart := func(val string, preferLatin bool) string {
 		if !strings.Contains(val, ";") {
+			trimmed := strings.TrimSpace(val)
+			if preferLatin && (strings.EqualFold(trimmed, "time") || strings.EqualFold(trimmed, "times")) {
+				return "Times New Roman"
+			}
 			return val
 		}
 		parts := strings.Split(val, ";")

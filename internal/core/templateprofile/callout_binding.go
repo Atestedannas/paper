@@ -1,6 +1,7 @@
 package templateprofile
 
 import (
+	"archive/zip"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -9,26 +10,44 @@ import (
 	"strings"
 )
 
-// CalloutParsedRule 表示从模板内嵌浮动文本框/VML 批注中解析出的显式格式要求。
+// CalloutParsedRule 表示从模板内嵌浮动文本框/VML 批注/审阅批注中解析出的显式格式要求。
 type CalloutParsedRule struct {
-	RawText                 string
-	FontEastAsia            string
-	FontASCII               string
-	FontSizeHalfPt          string
-	Bold                    bool
-	BoldSet                 bool
-	Alignment               string
-	FirstLineChars          string
-	LeftChars               string
-	HangingChars            string
-	RightIndentStepChars    string
-	Line                    string
-	LineRule                string
-	BlankLineHint           bool
-	TwoCharCenterTitleSpace bool
-	HeadingNumberSpaceOne   bool
-	FigureCaptionPosition   string
-	TableCaptionPosition    string
+	RawText                 string `json:"raw_text"`
+	FontEastAsia            string `json:"font_east_asia,omitempty"`
+	FontASCII               string `json:"font_ascii,omitempty"`
+	FontSizeHalfPt          string `json:"font_size_half_pt,omitempty"`
+	Bold                    bool   `json:"bold,omitempty"`
+	BoldSet                 bool   `json:"bold_set,omitempty"`
+	Alignment               string `json:"alignment,omitempty"`
+	FirstLineChars          string `json:"first_line_chars,omitempty"`
+	LeftChars               string `json:"left_chars,omitempty"`
+	HangingChars            string `json:"hanging_chars,omitempty"`
+	RightIndentStepChars    string `json:"right_indent_step_chars,omitempty"`
+	Line                    string `json:"line,omitempty"`
+	LineRule                string `json:"line_rule,omitempty"`
+	BeforeLines             string `json:"before_lines,omitempty"`
+	AfterLines              string `json:"after_lines,omitempty"`
+	BlankLineHint           bool   `json:"blank_line_hint,omitempty"`
+	TwoCharCenterTitleSpace bool   `json:"two_char_center_title_space,omitempty"`
+	HeadingNumberSpaceOne   bool   `json:"heading_number_space_one,omitempty"`
+	FigureCaptionPosition   string `json:"figure_caption_position,omitempty"`
+	TableCaptionPosition    string `json:"table_caption_position,omitempty"`
+}
+
+// TemplateAnnotationClause 表示单个批注气泡拆分后的单主语规范条款。
+type TemplateAnnotationClause struct {
+	TargetRole string            `json:"target_role"`
+	ClauseText string            `json:"clause_text"`
+	Parsed     CalloutParsedRule `json:"parsed"`
+}
+
+// TemplateAnnotation 表示模板中识别到的一条标注（浮动标注形状、VML文本框或 Word 审阅批注）。
+type TemplateAnnotation struct {
+	SourceType     string                     `json:"source_type"`
+	ParagraphIndex int                        `json:"paragraph_index"`
+	HostText       string                     `json:"host_text,omitempty"`
+	RawText        string                     `json:"raw_text"`
+	Clauses        []TemplateAnnotationClause `json:"clauses,omitempty"`
 }
 
 // CalloutRoleBinding 记录某条浮动批注框与其锚定宿主段落角色的绑定关系。
@@ -423,6 +442,20 @@ func ParseCalloutFormatRule(text string) CalloutParsedRule {
 		}
 	}
 
+	if m := regexp.MustCompile(`段前\s*([一二三四两1-9])\s*行`).FindStringSubmatch(compact); len(m) == 2 {
+		if n := chineseDigitToInt(m[1]); n > 0 {
+			rule.BeforeLines = strconv.Itoa(n * 100)
+		}
+	}
+	if m := regexp.MustCompile(`段后\s*([一二三四两1-9])\s*行`).FindStringSubmatch(compact); len(m) == 2 {
+		if n := chineseDigitToInt(m[1]); n > 0 {
+			rule.AfterLines = strconv.Itoa(n * 100)
+		}
+	}
+	if strings.Contains(compact, "不设置段前段后") || strings.Contains(compact, "无段前段后") {
+		rule.BeforeLines = "0"
+		rule.AfterLines = "0"
+	}
 	if strings.Contains(compact, "空一行") {
 		rule.BlankLineHint = true
 	}
@@ -686,6 +719,27 @@ func ExtractCalloutRoleBindings(documentXML string, scope *TemplateScope, target
 			if !IsInstructionCalloutText(c) {
 				continue
 			}
+			clauses := SplitMultiSubjectCalloutClauses(c)
+			if len(clauses) > 0 {
+				usedExplicitSubject := false
+				for _, cl := range clauses {
+					if cl.TargetRole == "" {
+						continue
+					}
+					usedExplicitSubject = true
+					bindings = append(bindings, CalloutRoleBinding{
+						Role:           cl.TargetRole,
+						ParagraphIndex: item.idx,
+						HostText:       item.host,
+						CalloutText:    cl.ClauseText,
+						Parsed:         cl.Parsed,
+						InTable:        item.inTable,
+					})
+				}
+				if usedExplicitSubject {
+					continue
+				}
+			}
 			parsed := ParseCalloutFormatRule(c)
 			role := item.role
 			hostText := item.host
@@ -713,6 +767,213 @@ func ExtractCalloutRoleBindings(documentXML string, scope *TemplateScope, target
 		}
 	}
 	return bindings
+}
+
+var annotationClauseMarkerPattern = regexp.MustCompile(`(?:[“"]?(?:正标题|副标题|摘要内容|“?摘要[：:]?”?|关键词内容|“?关键词[：:]?”?|英文摘要内容|“?Abstract[：:]?”?|“?Key\s*words[：:]?”?|“?目录”二字|目录内容|一级标题|二级标题|三级标题|四级标题|图题|表头及内容|表格内容|注释标题|参考文献标题|参考文献内容|文献顶格|致谢标题|致谢内容|附录标题|附录内容|页眉|页脚|选题题目|封面)[：:]?)`)
+
+// SplitMultiSubjectCalloutClauses 将单个气泡中可能包含多个对象说明的文本（例如“正标题：… 副标题：…”、“致谢内容：… 附录标题：…”）
+// 拆分为按主语精准定位的规范条款列表，彻底解决“气泡挂载在邻近错误段落导致规则张冠李戴”的问题。
+func SplitMultiSubjectCalloutClauses(rawText string) []TemplateAnnotationClause {
+	trimmed := strings.TrimSpace(rawText)
+	if trimmed == "" {
+		return nil
+	}
+	locs := annotationClauseMarkerPattern.FindAllStringIndex(trimmed, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	var segments []string
+	if len(locs) == 1 {
+		segments = []string{trimmed}
+	} else {
+		for idx, loc := range locs {
+			start := loc[0]
+			if idx == 0 && start > 0 && len([]rune(strings.TrimSpace(trimmed[:start]))) < 8 {
+				start = 0
+			}
+			end := len(trimmed)
+			if idx+1 < len(locs) {
+				end = locs[idx+1][0]
+			}
+			seg := strings.TrimSpace(trimmed[start:end])
+			if seg != "" {
+				segments = append(segments, seg)
+			}
+		}
+	}
+	out := make([]TemplateAnnotationClause, 0, len(segments))
+	for _, seg := range segments {
+		role := matchExplicitCalloutSubjectRole(seg)
+		if role == "" {
+			continue
+		}
+		out = append(out, TemplateAnnotationClause{
+			TargetRole: role,
+			ClauseText: seg,
+			Parsed:     ParseCalloutFormatRule(seg),
+		})
+	}
+	return out
+}
+
+func matchExplicitCalloutSubjectRole(seg string) string {
+	compact := strings.Join(strings.Fields(seg), "")
+	lower := strings.ToLower(compact)
+	switch {
+	case strings.HasPrefix(compact, "选题题目") || strings.Contains(compact, "论文题目") || strings.HasPrefix(compact, "封面论文题目"):
+		return "cover_title"
+	case strings.HasPrefix(compact, "正标题"):
+		return "title"
+	case strings.HasPrefix(compact, "副标题"):
+		return "subtitle"
+	case strings.HasPrefix(compact, "摘要内容") || strings.HasPrefix(compact, "中文摘要正文"):
+		return "abstract_body"
+	case strings.HasPrefix(compact, "“摘要") || strings.HasPrefix(compact, "\"摘要") || strings.HasPrefix(compact, "摘要标题"):
+		return "abstract_cn"
+	case strings.HasPrefix(compact, "关键词内容"):
+		return "keywords_cn_body"
+	case strings.HasPrefix(compact, "“关键词") || strings.HasPrefix(compact, "\"关键词"):
+		return "keywords_cn"
+	case strings.HasPrefix(lower, "英文摘要内容"):
+		return "abstract_en_body"
+	case strings.HasPrefix(lower, "“abstract") || strings.HasPrefix(lower, "\"abstract"):
+		return "abstract_en"
+	case strings.HasPrefix(lower, "“keywords") || strings.HasPrefix(lower, "\"keywords"):
+		return "keywords_en"
+	case strings.HasPrefix(compact, "“目录”二字") || strings.HasPrefix(compact, "\"目录\"二字") || strings.HasPrefix(compact, "目录标题"):
+		return "toc_title"
+	case strings.HasPrefix(compact, "目录内容"):
+		return "toc_entry"
+	case strings.HasPrefix(compact, "一级标题"):
+		return "heading_1"
+	case strings.HasPrefix(compact, "二级标题"):
+		return "heading_2"
+	case strings.HasPrefix(compact, "三级标题"):
+		return "heading_3"
+	case strings.HasPrefix(compact, "四级标题"):
+		return "heading_4"
+	case strings.HasPrefix(compact, "表头及内容") || strings.HasPrefix(compact, "表格内容"):
+		return "table_body"
+	case strings.HasPrefix(compact, "表题") || strings.HasPrefix(compact, "表头"):
+		return "table_caption"
+	case strings.HasPrefix(compact, "图题") || strings.HasPrefix(compact, "图号和图名"):
+		return "figure_caption"
+	case strings.HasPrefix(compact, "参考文献标题"):
+		return "references_title"
+	case strings.HasPrefix(compact, "文献顶格") || strings.HasPrefix(compact, "参考文献内容"):
+		return "references"
+	case strings.HasPrefix(compact, "致谢标题"):
+		return "acknowledgements_title"
+	case strings.HasPrefix(compact, "致谢内容"):
+		return "acknowledgements"
+	case strings.HasPrefix(compact, "附录标题"):
+		return "appendix_title"
+	case strings.HasPrefix(compact, "附录内容"):
+		return "appendix"
+	}
+	return ""
+}
+
+// ExtractAllTemplateAnnotations 从模板 .docx 统一抽取所有标注信息（DrawingML 标注气泡、VML 文本框、Word comments.xml 批注），
+// 并完成多主语条款拆分与语义角色对齐，供模板规则编译与上传解析展示共享。
+func ExtractAllTemplateAnnotations(templatePath string) ([]TemplateAnnotation, error) {
+	zr, err := zip.OpenReader(templatePath)
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+
+	var docXML, commentsXML string
+	for _, f := range zr.File {
+		switch f.Name {
+		case "word/document.xml":
+			rc, openErr := f.Open()
+			if openErr == nil {
+				b, _ := io.ReadAll(rc)
+				_ = rc.Close()
+				docXML = string(b)
+			}
+		case "word/comments.xml":
+			rc, openErr := f.Open()
+			if openErr == nil {
+				b, _ := io.ReadAll(rc)
+				_ = rc.Close()
+				commentsXML = string(b)
+			}
+		}
+	}
+	if strings.TrimSpace(docXML) == "" {
+		return nil, fmt.Errorf("missing word/document.xml in template")
+	}
+	return extractAllTemplateAnnotationsFromXML(docXML, commentsXML)
+}
+
+func extractAllTemplateAnnotationsFromXML(docXML, commentsXML string) ([]TemplateAnnotation, error) {
+	rawParas := collectOuterParagraphRawXMLs(docXML)
+	var annotations []TemplateAnnotation
+	for idx, rp := range rawParas {
+		host, callouts := ExtractParagraphHostAndCallouts(rp.raw)
+		srcType := "drawing_callout"
+		if strings.Contains(rp.raw, "<v:textbox") && !strings.Contains(rp.raw, "<wps:txbx") {
+			srcType = "vml_textbox"
+		}
+		for _, c := range callouts {
+			if strings.TrimSpace(c) == "" {
+				continue
+			}
+			clauses := SplitMultiSubjectCalloutClauses(c)
+			annotations = append(annotations, TemplateAnnotation{
+				SourceType:     srcType,
+				ParagraphIndex: idx,
+				HostText:       host,
+				RawText:        c,
+				Clauses:        clauses,
+			})
+		}
+	}
+
+	if strings.TrimSpace(commentsXML) != "" {
+		comments := extractWordCommentsTextByID(commentsXML)
+		commentRefPat := regexp.MustCompile(`<w:commentReference\b[^>]*\bw:id="([^"]+)"`)
+		seenComment := map[string]bool{}
+		for idx, rp := range rawParas {
+			host, _ := ExtractParagraphHostAndCallouts(rp.raw)
+			for _, m := range commentRefPat.FindAllStringSubmatch(rp.raw, -1) {
+				cid := m[1]
+				if seenComment[cid] {
+					continue
+				}
+				seenComment[cid] = true
+				if ctxt := strings.TrimSpace(comments[cid]); ctxt != "" {
+					annotations = append(annotations, TemplateAnnotation{
+						SourceType:     "word_comment",
+						ParagraphIndex: idx,
+						HostText:       host,
+						RawText:        ctxt,
+						Clauses:        SplitMultiSubjectCalloutClauses(ctxt),
+					})
+				}
+			}
+		}
+	}
+	return annotations, nil
+}
+
+func extractWordCommentsTextByID(commentsXML string) map[string]string {
+	out := map[string]string{}
+	commentPat := regexp.MustCompile(`(?s)<w:comment\b[^>]*\bw:id="([^"]+)"[^>]*>(.*?)</w:comment>`)
+	tPat := regexp.MustCompile(`(?s)<w:t\b[^>]*>(.*?)</w:t>`)
+	for _, m := range commentPat.FindAllStringSubmatch(commentsXML, -1) {
+		if len(m) != 3 {
+			continue
+		}
+		var sb strings.Builder
+		for _, tm := range tPat.FindAllStringSubmatch(m[2], -1) {
+			sb.WriteString(tm[1])
+		}
+		out[m[1]] = strings.TrimSpace(sb.String())
+	}
+	return out
 }
 
 func resolveSampleParagraphBounds(total int, scope *TemplateScope, targetSample string) (int, int) {

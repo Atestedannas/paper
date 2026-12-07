@@ -110,8 +110,8 @@ func ApplyTableFormattingToDocumentXML(documentXML string, profile *templateprof
 		return next
 	})
 
-	// 绑定表题(在表上)与图(在图题上)的 keepNext 属性，防止表题/图题跨页孤立
-	boundXML, boundCount := bindCaptionAndFigureKeepNext(updated)
+	// 绑定表题(在表上)与图(在图题上)的 keepNext 属性并格式化表题与紧邻表后段落段前空行
+	boundXML, boundCount := bindCaptionAndFigureKeepNext(updated, profile)
 	return boundXML, count + boundCount
 }
 
@@ -294,6 +294,7 @@ func normalizeTablePropertiesAndGrid(tableXML string, maxWidth int) (string, int
 	}
 	if len(gridWidths) > 0 {
 		gridWidths = scaleWidthsProportionally(gridWidths, targetWidth)
+		gridWidths = enforceMinColumnWidths(gridWidths, targetWidth, 860)
 	}
 
 	tblPr := tblPropertiesPattern.FindString(tableXML)
@@ -304,8 +305,10 @@ func normalizeTablePropertiesAndGrid(tableXML string, maxWidth int) (string, int
 	body = tblFloatPattern.ReplaceAllString(body, "")
 	body = tblJCElementPattern.ReplaceAllString(body, "")
 	body = tblWidthPattern.ReplaceAllString(body, "")
+	body = regexp.MustCompile(`(?s)<w:tblCellMar\b[^>]*>.*?</w:tblCellMar>`).ReplaceAllString(body, "")
+	cellMargin := `<w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:start w:w="60" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:end w:w="60" w:type="dxa"/></w:tblCellMar>`
 	headerInsert := fmt.Sprintf(`<w:tblW w:w="%d" w:type="dxa"/><w:jc w:val="center"/>`, targetWidth)
-	updatedTblPr := `<w:tblPr>` + headerInsert + body + `</w:tblPr>`
+	updatedTblPr := `<w:tblPr>` + headerInsert + body + cellMargin + `</w:tblPr>`
 	if tblPropertiesPattern.MatchString(tableXML) {
 		tableXML = replaceFirstMatch(tableXML, tblPropertiesPattern, updatedTblPr)
 	} else if idx := strings.Index(tableXML, ">"); idx >= 0 {
@@ -382,6 +385,42 @@ func scaleWidthsProportionally(widths []int, target int) []int {
 	return out
 }
 
+func enforceMinColumnWidths(widths []int, targetWidth, minColWidth int) []int {
+	if len(widths) < 4 || targetWidth <= len(widths)*minColWidth {
+		return widths
+	}
+	out := append([]int(nil), widths...)
+	deficit := 0
+	for i, w := range out {
+		if w < minColWidth {
+			deficit += minColWidth - w
+			out[i] = minColWidth
+		}
+	}
+	for deficit > 0 {
+		maxIdx, maxVal := -1, minColWidth
+		for i, w := range out {
+			if w > maxVal {
+				maxVal = w
+				maxIdx = i
+			}
+		}
+		if maxIdx < 0 {
+			break
+		}
+		take := deficit
+		if out[maxIdx]-minColWidth < take {
+			take = out[maxIdx] - minColWidth
+		}
+		if take <= 0 {
+			break
+		}
+		out[maxIdx] -= take
+		deficit -= take
+	}
+	return out
+}
+
 func isUseCaseOrLongTextTable(rows []string) bool {
 	if len(rows) < 2 {
 		return false
@@ -440,6 +479,7 @@ func normalizeTableRowsAndCellsWithSpec(
 		secondRow = rows[1]
 	}
 	allowRepeatFirst := multiRow && headerRowSafeToRepeat(rows[0], secondRow)
+	keepSinglePage := multiRow && len(rows) <= 15 && !isUseCase
 
 	rowIdx := -1
 	return tblRowPattern.ReplaceAllStringFunc(tableXML, func(rowXML string) string {
@@ -448,6 +488,7 @@ func normalizeTableRowsAndCellsWithSpec(
 		repeating := rowIdx == 0 && allowRepeatFirst
 		cantSplit := !rowExceedsSafeCantSplitHeight(rowXML)
 		nextRow := ensureRowProperties(rowXML, repeating, cantSplit)
+		keepRowWithNext := keepSinglePage && rowIdx < len(rows)-1
 		colCursor := 0
 		nextRow = tblCellPattern.ReplaceAllStringFunc(nextRow, func(cellXML string) string {
 			span := 1
@@ -467,7 +508,7 @@ func normalizeTableRowsAndCellsWithSpec(
 				}
 			}
 			colCursor += span
-			return normalizeSingleCellWithSpec(cellXML, cellWidth, threeLine, borderSpec, isHeader, isUseCase, cellStyle, hasCellStyle)
+			return normalizeSingleCellWithSpec(cellXML, cellWidth, threeLine, borderSpec, isHeader, isUseCase, keepRowWithNext, cellStyle, hasCellStyle)
 		})
 		return nextRow
 	})
@@ -505,6 +546,7 @@ func normalizeSingleCellWithSpec(
 	borderSpec ooxmlpatch.TableBordersSpec,
 	isHeaderRow bool,
 	isUseCaseTable bool,
+	keepRowWithNext bool,
 	cellStyle paragraphStyle,
 	hasCellStyle bool,
 ) string {
@@ -549,13 +591,35 @@ func normalizeSingleCellWithSpec(
 
 		next = tblParagraphPattern.ReplaceAllStringFunc(next, func(pXML string) string {
 			pStyle := cellStyle
-			pStyle.boldSet = false
+			zero := 0
+			pStyle.firstLineChars = &zero
+			pStyle.firstLineTwips = &zero
+			pStyle.leftChars = &zero
+			pStyle.leftTwips = &zero
+			pStyle.beforeTwips = &zero
+			pStyle.afterTwips = &zero
+			pStyle.beforeLines = &zero
+			pStyle.afterLines = &zero
+			pStyle.line = "240"
+			pStyle.lineRule = "auto"
 			pStyle.italicSet = false
+			if isHeaderRow {
+				pStyle.boldSet = false
+			} else {
+				pStyle.bold = false
+				pStyle.boldSet = true
+			}
+			if pStyle.fontSize != "" && pStyle.complexSize == "" {
+				pStyle.complexSize = pStyle.fontSize
+			}
+			if keepRowWithNext {
+				pStyle.keepNext = true
+				pStyle.keepNextSet = true
+			}
 			// 保护用例表/长文本单元格左对齐，防止大段文字被强制居中毁版
 			if preserveLeftForProse && pStyle.alignment == "center" {
 				pStyle.alignment = "left"
 			}
-			// 清除单元格内部误设的段首缩进（用例多行项除外）
 			updated := applyParagraphProperties(pXML, pStyle)
 			updated = runPattern.ReplaceAllStringFunc(updated, func(run string) string {
 				rStyle := pStyle
@@ -577,21 +641,62 @@ func normalizeSingleCellWithSpec(
 	return next
 }
 
-// bindCaptionAndFigureKeepNext 自动为紧邻表格上方的表题段、以及紧邻图题上方的纯图片段补齐 <w:keepNext/>，
-// 防止分页时“表题留在上一页而表格掉到下一页”或“图片留在上一页而图题掉到下一页”。
-func bindCaptionAndFigureKeepNext(documentXML string) (string, int) {
+// bindCaptionAndFigureKeepNext 自动为紧邻表格上方的表题段补齐五号居中与 <w:keepNext/>、为紧邻图题上方的单图段补齐 <w:keepNext/>、
+// 并为紧随业务表之后的首个正文段补齐段前 1 行空距，确保图表与前后正文空 1 行。
+func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.Profile) (string, int) {
 	locs := templateProfileDocElementPattern.FindAllStringIndex(documentXML, -1)
 	if len(locs) < 2 {
 		return documentXML, 0
 	}
-	type repl struct {
-		start, end int
-		val        string
+	var capStyle paragraphStyle
+	zero := 0
+	oneLine := 100
+	if profile != nil {
+		if r, ok := profile.Styles["table_caption"]; ok {
+			if st, valid := paragraphStyleFromTemplateProfile(r); valid {
+				capStyle = st
+			}
+		}
 	}
-	var edits []repl
+	if capStyle.eastAsiaFont == "" {
+		capStyle.eastAsiaFont = "宋体"
+	}
+	if capStyle.asciiFont == "" {
+		capStyle.asciiFont = "Times New Roman"
+		capStyle.hAnsiFont = "Times New Roman"
+	}
+	if capStyle.fontSize == "" {
+		capStyle.fontSize = "21"
+	}
+	capStyle.complexSize = capStyle.fontSize
+	if capStyle.alignment == "" {
+		capStyle.alignment = "center"
+	}
+	if !capStyle.boldSet {
+		capStyle.bold, capStyle.boldSet = false, true
+	}
+	capStyle.firstLineChars = &zero
+	capStyle.firstLineTwips = &zero
+	capStyle.beforeLines = &oneLine
+	capStyle.afterTwips = &zero
+	capStyle.afterLines = &zero
+	capStyle.keepNext = true
+	capStyle.keepNextSet = true
+
+	editsByIdx := map[int]string{}
 	for i := 0; i+1 < len(locs); i++ {
 		cur := documentXML[locs[i][0]:locs[i][1]]
 		nxt := documentXML[locs[i+1][0]:locs[i+1][1]]
+		if strings.HasPrefix(cur, "<w:tbl") && !isProtectedCoverOrFormulaTable(cur) && strings.HasPrefix(nxt, "<w:p") && !strings.Contains(nxt, "<w:sectPr") {
+			nxtTxt := strings.TrimSpace(paragraphPlainText(nxt))
+			if nxtTxt != "" && !tblCaptionCheckPattern.MatchString(nxtTxt) && !strings.Contains(nxt, "w:beforeLines=") && !strings.Contains(nxt, `w:before="`) {
+				patchedAfterTbl, _ := applyLegacyParagraphSpec(nxt, ooxmlpatch.ParagraphPropertiesSpec{BeforeLines: 100, BeforeLinesSet: true})
+				if patchedAfterTbl != nxt {
+					editsByIdx[i+1] = patchedAfterTbl
+				}
+			}
+			continue
+		}
 		if !strings.HasPrefix(cur, "<w:p") || strings.Contains(cur, "<w:sectPr") {
 			continue
 		}
@@ -608,26 +713,39 @@ func bindCaptionAndFigureKeepNext(documentXML string) (string, int) {
 			len([]rune(curTxt)) <= 4 &&
 			figCaptionCheckPattern.MatchString(nxtTxt) && len([]rune(nxtTxt)) <= 60
 
-		if isTableCapBeforeTbl || isImageBeforeFigCap {
+		if isTableCapBeforeTbl {
+			patched := applyParagraphStyle(cur, capStyle)
+			if patched != cur {
+				editsByIdx[i] = patched
+			}
+		} else if isImageBeforeFigCap {
 			patched, changed := ensureParagraphKeepNextXML(cur)
 			if changed {
-				edits = append(edits, repl{start: locs[i][0], end: locs[i][1], val: patched})
+				editsByIdx[i] = patched
 			}
 		}
 	}
-	if len(edits) == 0 {
+	if len(editsByIdx) == 0 {
 		return documentXML, 0
 	}
 	var out strings.Builder
-	out.Grow(len(documentXML) + len(edits)*16)
+	out.Grow(len(documentXML) + len(editsByIdx)*16)
 	cursor := 0
-	for _, e := range edits {
-		out.WriteString(documentXML[cursor:e.start])
-		out.WriteString(e.val)
-		cursor = e.end
+	for i := 0; i < len(locs); i++ {
+		val, ok := editsByIdx[i]
+		if !ok {
+			continue
+		}
+		start, end := locs[i][0], locs[i][1]
+		if start < cursor {
+			continue
+		}
+		out.WriteString(documentXML[cursor:start])
+		out.WriteString(val)
+		cursor = end
 	}
 	out.WriteString(documentXML[cursor:])
-	return out.String(), len(edits)
+	return out.String(), len(editsByIdx)
 }
 
 func ensureParagraphKeepNextXML(paraXML string) (string, bool) {

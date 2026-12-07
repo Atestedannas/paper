@@ -12,6 +12,7 @@ import (
 // same prefix boundary the writer uses. Paragraph properties remain separate.
 func compareInlineLabelStyle(item FormatPlanItem, profile *templateprofile.Profile, raw string, bodyRule, actual templateprofile.StyleRule) ([]RolePlanValidationIssue, bool) {
 	var prefixes []string
+	labelRole := item.Role
 	switch item.Role {
 	case "keywords_en":
 		prefixes = []string{"Key words:", "Keywords:"}
@@ -19,10 +20,16 @@ func compareInlineLabelStyle(item FormatPlanItem, profile *templateprofile.Profi
 		prefixes = []string{"关键词：", "关键词:"}
 	case "abstract_en":
 		prefixes = []string{"Abstract:"}
+	case "abstract_cn", "abstract_body":
+		prefixes = []string{"摘要：", "摘要:"}
+		labelRole = "abstract_cn"
 	default:
 		return nil, false
 	}
-	labelRule, exists := profile.Styles[item.Role]
+	labelRule, exists := profile.Styles[labelRole]
+	if !exists && labelRole == "abstract_cn" {
+		labelRule, exists = profile.Styles["abstract_title"]
+	}
 	if !exists {
 		return nil, false
 	}
