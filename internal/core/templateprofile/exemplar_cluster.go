@@ -115,8 +115,9 @@ func ApplyExemplarClusterAndPrecedence(profile *Profile, templatePath string, pr
 		profile.Scope.SelectedSample = SampleArts
 	}
 
-	// 1. 提取浮动批注框绑定
-	calloutBindings := ExtractCalloutRoleBindings(docXML, profile.Scope, targetSample)
+	// 1. 提取浮动批注框与 Word 审阅批注绑定（comments.xml）
+	commentsRaw, _ := pkg.Get("word/comments.xml")
+	calloutBindings := ExtractCalloutAndCommentRoleBindings(docXML, string(commentsRaw), profile.Scope, targetSample)
 
 	// 2. 扫描选定范本区间的所有真实段落样本（含无样式 Direct Formatting 实例）
 	rawParas := collectOuterParagraphRawXMLs(docXML)
@@ -289,8 +290,8 @@ func ApplyExemplarClusterAndPrecedence(profile *Profile, templatePath string, pr
 		}
 	}
 
-	// 3. 动态提取范例表格边框（三线表线宽）与全文明文补充特征（含章标题空行、动态页眉、单双面阈值、关键词前缀加粗）
-	extractExemplarTableAndNumberingRules(profile, docXML, parts.Headers, rawParas, startIdx, endIdx, calloutBindings, twoCharSpacedVotes, twoCharCompactVotes, dotCaptionVotes, hyphenCaptionVotes, h1PatternVotes)
+	// 3. 动态提取范例表格边框（三线表线宽）及数据表首行/表体样式，与全文明文补充特征
+	extractExemplarTableAndNumberingRules(profile, docXML, parts.Headers, rawParas, startIdx, endIdx, calloutBindings, twoCharSpacedVotes, twoCharCompactVotes, dotCaptionVotes, hyphenCaptionVotes, h1PatternVotes, styleSet, numbering)
 
 	// 4. 应用浮动批注框的高优显式规则（优先级 2，仅次于 user_reviewed_requirement）
 	if profile.Styles == nil {
@@ -323,6 +324,9 @@ func ApplyExemplarClusterAndPrecedence(profile *Profile, templatePath string, pr
 
 	// 6.5 精细化对齐：居中标题/题注清首行缩进、缺失西文字体回填、参考文献悬挂缩进、人文科技类规范防污染收敛
 	finalizeClusterRoleRefinements(profile, styleSet, calloutBindings, rawParas)
+
+	// 6.8 提取侧双源交叉校验：以显式气泡/审阅批注规范与范例聚类规则比对，拦截冲突脏样本并记入 Conflicts
+	CrossCheckExplicitRulesAgainstSamples(profile, calloutBindings)
 
 	// 7. 同步 heading_1 与 body_start、abstract_cn 与 abstract_title，确保首章与标题角色规则一致
 	syncHeading1AndBodyStart(profile.Styles)
@@ -453,6 +457,8 @@ func extractExemplarTableAndNumberingRules(
 	twoCharSpacedVotes, twoCharCompactVotes int,
 	dotCaptionVotes, hyphenCaptionVotes int,
 	h1PatternVotes map[string]int,
+	styleSet styleDefinitionSet,
+	numbering *NumberingProfile,
 ) {
 	// 1. 双字居中标题空格规则、图表位置、章标题前后空一行及关键词加粗标志
 	chapterBlankCalloutHits := 0
@@ -609,17 +615,20 @@ func extractExemplarTableAndNumberingRules(
 		}
 	}
 
-	// 5. 从范例真实表格实例提取三线表及顶/表头/底边框磅值
+	// 5. 从范例真实表格实例提取三线表及顶/表头/底边框磅值，并提取多行多列数据表的首行(table_header)与表体(table_body)样式特征
 	tables := clusterTableBlockPattern.FindAllString(plainDoc, -1)
+	cellPat := regexp.MustCompile(`(?s)<w:tc\b[^>]*>.*?</w:tc>`)
+	paraPat := regexp.MustCompile(`(?s)<w:p\b[^>]*>.*?</w:p>`)
 	var topSizes, headerSizes, bottomSizes []int
+	var tableHeaderSamples, tableBodySamples []StyleRule
 	threeLineCount := 0
 	for _, tbl := range tables {
 		if strings.Contains(tbl, "<m:oMath") {
 			continue
 		}
 		txt := extractText(tbl)
-		if strings.Contains(txt, "指导教师") || (strings.Contains(txt, "学号") && strings.Contains(txt, "姓名")) {
-			if len(profile.RulePack.CoverRequiredFields) == 0 {
+		if isCoverInfoExemplarTable(txt) {
+			if len(profile.RulePack.CoverRequiredFields) == 0 && (strings.Contains(txt, "指导教师") || (strings.Contains(txt, "学号") && strings.Contains(txt, "姓名"))) {
 				profile.RulePack.CoverRequiredFields = extractCoverFieldLabelsFromTable(tbl)
 			}
 			continue
@@ -635,6 +644,36 @@ func extractExemplarTableAndNumberingRules(
 			}
 			if botSz > 0 {
 				bottomSizes = append(bottomSizes, botSz)
+			}
+		}
+		rows := clusterRowPattern.FindAllString(tbl, -1)
+		if len(rows) < 2 {
+			continue
+		}
+		row0Cells := cellPat.FindAllString(rows[0], -1)
+		row1Cells := cellPat.FindAllString(rows[1], -1)
+		if len(row0Cells) < 2 || len(row1Cells) < 2 {
+			continue
+		}
+		for rIdx, rowXML := range rows {
+			targetRole := "table_body"
+			if rIdx == 0 {
+				targetRole = "table_header"
+			}
+			for _, cellXML := range cellPat.FindAllString(rowXML, -1) {
+				for _, pXML := range paraPat.FindAllString(cellXML, -1) {
+					cellTxt := strings.TrimSpace(extractText(pXML))
+					if cellTxt == "" || looksLikeCoverInfoTableCell(cellTxt) || IsInstructionCalloutText(cellTxt) {
+						continue
+					}
+					eff := extractEffectiveParagraphStyle(targetRole, pXML, styleSet, numbering)
+					recoverDominantRunProperties(&eff)
+					if rIdx == 0 {
+						tableHeaderSamples = append(tableHeaderSamples, eff)
+					} else {
+						tableBodySamples = append(tableBodySamples, eff)
+					}
+				}
 			}
 		}
 	}
@@ -654,6 +693,41 @@ func extractExemplarTableAndNumberingRules(
 	} else if strings.Contains(docXML, "三线表") && profile.RulePack.TableStyle == "" {
 		profile.RulePack.TableStyle = "three-line"
 	}
+	if len(tableHeaderSamples) > 0 {
+		if profile.Styles == nil {
+			profile.Styles = map[string]StyleRule{}
+		}
+		th := profile.Styles["table_header"]
+		if th.Label == "" {
+			th.Label = "table_header"
+		}
+		mergeMajorityConsensusIntoRole(&th, tableHeaderSamples)
+		profile.Styles["table_header"] = th
+	}
+	if len(tableBodySamples) > 0 {
+		if profile.Styles == nil {
+			profile.Styles = map[string]StyleRule{}
+		}
+		tb := profile.Styles["table_body"]
+		if tb.Label == "" {
+			tb.Label = "table_body"
+		}
+		mergeMajorityConsensusIntoRole(&tb, tableBodySamples)
+		profile.Styles["table_body"] = tb
+	}
+}
+
+func isCoverInfoExemplarTable(txt string) bool {
+	if strings.Contains(txt, "指导教师") || strings.Contains(txt, "题目") {
+		return true
+	}
+	hits := 0
+	for _, k := range []string{"学号", "姓名", "学院", "专业", "班级", "年级"} {
+		if strings.Contains(txt, k) {
+			hits++
+		}
+	}
+	return hits >= 2
 }
 
 func inspectExemplarTableBorders(tableXML string) (topSz, headerSz, bottomSz int, isThreeLine bool) {
@@ -775,7 +849,16 @@ func applyCalloutBindingsToStyles(profile *Profile, bindings []CalloutRoleBindin
 				setIfHigherPrecedence(&rule, "FontHAnsi", b.Parsed.FontASCII, src)
 			}
 			setIfHigherPrecedence(&rule, "FontSizeHalfPt", b.Parsed.FontSizeHalfPt, src)
+			setIfHigherPrecedence(&rule, "ComplexSizeHalfPt", b.Parsed.FontSizeHalfPt, src)
 			setIfHigherPrecedence(&rule, "Alignment", b.Parsed.Alignment, src)
+			setIfHigherPrecedence(&rule, "BeforeLines", b.Parsed.BeforeLines, src)
+			if b.Parsed.BeforeLines == "0" {
+				setIfHigherPrecedence(&rule, "BeforeTwips", "0", src)
+			}
+			setIfHigherPrecedence(&rule, "AfterLines", b.Parsed.AfterLines, src)
+			if b.Parsed.AfterLines == "0" {
+				setIfHigherPrecedence(&rule, "AfterTwips", "0", src)
+			}
 			if b.Parsed.FirstLineChars != "" {
 				setIfHigherPrecedence(&rule, "FirstLineChars", b.Parsed.FirstLineChars, src)
 			}
@@ -1350,6 +1433,31 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 			tb.PropertyEvidence["LineRule"] = PropertyEvidence{Value: "auto", State: "resolved", Source: "guide_table_body_rule"}
 			tb.ReviewRequired = false
 			profile.Styles["table_body"] = tb
+			if th, hasTH := profile.Styles["table_header"]; hasTH {
+				if th.Label == "" {
+					th.Label = "table_header"
+				}
+				if th.PropertyEvidence == nil {
+					th.PropertyEvidence = map[string]PropertyEvidence{}
+				}
+				// 表头首行继承表体宋体/Times New Roman/五号等明文规范，但严格保留范例表头行自己采样出的 Bold/BoldSet 特征
+				th.FontEastAsia = tb.FontEastAsia
+				th.FontASCII = tb.FontASCII
+				th.FontHAnsi = tb.FontHAnsi
+				th.FontCS = tb.FontCS
+				th.FontSizeHalfPt = tb.FontSizeHalfPt
+				th.ComplexSizeHalfPt = tb.ComplexSizeHalfPt
+				if th.Alignment == "" {
+					th.Alignment = tb.Alignment
+				}
+				th.Line = tb.Line
+				th.LineRule = tb.LineRule
+				th.BeforeTwips, th.AfterTwips = "0", "0"
+				th.BeforeLines, th.AfterLines = "", ""
+				th.FirstLineChars, th.FirstLineTwips = "0", "0"
+				th.ReviewRequired = false
+				profile.Styles["table_header"] = th
+			}
 		}
 		if strings.Contains(guideAll, "表头在表格上方") && strings.Contains(guideAll, "五号") {
 			tc := profile.Styles["table_caption"]

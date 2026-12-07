@@ -33,11 +33,13 @@ func resolveAdminResource(path string) string {
 		if strings.HasPrefix(segments[1], "payment") {
 			return "payment"
 		}
-		if strings.HasPrefix(segments[1], "support") {
+		if strings.HasPrefix(segments[1], "support") || strings.HasPrefix(segments[1], "contact") {
 			return "support"
 		}
 	}
 	switch segment {
+	case "contact":
+		return "support"
 	case "users":
 		return "user"
 	case "papers":

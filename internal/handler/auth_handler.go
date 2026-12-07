@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
@@ -260,11 +261,12 @@ func (h *AuthHandler) UpdateProfile(c *gin.Context) {
 		return
 	}
 
-	// 解析请求数据
+	// 解析请求数据（同时兼容 full_name 与前端 ProfileView 传递的 username）
 	var req struct {
-		FullName string `json:"full_name" binding:"omitempty,min=2,max=100"`
-		Avatar   string `json:"avatar" binding:"omitempty"`
-		Email    string `json:"email" binding:"omitempty,email"`
+		FullName string  `json:"full_name"`
+		Username string  `json:"username"`
+		Avatar   *string `json:"avatar"`
+		Email    string  `json:"email"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -272,14 +274,59 @@ func (h *AuthHandler) UpdateProfile(c *gin.Context) {
 		return
 	}
 
-	// 更新用户信息
+	req.FullName = strings.TrimSpace(req.FullName)
+	req.Username = strings.TrimSpace(req.Username)
+	req.Email = strings.TrimSpace(req.Email)
+
 	if req.FullName != "" {
+		nameLen := utf8.RuneCountInString(req.FullName)
+		if nameLen < 1 || nameLen > 100 {
+			utils.BadRequest(c, "昵称长度应在 1-100 个字符之间")
+			return
+		}
 		user.FullName = req.FullName
 	}
-	if req.Avatar != "" {
-		user.Avatar = req.Avatar
+
+	if req.Username != "" {
+		unameLen := utf8.RuneCountInString(req.Username)
+		if unameLen < 2 || unameLen > 50 {
+			utils.BadRequest(c, "用户名长度应在 2-50 个字符之间")
+			return
+		}
+		if req.Username != user.Username && h.db != nil {
+			var count int64
+			if err := h.db.Model(&model.User{}).Where("username = ? AND id != ?", req.Username, user.ID).Count(&count).Error; err == nil && count > 0 {
+				utils.BadRequest(c, "用户名已被占用")
+				return
+			}
+		}
+		user.Username = req.Username
+		if req.FullName == "" && strings.TrimSpace(user.FullName) == "" {
+			user.FullName = req.Username
+		}
 	}
+
+	if req.Avatar != nil {
+		trimmedAvatar := strings.TrimSpace(*req.Avatar)
+		if trimmedAvatar != "" && !strings.HasPrefix(trimmedAvatar, "blob:") {
+			user.Avatar = trimmedAvatar
+		} else if trimmedAvatar == "" {
+			user.Avatar = ""
+		}
+	}
+
 	if req.Email != "" {
+		if !utils.IsValidEmail(req.Email) {
+			utils.BadRequest(c, "请输入有效的邮箱地址")
+			return
+		}
+		if !strings.EqualFold(req.Email, user.Email) && h.db != nil {
+			var count int64
+			if err := h.db.Model(&model.User{}).Where("LOWER(email) = LOWER(?) AND id != ?", req.Email, user.ID).Count(&count).Error; err == nil && count > 0 {
+				utils.BadRequest(c, "邮箱已被其他账号使用")
+				return
+			}
+		}
 		user.Email = req.Email
 	}
 

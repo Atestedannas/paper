@@ -94,12 +94,14 @@ type Options struct {
 	AllowBlankPage        map[int]bool
 	CheckPageFooter       bool
 	PDFPreflightInspector pdfpreflight.Inspector
+	LayoutAuditOptions    *LayoutAuditOptions
 }
 
 type Result struct {
 	SourceSHA256 string               `json:"source_sha256,omitempty"`
 	PDFSHA256    string               `json:"pdf_sha256,omitempty"`
 	PDFPreflight *pdfpreflight.Report `json:"pdf_preflight,omitempty"`
+	LayoutAudit  *LayoutAuditReport   `json:"layout_audit,omitempty"`
 	Enabled      bool                 `json:"enabled"`
 	Passed       bool                 `json:"passed"`
 	PDFPath      string               `json:"pdf_path,omitempty"`
@@ -251,6 +253,20 @@ func Check(ctx context.Context, docxPath string, options Options) (result Result
 		result.PDFPreflight = nil
 	}
 	validateRenderedText(&result, options)
+	if options.LayoutAuditOptions != nil {
+		auditReport, auditErr := AuditPDF(ctx, artifact.Path, *options.LayoutAuditOptions)
+		if auditErr == nil {
+			result.LayoutAudit = &auditReport
+			for _, defect := range auditReport.Defects {
+				result.Issues = append(result.Issues, Issue{
+					Kind:     defect.Kind,
+					Severity: defect.Severity,
+					Message:  defect.Message,
+					Target:   defect.Target,
+				})
+			}
+		}
+	}
 	result.Passed = !hasBlockingIssues(result.Issues)
 	return result, nil
 }

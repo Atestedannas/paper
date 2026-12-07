@@ -14,6 +14,7 @@ import (
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
 	"github.com/paper-format-checker/backend/internal/core/renderverify"
 	"github.com/paper-format-checker/backend/internal/core/templateprofile"
+	"github.com/paper-format-checker/backend/internal/core/verify"
 	"github.com/paper-format-checker/backend/internal/core/workflow"
 	"github.com/paper-format-checker/backend/internal/model"
 	"gorm.io/gorm"
@@ -224,6 +225,14 @@ func TestProductionRunJob_CQRWST_UserDocxMatchesTemplate(t *testing.T) {
 				if strings.Contains(tbl, `w:firstLine="480"`) || strings.Contains(tbl, `w:firstLineChars="200"`) {
 					t.Errorf("data table[%d] cells unexpectedly carry firstLine indent", i)
 				}
+				if len(rows) >= 2 {
+					if !strings.Contains(rows[0], `<w:b/>`) {
+						t.Errorf("data table[%d] header row[0] missing template <w:b/> bold styling", i)
+					}
+					if strings.Contains(rows[1], `<w:b/>`) || strings.Contains(rows[1], `<w:b w:val="1"`) {
+						t.Errorf("data table[%d] body row[1] unexpectedly bold: %s", i, rows[1])
+					}
+				}
 			}
 		}
 	}
@@ -278,6 +287,10 @@ func TestProductionRunJob_CQRWST_UserDocxMatchesTemplate(t *testing.T) {
 			checkedBody = true
 			if (st.BoldSet && st.Bold) || st.FontEastAsia != "宋体" || st.FontSizeHalfPt != "24" || (st.BeforeLines != "" && st.BeforeLines != "0") {
 				t.Errorf("body style regression: bold=%v font=%s sz=%s beforeLines=%s", st.Bold, st.FontEastAsia, st.FontSizeHalfPt, st.BeforeLines)
+			}
+		case strings.HasPrefix(plain, "患者病程在3-9年占比最高为44.7%") || strings.HasPrefix(plain, "在190例调查对象中") || strings.HasPrefix(plain, "年龄是重要独立保护因素"):
+			if (st.BoldSet && st.Bold) || strings.Contains(raw, `<w:b/>`) {
+				t.Errorf("in-place cross-ref body paragraph leaked bold styling: plain=%q bold=%v", plain, st.Bold)
 			}
 		case strings.HasPrefix(plain, "行文至此，感激将尽"):
 			checkedAck = true
@@ -390,6 +403,19 @@ print(json.dumps(res))
 		}
 		if rr.FlowTopPage <= 0 || rr.FlowTopPage != rr.FlowBottomPage {
 			t.Errorf("rendered flowchart split or missing across pages: top=%d bottom=%d", rr.FlowTopPage, rr.FlowBottomPage)
+		}
+		var jobRow model.PaperWorkflowJob
+		if err := db.Where("id = ?", created.ID).First(&jobRow).Error; err != nil {
+			t.Fatalf("load persisted workflow job: %v", err)
+		}
+		var vr verify.Result
+		if err := json.Unmarshal([]byte(jobRow.VerifyResultJSON), &vr); err != nil {
+			t.Fatalf("decode persisted verify_result_json: %v", err)
+		}
+		if vr.RenderResult == nil || vr.RenderResult.LayoutAudit == nil {
+			t.Errorf("expected online render layout gate audit persisted in verify_result_json")
+		} else if !vr.RenderResult.LayoutAudit.Passed || len(vr.RenderResult.LayoutAudit.Defects) != 0 {
+			t.Errorf("expected online LayoutAudit to pass with 0 defects, got %+v", vr.RenderResult.LayoutAudit)
 		}
 	}
 }

@@ -16,9 +16,9 @@ func TestApplyTableFormattingFormatsThreeLineWidthHeaderAndCells(t *testing.T) {
 
 	profile := &templateprofile.Profile{
 		PageSetup: templateprofile.PageSetupRule{
-			PageWidthTwips:  "11906",
-			MarginLeftTwips: "1800",
-			MarginRightTwips:"1800", // printable = 8306
+			PageWidthTwips:   "11906",
+			MarginLeftTwips:  "1800",
+			MarginRightTwips: "1800", // printable = 8306
 		},
 		RulePack: templateprofile.RulePack{TableStyle: "three-line"},
 		Styles: map[string]templateprofile.StyleRule{
@@ -142,5 +142,39 @@ func TestApplyTableFormattingCrossPageBordersCodeBoxUseCaseAndKeepNext(t *testin
 	splitXML, splitOK := SplitCrossPageTableWithContinuedCaption(got, 1, 2, "续表3.1 用户登录模块详细测试用例说明", "center", "宋体", "Times New Roman", "21")
 	if !splitOK || !strings.Contains(splitXML, "续表3.1 用户登录模块详细测试用例说明") {
 		t.Errorf("SplitCrossPageTableWithContinuedCaption() = %v, want true with continued caption:\n%s", splitOK, splitXML)
+	}
+}
+
+func TestApplyTableFormattingAppliesHeaderBoldFromProfile(t *testing.T) {
+	tableXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:tbl><w:tblGrid><w:gridCol w:w="2500"/><w:gridCol w:w="2500"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>列一</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>列二</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>数据1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>数据2</w:t></w:r></w:p></w:tc></w:tr>` +
+		`</w:tbl></w:body></w:document>`
+
+	profileBoldHeader := &templateprofile.Profile{
+		RulePack: templateprofile.RulePack{TableStyle: "three-line"},
+		Styles: map[string]templateprofile.StyleRule{
+			"table_header": {FontEastAsia: "宋体", FontASCII: "Times New Roman", FontSizeHalfPt: "21", Alignment: "center", Bold: true, BoldSet: true},
+			"table_body":   {FontEastAsia: "宋体", FontASCII: "Times New Roman", FontSizeHalfPt: "21", Alignment: "center", Bold: false, BoldSet: true},
+		},
+	}
+	gotBold, _ := ApplyTableFormattingToDocumentXML(tableXML, profileBoldHeader)
+	rowsBold := tblRowPattern.FindAllString(gotBold, -1)
+	if len(rowsBold) != 2 || !strings.Contains(rowsBold[0], `<w:b/>`) || strings.Contains(rowsBold[1], `<w:b/>`) {
+		t.Fatalf("expected bold header row and non-bold data row, got row0=%s\nrow1=%s", rowsBold[0], rowsBold[1])
+	}
+
+	profilePlainHeader := &templateprofile.Profile{
+		RulePack: templateprofile.RulePack{TableStyle: "three-line"},
+		Styles: map[string]templateprofile.StyleRule{
+			"table_header": {FontEastAsia: "宋体", FontASCII: "Times New Roman", FontSizeHalfPt: "21", Alignment: "center", Bold: false, BoldSet: true},
+			"table_body":   {FontEastAsia: "宋体", FontASCII: "Times New Roman", FontSizeHalfPt: "21", Alignment: "center", Bold: false, BoldSet: true},
+		},
+	}
+	gotPlain, _ := ApplyTableFormattingToDocumentXML(tableXML, profilePlainHeader)
+	rowsPlain := tblRowPattern.FindAllString(gotPlain, -1)
+	if len(rowsPlain) != 2 || strings.Contains(rowsPlain[0], `<w:b/>`) || strings.Contains(rowsPlain[1], `<w:b/>`) {
+		t.Fatalf("expected non-bold header & data rows when table_header Bold=false, got row0=%s\nrow1=%s", rowsPlain[0], rowsPlain[1])
 	}
 }

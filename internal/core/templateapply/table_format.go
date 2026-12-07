@@ -89,6 +89,7 @@ func ApplyTableFormattingToDocumentXML(documentXML string, profile *templateprof
 	threeLine := strings.EqualFold(strings.TrimSpace(profile.RulePack.TableStyle), "three-line")
 	borderSpec := resolveTemplateTableBordersSpec(profile.RulePack)
 	cellStyle, hasCellStyle := resolveTableCellParagraphStyle(profile)
+	headerStyle, hasHeaderStyle := resolveTableHeaderParagraphStyle(profile, cellStyle, hasCellStyle)
 
 	count := 0
 	updated := tblElementPattern.ReplaceAllStringFunc(documentXML, func(tableXML string) string {
@@ -103,7 +104,7 @@ func ApplyTableFormattingToDocumentXML(documentXML string, profile *templateprof
 			}
 			return fitted
 		}
-		next := normalizeSingleTableWithSpec(tableXML, maxWidth, threeLine, borderSpec, cellStyle, hasCellStyle)
+		next := normalizeSingleTableWithSpec(tableXML, maxWidth, threeLine, borderSpec, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
 		if next != tableXML {
 			count++
 		}
@@ -218,12 +219,50 @@ func resolveTableCellParagraphStyle(profile *templateprofile.Profile) (paragraph
 	return paragraphStyle{}, false
 }
 
+func resolveTableHeaderParagraphStyle(profile *templateprofile.Profile, baseStyle paragraphStyle, hasBase bool) (paragraphStyle, bool) {
+	if profile == nil || len(profile.Styles) == 0 {
+		return paragraphStyle{}, false
+	}
+	rule, ok := profile.Styles["table_header"]
+	if !ok {
+		return paragraphStyle{}, false
+	}
+	merged := paragraphStyle{}
+	if hasBase {
+		merged = baseStyle
+	}
+	if style, valid := paragraphStyleFromTemplateProfile(rule); valid {
+		if style.eastAsiaFont != "" {
+			merged.eastAsiaFont = style.eastAsiaFont
+		}
+		if style.asciiFont != "" {
+			merged.asciiFont = style.asciiFont
+			merged.hAnsiFont = style.hAnsiFont
+		}
+		if style.fontSize != "" {
+			merged.fontSize = style.fontSize
+			merged.complexSize = style.fontSize
+		}
+		if style.alignment != "" {
+			merged.alignment = style.alignment
+		}
+	}
+	if rule.BoldSet {
+		merged.bold = rule.Bold
+		merged.boldSet = true
+	}
+	if merged.eastAsiaFont == "" && merged.asciiFont == "" && merged.fontSize == "" && merged.alignment == "" && !merged.boldSet {
+		return paragraphStyle{}, false
+	}
+	return merged, true
+}
+
 func normalizeSingleTable(tableXML string, maxWidth int, threeLine bool, cellStyle paragraphStyle, hasCellStyle bool) string {
 	return normalizeSingleTableWithSpec(tableXML, maxWidth, threeLine, ooxmlpatch.TableBordersSpec{
 		TopSize:    tableThreeLineTopSize,
 		HeaderSize: tableThreeLineHeaderSize,
 		BottomSize: tableThreeLineBottomSize,
-	}, cellStyle, hasCellStyle)
+	}, cellStyle, hasCellStyle, paragraphStyle{}, false)
 }
 
 func normalizeSingleTableWithSpec(
@@ -233,13 +272,15 @@ func normalizeSingleTableWithSpec(
 	borderSpec ooxmlpatch.TableBordersSpec,
 	cellStyle paragraphStyle,
 	hasCellStyle bool,
+	headerStyle paragraphStyle,
+	hasHeaderStyle bool,
 ) string {
 	next := tableXML
 	if threeLine {
 		next = applyCrossPageSafeThreeLineTableBorders(next, borderSpec)
 	}
 	next, targetWidth, colWidths := normalizeTablePropertiesAndGrid(next, maxWidth)
-	next = normalizeTableRowsAndCellsWithSpec(next, targetWidth, colWidths, threeLine, borderSpec, cellStyle, hasCellStyle)
+	next = normalizeTableRowsAndCellsWithSpec(next, targetWidth, colWidths, threeLine, borderSpec, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
 	return next
 }
 
@@ -467,6 +508,8 @@ func normalizeTableRowsAndCellsWithSpec(
 	borderSpec ooxmlpatch.TableBordersSpec,
 	cellStyle paragraphStyle,
 	hasCellStyle bool,
+	headerStyle paragraphStyle,
+	hasHeaderStyle bool,
 ) string {
 	rows := tblRowPattern.FindAllString(tableXML, -1)
 	if len(rows) == 0 {
@@ -508,7 +551,7 @@ func normalizeTableRowsAndCellsWithSpec(
 				}
 			}
 			colCursor += span
-			return normalizeSingleCellWithSpec(cellXML, cellWidth, threeLine, borderSpec, isHeader, isUseCase, keepRowWithNext, cellStyle, hasCellStyle)
+			return normalizeSingleCellWithSpec(cellXML, cellWidth, threeLine, borderSpec, isHeader, isUseCase, keepRowWithNext, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
 		})
 		return nextRow
 	})
@@ -549,6 +592,8 @@ func normalizeSingleCellWithSpec(
 	keepRowWithNext bool,
 	cellStyle paragraphStyle,
 	hasCellStyle bool,
+	headerStyle paragraphStyle,
+	hasHeaderStyle bool,
 ) string {
 	next := cellXML
 	if widthTwips > 0 || threeLine {
@@ -560,6 +605,9 @@ func normalizeSingleCellWithSpec(
 		if widthTwips > 0 {
 			body = tblCellWidthPattern.ReplaceAllString(body, "")
 			body = fmt.Sprintf(`<w:tcW w:w="%d" w:type="dxa"/>`, widthTwips) + body
+		}
+		if !strings.Contains(body, "<w:vAlign") {
+			body += `<w:vAlign w:val="center"/>`
 		}
 		if threeLine {
 			// 核心跨页设计：清除旧单元格边框覆盖，仅在表头行显式设置顶线与栏目细底线；
@@ -584,13 +632,17 @@ func normalizeSingleCellWithSpec(
 			next = next[:idx+1] + updatedTcPr + next[idx+1:]
 		}
 	}
-	if hasCellStyle {
+	activeStyle, applyActiveStyle := cellStyle, hasCellStyle
+	if isHeaderRow && hasHeaderStyle {
+		activeStyle, applyActiveStyle = headerStyle, true
+	}
+	if applyActiveStyle {
 		cellTextLen := len([]rune(strings.TrimSpace(paragraphPlainText(next))))
 		multiParaInCell := len(tblParagraphPattern.FindAllString(next, -1)) > 1
 		preserveLeftForProse := !isHeaderRow && (cellTextLen >= longCellProseRunesThresh || (isUseCaseTable && (multiParaInCell || cellTextLen >= 16)))
 
 		next = tblParagraphPattern.ReplaceAllStringFunc(next, func(pXML string) string {
-			pStyle := cellStyle
+			pStyle := activeStyle
 			zero := 0
 			pStyle.firstLineChars = &zero
 			pStyle.firstLineTwips = &zero
@@ -604,9 +656,15 @@ func normalizeSingleCellWithSpec(
 			pStyle.lineRule = "auto"
 			pStyle.italicSet = false
 			if isHeaderRow {
-				pStyle.boldSet = false
+				if !hasHeaderStyle || !headerStyle.boldSet {
+					pStyle.boldSet = false
+				}
 			} else {
-				pStyle.bold = false
+				if cellStyle.boldSet {
+					pStyle.bold = cellStyle.bold
+				} else {
+					pStyle.bold = false
+				}
 				pStyle.boldSet = true
 			}
 			if pStyle.fontSize != "" && pStyle.complexSize == "" {
@@ -621,6 +679,7 @@ func normalizeSingleCellWithSpec(
 				pStyle.alignment = "left"
 			}
 			updated := applyParagraphProperties(pXML, pStyle)
+			updated = syncTableParagraphMarkRPr(updated, pStyle)
 			updated = runPattern.ReplaceAllStringFunc(updated, func(run string) string {
 				rStyle := pStyle
 				txt := paragraphPlainText(run)
@@ -639,6 +698,27 @@ func normalizeSingleCellWithSpec(
 		})
 	}
 	return next
+}
+
+var tblPPrRPrPattern = regexp.MustCompile(`(?s)<w:rPr\b[^>]*>.*?</w:rPr>|<w:rPr\b[^>]*/>`)
+
+func syncTableParagraphMarkRPr(paraXML string, style paragraphStyle) string {
+	loc := paragraphPropertiesPattern.FindStringIndex(paraXML)
+	if loc == nil {
+		return paraXML
+	}
+	pPr := paraXML[loc[0]:loc[1]]
+	rPrLoc := tblPPrRPrPattern.FindStringIndex(pPr)
+	if rPrLoc == nil {
+		return paraXML
+	}
+	styledRun := applyRunProperties(`<w:r>`+pPr[rPrLoc[0]:rPrLoc[1]]+`</w:r>`, style)
+	newRPr := tblPPrRPrPattern.FindString(styledRun)
+	if newRPr == "" {
+		return paraXML
+	}
+	newPPr := pPr[:rPrLoc[0]] + newRPr + pPr[rPrLoc[1]:]
+	return paraXML[:loc[0]] + newPPr + paraXML[loc[1]:]
 }
 
 // bindCaptionAndFigureKeepNext 自动为紧邻表格上方的表题段补齐五号居中与 <w:keepNext/>、为紧邻图题上方的单图段补齐 <w:keepNext/>、

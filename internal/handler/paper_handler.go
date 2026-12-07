@@ -675,23 +675,34 @@ func (h *PaperHandler) GetPapers(c *gin.Context) {
 	// 从上下文获取用户ID
 	userID, _ := c.Get("user_id")
 
-	// 获取分页参数
+	// 获取分页与搜索参数
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "10"))
+	queryText := strings.TrimSpace(c.Query("q"))
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 10
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
 
-	// 获取论文列表
-	papers, total, err := h.paperService.GetPapersByUserID(userID.(uuid.UUID), page, pageSize)
+	// 获取论文列表与统计
+	papers, total, stats, err := h.paperService.GetPaperHistoryByUserID(userID.(uuid.UUID), page, pageSize, queryText)
 	if err != nil {
 		utils.InternalServerError(c, err.Error())
 		return
 	}
 
-	// 返回响应
+	// 返回响应（保留 papers/total/page/page_size 向后兼容，新增 stats）
 	utils.Success(c, gin.H{
 		"papers":    papers,
 		"total":     total,
 		"page":      page,
 		"page_size": pageSize,
+		"stats":     stats,
 	})
 }
 

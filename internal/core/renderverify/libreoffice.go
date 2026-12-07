@@ -27,30 +27,48 @@ func (r LibreOfficeRenderer) conversionFilter() string {
 	return "pdf"
 }
 
-func (r LibreOfficeRenderer) RenderPDF(ctx context.Context, path, output string) (PDFArtifact, error) {
-	binary := r.Binary
+// Available reports whether a LibreOffice binary can be located on this host.
+func (r LibreOfficeRenderer) Available() bool {
+	return r.resolveBinary() != ""
+}
+
+func (r LibreOfficeRenderer) resolveBinary() string {
+	binary := strings.TrimSpace(r.Binary)
 	if binary == "" {
-		binary = os.Getenv("LIBREOFFICE_BIN")
+		binary = strings.TrimSpace(os.Getenv("LIBREOFFICE_BIN"))
 	}
-	if binary == "" {
-		for _, name := range []string{"soffice", "libreoffice"} {
-			if found, err := exec.LookPath(name); err == nil {
-				binary = found
-				break
-			}
+	if binary != "" {
+		if _, err := os.Stat(binary); err == nil {
+			return binary
+		}
+		if found, err := exec.LookPath(binary); err == nil {
+			return found
+		}
+		return ""
+	}
+	for _, name := range []string{"soffice", "libreoffice"} {
+		if found, err := exec.LookPath(name); err == nil {
+			return found
 		}
 	}
-	if binary == "" && runtime.GOOS != "windows" {
+	if runtime.GOOS != "windows" {
 		for _, candidate := range []string{"/usr/bin/soffice", "/usr/bin/libreoffice", "/usr/local/bin/soffice"} {
 			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-				binary = candidate
-				break
+				return candidate
 			}
 		}
 	}
-	if binary == "" && runtime.GOOS == "windows" {
-		binary = filepath.Join(os.Getenv("ProgramFiles"), "LibreOffice", "program", "soffice.com")
+	if runtime.GOOS == "windows" {
+		cand := filepath.Join(os.Getenv("ProgramFiles"), "LibreOffice", "program", "soffice.com")
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
 	}
+	return ""
+}
+
+func (r LibreOfficeRenderer) RenderPDF(ctx context.Context, path, output string) (PDFArtifact, error) {
+	binary := r.resolveBinary()
 	if binary == "" {
 		return PDFArtifact{}, fmt.Errorf("local LibreOffice engine unavailable")
 	}

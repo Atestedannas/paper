@@ -40,12 +40,22 @@ func collectWorkflowFinalPDF(ctx context.Context, path string, result *workflow.
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
+	var prevLayoutAudit *renderverify.LayoutAuditReport
+	if result.VerifyResult.RenderResult != nil {
+		prevLayoutAudit = result.VerifyResult.RenderResult.LayoutAudit
+	}
 	rendered, renderErr := renderverify.Check(ctx, path, renderverify.Options{
 		Enabled: true, Strict: true, OutputDir: dir,
 		Renderer:              renderverify.LibreOfficeRenderer{Binary: renderer},
 		TextExtractor:         renderverify.PythonPDFTextExtractor{Binary: python},
 		PDFPreflightInspector: pdfpreflight.BinaryInspector{Python: python},
 	})
+	if rendered.LayoutAudit == nil && prevLayoutAudit != nil {
+		rendered.LayoutAudit = prevLayoutAudit
+		if !prevLayoutAudit.Passed {
+			rendered.Passed = false
+		}
+	}
 	result.VerifyResult.RenderResult = &rendered
 	after, hashErr := pdfpreflight.FileSHA256(path)
 	if hashErr != nil {

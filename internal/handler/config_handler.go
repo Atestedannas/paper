@@ -2,6 +2,8 @@ package handler
 
 import (
 	"net/http"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/paper-format-checker/backend/internal/database"
@@ -179,6 +181,7 @@ func (h *ConfigHandler) GetPaperCheckConfig(c *gin.Context) {
 // contactFieldMap 前端字段名 -> 数据库 key 映射
 var contactFieldMap = map[string]string{
 	"name":           "contact_name",
+	"avatar":         "contact_avatar",
 	"email_support":  "contact_email_support",
 	"email_business": "contact_email_business",
 	"wechat_qrcode":  "contact_wechat_qrcode",
@@ -208,6 +211,7 @@ func (h *ConfigHandler) GetContactInfo(c *gin.Context) {
 
 	response := gin.H{
 		"name":           getStringValue(configMap, "contact_name", ""),
+		"avatar":         getStringValue(configMap, "contact_avatar", ""),
 		"email_support":  getStringValue(configMap, "contact_email_support", ""),
 		"email_business": getStringValue(configMap, "contact_email_business", ""),
 		"wechat_qrcode":  getStringValue(configMap, "contact_wechat_qrcode", ""),
@@ -224,6 +228,7 @@ func (h *ConfigHandler) GetContactInfo(c *gin.Context) {
 func (h *ConfigHandler) UpdateContactInfo(c *gin.Context) {
 	var req struct {
 		Name          string `json:"name"`
+		Avatar        string `json:"avatar"`
 		EmailSupport  string `json:"email_support"`
 		EmailBusiness string `json:"email_business"`
 		WechatQrcode  string `json:"wechat_qrcode"`
@@ -237,9 +242,38 @@ func (h *ConfigHandler) UpdateContactInfo(c *gin.Context) {
 		return
 	}
 
+	req.Name = strings.TrimSpace(req.Name)
+	req.Avatar = strings.TrimSpace(req.Avatar)
+	req.EmailSupport = strings.TrimSpace(req.EmailSupport)
+	req.EmailBusiness = strings.TrimSpace(req.EmailBusiness)
+	req.WechatQrcode = strings.TrimSpace(req.WechatQrcode)
+	req.Phone = strings.TrimSpace(req.Phone)
+	req.Address = strings.TrimSpace(req.Address)
+	req.WorkHours = strings.TrimSpace(req.WorkHours)
+	req.Remarks = strings.TrimSpace(req.Remarks)
+
+	nameLen := utf8.RuneCountInString(req.Name)
+	if nameLen < 2 || nameLen > 50 {
+		utils.ErrorResponse(c, http.StatusBadRequest, "客服名称需为 2-50 个字符", "")
+		return
+	}
+	if req.Phone != "" && !utils.IsValidContactPhone(req.Phone) {
+		utils.ErrorResponse(c, http.StatusBadRequest, "客服电话格式不正确", "")
+		return
+	}
+	if req.EmailBusiness != "" && !utils.IsValidEmail(req.EmailBusiness) {
+		utils.ErrorResponse(c, http.StatusBadRequest, "商务邮箱格式不正确", "")
+		return
+	}
+	if req.EmailSupport != "" && !utils.IsValidEmail(req.EmailSupport) {
+		utils.ErrorResponse(c, http.StatusBadRequest, "客服邮箱格式不正确", "")
+		return
+	}
+
 	// 将前端字段逐一 upsert 到 system_settings 表
 	updates := map[string]string{
 		"contact_name":           req.Name,
+		"contact_avatar":         req.Avatar,
 		"contact_email_support":  req.EmailSupport,
 		"contact_email_business": req.EmailBusiness,
 		"contact_wechat_qrcode":  req.WechatQrcode,

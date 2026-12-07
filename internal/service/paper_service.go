@@ -1132,16 +1132,170 @@ func (s PaperService) UploadPaper(userID uuid.UUID, title, description string, f
 	return paper, nil
 }
 
-// GetPapersByUserID 鑾峰彇鐢ㄦ埛鐨勮鏂囧垪琛?
+// PaperHistoryStats 论文历史页统计概览
+type PaperHistoryStats struct {
+	Total      int64 `json:"total"`
+	Completed  int64 `json:"completed"`
+	Processing int64 `json:"processing"`
+	Failed     int64 `json:"failed"`
+}
+
+// PaperHistoryItem 论文历史列表项（兼容原有 model.Paper 字段并附带 v2 任务摘要）
+type PaperHistoryItem struct {
+	model.Paper
+	LatestJobStatus string `json:"latest_job_status,omitempty"`
+	LatestJobStage  string `json:"latest_job_stage,omitempty"`
+	ModifiedCount   *int   `json:"modified_count,omitempty"`
+	RuleCount       *int   `json:"rule_count,omitempty"`
+	TemplateName    string `json:"template_name,omitempty"`
+}
+
+// ClassifyPaperHistoryStatus 将论文状态归类为 completed / processing / failed，供历史统计使用。
+func ClassifyPaperHistoryStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "checked", "corrected", "verified_pass", "manual_review":
+		return "completed"
+	case "failed", "error":
+		return "failed"
+	default:
+		return "processing"
+	}
+}
+
+func normalizePaperPagination(page, pageSize int) (int, int) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 10
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	return page, pageSize
+}
+
+// GetPapersByUserID 获取用户的论文列表
 func (s PaperService) GetPapersByUserID(userID uuid.UUID, page, pageSize int) ([]model.Paper, int64, error) {
-	var papers []model.Paper
+	page, pageSize = normalizePaperPagination(page, pageSize)
+	papers := make([]model.Paper, 0)
 	var total int64
 
 	offset := (page - 1) * pageSize
-	database.DB.Where("user_id = ?", userID).Count(&total)
-	database.DB.Where("user_id = ?", userID).Offset(offset).Limit(pageSize).Find(&papers)
+	baseQuery := database.DB.Model(&model.Paper{}).Where("user_id = ?", userID)
+	if err := baseQuery.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	if err := database.DB.Model(&model.Paper{}).
+		Where("user_id = ?", userID).
+		Preload("CheckResults").
+		Preload("SelectedTemplate").
+		Order("created_at DESC").
+		Offset(offset).Limit(pageSize).
+		Find(&papers).Error; err != nil {
+		return nil, 0, err
+	}
 
 	return papers, total, nil
+}
+
+// GetPaperHistoryByUserID 获取用户的论文历史（含真实统计与最新 v2 工作流任务摘要）
+func (s PaperService) GetPaperHistoryByUserID(userID uuid.UUID, page, pageSize int, queryText string) ([]PaperHistoryItem, int64, PaperHistoryStats, error) {
+	page, pageSize = normalizePaperPagination(page, pageSize)
+	var stats PaperHistoryStats
+
+	// 先统计当前用户全部未删除论文的状态分布，避免分页或搜索导致顶部总览失真
+	type statusCountRow struct {
+		Status string
+		Count  int64
+	}
+	var statusRows []statusCountRow
+	if err := database.DB.Model(&model.Paper{}).
+		Select("status, COUNT(*) AS count").
+		Where("user_id = ?", userID).
+		Group("status").
+		Scan(&statusRows).Error; err != nil {
+		return nil, 0, stats, err
+	}
+	for _, row := range statusRows {
+		stats.Total += row.Count
+		switch ClassifyPaperHistoryStatus(row.Status) {
+		case "completed":
+			stats.Completed += row.Count
+		case "failed":
+			stats.Failed += row.Count
+		default:
+			stats.Processing += row.Count
+		}
+	}
+
+	dbQuery := database.DB.Model(&model.Paper{}).Where("user_id = ?", userID)
+	if trimmed := strings.TrimSpace(queryText); trimmed != "" {
+		like := "%" + strings.ToLower(trimmed) + "%"
+		dbQuery = dbQuery.Where("LOWER(title) LIKE ? OR LOWER(file_name) LIKE ?", like, like)
+	}
+
+	var total int64
+	if err := dbQuery.Count(&total).Error; err != nil {
+		return nil, 0, stats, err
+	}
+
+	papers := make([]model.Paper, 0)
+	offset := (page - 1) * pageSize
+	if err := dbQuery.
+		Preload("CheckResults").
+		Preload("SelectedTemplate").
+		Order("created_at DESC").
+		Offset(offset).Limit(pageSize).
+		Find(&papers).Error; err != nil {
+		return nil, 0, stats, err
+	}
+
+	// 批量关联 v2 任务，补齐修改数、规则数及模板名
+	jobMap := make(map[uuid.UUID]model.PaperWorkflowJob)
+	jobIDs := make([]uuid.UUID, 0, len(papers))
+	for _, paper := range papers {
+		if paper.LatestJobID != nil && *paper.LatestJobID != uuid.Nil {
+			jobIDs = append(jobIDs, *paper.LatestJobID)
+		}
+	}
+	if len(jobIDs) > 0 && database.DB.Migrator().HasTable(&model.PaperWorkflowJob{}) {
+		var jobs []model.PaperWorkflowJob
+		if err := database.DB.Preload("CompiledTemplate").Where("id IN ?", jobIDs).Find(&jobs).Error; err == nil {
+			for _, job := range jobs {
+				jobMap[job.ID] = job
+			}
+		}
+	}
+
+	items := make([]PaperHistoryItem, 0, len(papers))
+	for _, paper := range papers {
+		item := PaperHistoryItem{Paper: paper}
+		if paper.SelectedTemplate != nil && strings.TrimSpace(paper.SelectedTemplate.Name) != "" {
+			item.TemplateName = strings.TrimSpace(paper.SelectedTemplate.Name)
+		}
+		if paper.LatestJobID != nil {
+			if job, ok := jobMap[*paper.LatestJobID]; ok {
+				item.LatestJobStatus = job.Status
+				item.LatestJobStage = job.Stage
+				if item.TemplateName == "" && strings.TrimSpace(job.CompiledTemplate.TemplateName) != "" {
+					item.TemplateName = strings.TrimSpace(job.CompiledTemplate.TemplateName)
+				}
+				if raw := strings.TrimSpace(job.ResultSummaryJSON); raw != "" && raw != "{}" {
+					var summary WorkflowJobSummary
+					if err := json.Unmarshal([]byte(raw), &summary); err == nil {
+						changes := summary.TotalChanges
+						rules := summary.RulesChecked
+						item.ModifiedCount = &changes
+						item.RuleCount = &rules
+					}
+				}
+			}
+		}
+		items = append(items, item)
+	}
+
+	return items, total, stats, nil
 }
 
 // GetPaperByID 鏍规嵁ID鑾峰彇璁烘枃

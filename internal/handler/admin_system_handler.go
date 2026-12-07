@@ -169,37 +169,50 @@ func (h *AdminSystemHandler) TestPaymentProviderSettings(c *gin.Context) {
 	utils.SuccessResponse(c, "测试成功", result)
 }
 
-// UploadImage 上传图片（支持 WebP 格式和自动压缩）
+// UploadImage 上传图片（支持 WebP/GIF 格式并在压缩失败时回退原图）
 func (h *AdminSystemHandler) UploadImage(c *gin.Context) {
 	file, err := c.FormFile("file")
+	if err != nil {
+		file, err = c.FormFile("image")
+	}
 	if err != nil {
 		utils.ErrorResponse(c, http.StatusBadRequest, "请选择要上传的文件", err.Error())
 		return
 	}
 
-	// 验证文件类型
+	// 验证文件类型（兼容带参数或缺失 MIME 的客户端上传，结合扩展名双重兜底）
 	allowedTypes := map[string]bool{
 		"image/jpeg": true,
+		"image/jpg":  true,
 		"image/png":  true,
 		"image/gif":  true,
-		"image/webp": true, // 新增 WebP 支持
+		"image/webp": true,
 	}
-	contentType := file.Header.Get("Content-Type")
-	if !allowedTypes[contentType] {
+	contentType := strings.ToLower(strings.TrimSpace(strings.Split(file.Header.Get("Content-Type"), ";")[0]))
+	ext := strings.ToLower(filepath.Ext(file.Filename))
+	allowedExts := map[string]bool{
+		".jpg":  true,
+		".jpeg": true,
+		".png":  true,
+		".gif":  true,
+		".webp": true,
+	}
+	if !allowedExts[ext] {
+		utils.ErrorResponse(c, http.StatusBadRequest, "只支持 JPG/PNG/GIF/WebP 格式的图片", "")
+		return
+	}
+	if contentType != "" && contentType != "application/octet-stream" && !allowedTypes[contentType] {
 		utils.ErrorResponse(c, http.StatusBadRequest, "只支持 JPG/PNG/GIF/WebP 格式的图片", "")
 		return
 	}
 
 	// 验证文件大小 (5MB)
-	if file.Size > 5*1024*1024 {
-		utils.ErrorResponse(c, http.StatusBadRequest, "图片大小不能超过 5MB", "")
+	if file.Size <= 0 {
+		utils.ErrorResponse(c, http.StatusBadRequest, "上传的图片文件为空", "")
 		return
 	}
-
-	// 获取文件扩展名
-	ext := strings.ToLower(filepath.Ext(file.Filename))
-	if ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".gif" && ext != ".webp" {
-		utils.ErrorResponse(c, http.StatusBadRequest, "只支持 JPG/PNG/GIF/WebP 格式", "")
+	if file.Size > 5*1024*1024 {
+		utils.ErrorResponse(c, http.StatusBadRequest, "图片大小不能超过 5MB", "")
 		return
 	}
 
@@ -211,43 +224,52 @@ func (h *AdminSystemHandler) UploadImage(c *gin.Context) {
 	}
 
 	// 临时保存原始文件
-	tempPath := filepath.Join(uploadDir, fmt.Sprintf("temp_%s", uuid.New().String()))
+	tempPath := filepath.Join(uploadDir, fmt.Sprintf("temp_%s%s", uuid.New().String(), ext))
 	if err := c.SaveUploadedFile(file, tempPath); err != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "保存文件失败", err.Error())
 		return
 	}
 	defer os.Remove(tempPath) // 清理临时文件
 
-	// 压缩和转换图片
-	compressedData, newExt, err := utils.CompressImage(tempPath, utils.DefaultImageQuality)
-	if err != nil {
-		// 如果压缩失败，使用原始文件
-		utils.CompressImage(tempPath, utils.ImageQuality{
-			MaxWidth:    0,
-			MaxHeight:   0,
-			Quality:     100,
-			MaxSizeKB:   0,
-			ConvertWebP: false,
-		})
+	// 压缩和转换图片；动图 GIF 或 WebP 等不支持压缩的格式直接保留原文件字节与原扩展名
+	var compressedData []byte
+	newExt := ext
+	if ext != ".gif" && ext != ".webp" {
+		if data, outExt, compressErr := utils.CompressImage(tempPath, utils.DefaultImageQuality); compressErr == nil && len(data) > 0 && outExt != "" {
+			compressedData = data
+			newExt = outExt
+		}
+	}
+	if len(compressedData) == 0 {
+		rawBytes, readErr := os.ReadFile(tempPath)
+		if readErr != nil || len(rawBytes) == 0 {
+			utils.ErrorResponse(c, http.StatusInternalServerError, "读取上传图片失败", "")
+			return
+		}
+		compressedData = rawBytes
+		newExt = ext
 	}
 
-	// 生成唯一的文件名（使用新的扩展名）
+	// 生成唯一的文件名（确保带合法扩展名）
 	uniqueName := fmt.Sprintf("%s_%d%s", uuid.New().String(), time.Now().UnixNano(), newExt)
 	filePath := filepath.Join(uploadDir, uniqueName)
 
-	// 保存压缩后的文件
+	// 保存图片文件
 	if err := os.WriteFile(filePath, compressedData, 0644); err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "保存压缩文件失败", err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "保存图片文件失败", err.Error())
 		return
 	}
 
-	// 计算压缩比例
+	// 计算压缩比例（避免除零）
 	originalSizeKB := float64(file.Size) / 1024
 	compressedSizeKB := float64(len(compressedData)) / 1024
-	compressionRatio := (1 - compressedSizeKB/originalSizeKB) * 100
+	compressionRatio := 0.0
+	if originalSizeKB > 0 {
+		compressionRatio = (1 - compressedSizeKB/originalSizeKB) * 100
+	}
 
-	// 返回文件的访问 URL（使用相对路径，兼容代理/不同端口）
-	relativePath := fmt.Sprintf("/uploads/images/%s", uniqueName)
+	// 返回走 /api/v1 代理前缀的相对路径，确保线上 Nginx 仅反代 /api 时图片也能直接访问
+	relativePath := fmt.Sprintf("/api/v1/uploads/images/%s", uniqueName)
 
 	utils.SuccessResponse(c, "上传成功", gin.H{
 		"url":               relativePath,

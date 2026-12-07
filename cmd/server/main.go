@@ -114,6 +114,9 @@ func main() {
 	// ACL handlers
 	aclHandler := handler.NewACLHandler()
 
+	// 静态文件访问：同时暴露 /uploads 与 /api/v1/uploads，确保仅反代 /api 的生产环境也能加载头像与二维码图片
+	router.Static("/uploads", "./uploads")
+
 	// API routes - keep original route structure, add v1 version support
 	api := router.Group("/api")
 	{
@@ -400,6 +403,7 @@ func main() {
 	apiV1 := router.Group("/api/v1")
 	{
 		// Public routes (no authentication)
+		apiV1.Static("/uploads", "./uploads")
 		apiV1.GET("/config/public/paper-check", configHandler.GetPaperCheckConfigPublic) // Publicly get paper format check config
 		apiV1.GET("/config/public/contact", configHandler.GetContactInfo)                // Publicly get contact info
 		apiV1.GET("/config/public/billing", billingHandler.GetServiceConfig)
@@ -675,6 +679,12 @@ func main() {
 			// Contact method management
 			admin.GET("/support/contact", configHandler.GetContactInfo)    // Get contact info
 			admin.PUT("/support/contact", configHandler.UpdateContactInfo) // Update contact info
+
+			// Contact messages management (admin RBAC)
+			admin.GET("/contact/messages", contactHandler.GetContactMessages)
+			admin.GET("/contact/messages/:id", contactHandler.GetContactMessageByID)
+			admin.PUT("/contact/messages/:id", contactHandler.UpdateContactMessage)
+			admin.DELETE("/contact/messages/:id", contactHandler.DeleteContactMessage)
 
 			// Payment strategy configuration
 			admin.GET("/settings/payment-config", adminSystemHandler.GetPaymentConfig)

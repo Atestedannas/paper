@@ -303,6 +303,29 @@ func InitRBACData() {
 		DB.Model(&promoMenu).Updates(menuValues)
 	}
 
+	// 同步「在线留言」管理菜单（与 promoMenu 保持幂等 upsert，避免非超级管理员看不到菜单）
+	contactMsgMenu := model.Menu{}
+	contactMsgValues := map[string]interface{}{
+		"title": "在线留言", "icon": "ChatDotRound", "path": "/admin/contact-messages",
+		"component": "admin/ContactMessagesView.vue", "sort_order": 102,
+		"menu_type": "menu", "permission": "support:manage", "visible": true,
+		"meta": datatypes.JSON([]byte(`{"title":"在线留言","icon":"ChatDotRound"}`)),
+	}
+	if err := DB.Where("name = ?", "contact-messages").First(&contactMsgMenu).Error; err != nil {
+		contactMsgMenu = model.Menu{
+			ID: uuid.New(), Name: "contact-messages", Title: "在线留言", Icon: "ChatDotRound",
+			Path: "/admin/contact-messages", Component: "admin/ContactMessagesView.vue",
+			SortOrder: 102, MenuType: "menu", Permission: "support:manage", Visible: true,
+			Meta: datatypes.JSON([]byte(`{"title":"在线留言","icon":"ChatDotRound"}`)),
+		}
+		if err := DB.Create(&contactMsgMenu).Error; err != nil {
+			log.Printf("创建在线留言菜单失败：%v", err)
+		}
+	}
+	if contactMsgMenu.ID != uuid.Nil {
+		DB.Model(&contactMsgMenu).Updates(contactMsgValues)
+	}
+
 	// 为超级管理员分配所有权限
 	superAdminRole := &model.Role{}
 	if err := DB.Where("code = ?", "super_admin").First(superAdminRole).Error; err == nil {

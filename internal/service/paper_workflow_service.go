@@ -1078,6 +1078,7 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	var numberedMathSplits []templateapply.NumberedMathSplit
 	var authorizedTextRewrites []repaircontract.AuthorizedTextRewrite
 	if applyInPlacePostStages && len(roleAssignments) > 0 {
+		beforeAlignAST, alignASTErr := paperast.Extract(outputPath)
 		dirtyCleaned, cleanErr := templateapply.CleanDirtyFormatting(ctx, outputPath, profile, roleAssignments)
 		if cleanErr != nil {
 			return nil, fmt.Errorf("clean manual leading indent spaces: %w", cleanErr)
@@ -1098,6 +1099,11 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 				})
 			}
 			fileprocessor.FormatLogPrintf(ctx, "按模板规范对齐标题/题注编号及正文交叉引用：实际对齐=%d", len(alignedRewrites))
+		}
+		if (dirtyCleaned > 0 || len(alignedRewrites) > 0) && alignASTErr == nil {
+			if afterAlignAST, afterErr := paperast.Extract(outputPath); afterErr == nil {
+				roleAssignments = syncRoleAssignmentsAcrossInPlaceTextRewrite(beforeAlignAST, afterAlignAST, roleAssignments)
+			}
 		}
 		roleAssignments, numberedMathSplits, err = repairWorkflowNumberedMath(ctx, outputPath, roleAssignments)
 		if err != nil {
@@ -1120,6 +1126,7 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		}
 		fileprocessor.FormatLogPrintf(ctx, "stable-node FormatPlan 幂等复检：通过；再次应用修改=0")
 
+		beforePolishAST, polishASTErr := paperast.Extract(outputPath)
 		if polishRewrites, polishErr := templateapply.PolishInPlaceParagraphsPreservingCount(ctx, outputPath, profile); polishErr != nil {
 			return nil, fmt.Errorf("polish in-place structure preserving count: %w", polishErr)
 		} else if len(polishRewrites) > 0 {
@@ -1131,6 +1138,12 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 				})
 			}
 			fileprocessor.FormatLogPrintf(ctx, "就地结构微调（封面分节/校徽画布居中/标题题注表面微调）：实际修改=%d", len(polishRewrites))
+			if polishASTErr == nil {
+				if afterPolishAST, afterErr := paperast.Extract(outputPath); afterErr == nil {
+					roleAssignments = syncRoleAssignmentsAcrossInPlaceTextRewrite(beforePolishAST, afterPolishAST, roleAssignments)
+					roleFormatPlan = templateapply.BuildRoleFormatPlan(profile, roleAssignments)
+				}
+			}
 		}
 
 		tableChanges, tableErr := templateapply.ApplyTableFormatting(ctx, outputPath, profile)
@@ -1577,6 +1590,13 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 			result.VerifyResult.Passed = false
 			result.Status = workflow.StatusManualReview
 			result.VerifyResult.ComplianceStatus = "review_required"
+		}
+	}
+	if gateRepaired, gateErr := runOnlineRenderLayoutGate(ctx, outputPath, profile, roleAssignments, &result); gateErr != nil {
+		return nil, fmt.Errorf("online render layout gate: %w", gateErr)
+	} else if gateRepaired {
+		if postGateAST, astErr := paperast.Extract(outputPath); astErr == nil {
+			writtenAST = postGateAST
 		}
 	}
 	// No document mutations are allowed beyond this point. Bind all final
@@ -3171,4 +3191,53 @@ func prepareRoleEvidenceDOCX(sourcePath string) (string, error) {
 		return "", fmt.Errorf("source DOCX is not a regular file")
 	}
 	return sourcePath, nil
+}
+
+// syncRoleAssignmentsAcrossInPlaceTextRewrite 在保持段落总数不变的原地文本改写（如清洗伪缩进、编号/交叉引用改写）前后，
+// 通过同位段落映射同步刷新无 w14:paraId 段落的新 NodeID/Text/ContextKey，防止后续 FormatPlan 因文本哈希变化而漏刷格式。
+func syncRoleAssignmentsAcrossInPlaceTextRewrite(beforeAST, afterAST paperast.Snapshot, assignments []roleclassify.Assignment) []roleclassify.Assignment {
+	if len(assignments) == 0 {
+		return assignments
+	}
+	collectParas := func(nodes []paperast.Node) []paperast.Node {
+		var paras []paperast.Node
+		for _, n := range nodes {
+			if n.NodeType == "paragraph" && (n.SourcePart == "" || n.SourcePart == "word/document.xml") {
+				paras = append(paras, n)
+			}
+		}
+		return paras
+	}
+	beforeParas := collectParas(beforeAST.Nodes)
+	afterParas := collectParas(afterAST.Nodes)
+	if len(beforeParas) == 0 || len(beforeParas) != len(afterParas) {
+		return assignments
+	}
+
+	afterCtxKeys := paperast.ParagraphContextKeys(afterAST.Nodes)
+	byOldNodeID := make(map[string]paperast.Node, len(beforeParas))
+	byOldIndex := make(map[int]paperast.Node, len(beforeParas))
+	for i := range beforeParas {
+		afterNode := afterParas[i]
+		byOldNodeID[strings.ToUpper(beforeParas[i].NodeID)] = afterNode
+		byOldIndex[beforeParas[i].Index] = afterNode
+	}
+
+	updated := append([]roleclassify.Assignment(nil), assignments...)
+	for i := range updated {
+		nextNode, ok := byOldNodeID[strings.ToUpper(updated[i].NodeID)]
+		if !ok && updated[i].Index >= 0 {
+			nextNode, ok = byOldIndex[updated[i].Index]
+		}
+		if !ok {
+			continue
+		}
+		updated[i].NodeID = nextNode.NodeID
+		updated[i].Text = nextNode.Text
+		updated[i].Index = nextNode.Index
+		if ck, hasCK := afterCtxKeys[nextNode.Index]; hasCK {
+			updated[i].ContextKey = ck
+		}
+	}
+	return updated
 }

@@ -537,6 +537,9 @@ func inferExemplarHostRole(hostText string, inTable, inTOC, inRefs, inThanks, in
 		return ""
 	}
 	if inTable {
+		if looksLikeCoverInfoTableCell(trimmed) {
+			return "cover_field"
+		}
 		return "table_body"
 	}
 	compact := strings.Join(strings.Fields(trimmed), "")
@@ -659,33 +662,61 @@ func collectOuterParagraphRawXMLs(documentXML string) []outerParagraphSpan {
 
 // ExtractCalloutRoleBindings 在指定范本范围内提取所有浮动批注框并绑定到其指向的宿主角色。
 func ExtractCalloutRoleBindings(documentXML string, scope *TemplateScope, targetSample string) []CalloutRoleBinding {
+	return ExtractCalloutAndCommentRoleBindings(documentXML, "", scope, targetSample)
+}
+
+// ExtractCalloutAndCommentRoleBindings 在指定范本范围内统一提取浮动标注气泡（DrawingML/VML）与 Word 审阅批注（comments.xml），
+// 并经多主语拆分与宿主推断绑定到语义角色，供规则应用与双源交叉校验共用。
+func ExtractCalloutAndCommentRoleBindings(documentXML, commentsXML string, scope *TemplateScope, targetSample string) []CalloutRoleBinding {
 	rawParas := collectOuterParagraphRawXMLs(documentXML)
 	if len(rawParas) == 0 {
 		return nil
 	}
 	startIdx, endIdx := resolveSampleParagraphBoundsWithGuide(rawParas, scope, targetSample)
 
+	var commentsByID map[string]string
+	var commentRefPat *regexp.Regexp
+	seenCommentIDs := map[string]bool{}
+	if strings.TrimSpace(commentsXML) != "" {
+		commentsByID = extractWordCommentsTextByID(commentsXML)
+		commentRefPat = regexp.MustCompile(`<w:commentReference\b[^>]*\bw:id="([^"]+)"`)
+	}
+
 	obs := make([]calloutParaObservation, 0, endIdx-startIdx)
-	var inTOC, inRefs, inThanks, inAbsCN, inAbsEN bool
+	commentTexts := map[string]bool{}
+	var inTOC, inRefs, inThanks, inAbsCN, inAbsEN, enteredPostCover bool
 
 	for i := startIdx; i < endIdx && i < len(rawParas); i++ {
 		host, callouts := ExtractParagraphHostAndCallouts(rawParas[i].raw)
+		if len(commentsByID) > 0 {
+			for _, m := range commentRefPat.FindAllStringSubmatch(rawParas[i].raw, -1) {
+				cid := m[1]
+				if seenCommentIDs[cid] {
+					continue
+				}
+				seenCommentIDs[cid] = true
+				if ctxt := strings.TrimSpace(commentsByID[cid]); ctxt != "" {
+					callouts = append(callouts, ctxt)
+					commentTexts[ctxt] = true
+				}
+			}
+		}
 		if !rawParas[i].inTable {
 			compact := strings.Join(strings.Fields(host), "")
 			lower := strings.ToLower(compact)
 			switch {
 			case compact == "摘要" || compact == "中文摘要":
-				inAbsCN, inAbsEN, inTOC, inRefs, inThanks = true, false, false, false, false
+				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, enteredPostCover = true, false, false, false, false, true
 			case lower == "abstract":
-				inAbsCN, inAbsEN, inTOC, inRefs, inThanks = false, true, false, false, false
+				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, enteredPostCover = false, true, false, false, false, true
 			case compact == "目录" || compact == "目次":
-				inAbsCN, inAbsEN, inTOC, inRefs, inThanks = false, false, true, false, false
+				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, enteredPostCover = false, false, true, false, false, true
 			case compact == "参考文献":
-				inAbsCN, inAbsEN, inTOC, inRefs, inThanks = false, false, false, true, false
+				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, enteredPostCover = false, false, false, true, false, true
 			case compact == "致谢" || compact == "谢辞":
-				inAbsCN, inAbsEN, inTOC, inRefs, inThanks = false, false, false, false, true
+				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, enteredPostCover = false, false, false, false, true, true
 			case inferExemplarHeadingLevel(host) == 1 && !strings.Contains(host, "……"):
-				inAbsCN, inAbsEN, inTOC, inRefs, inThanks = false, false, false, false, false
+				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, enteredPostCover = false, false, false, false, false, true
 			}
 			role := inferExemplarHostRole(host, false, inTOC, inRefs, inThanks, inAbsCN, inAbsEN)
 			if strings.HasPrefix(compact, "关键词") || strings.HasPrefix(lower, "keywords") {
@@ -699,7 +730,10 @@ func ExtractCalloutRoleBindings(documentXML string, scope *TemplateScope, target
 				inTable:  false,
 			})
 		} else {
-			role := inferExemplarHostRole(host, true, inTOC, inRefs, inThanks, inAbsCN, inAbsEN)
+			role := "cover_field"
+			if enteredPostCover {
+				role = inferExemplarHostRole(host, true, inTOC, inRefs, inThanks, inAbsCN, inAbsEN)
+			}
 			obs = append(obs, calloutParaObservation{
 				idx:      i,
 				host:     host,
@@ -716,7 +750,8 @@ func ExtractCalloutRoleBindings(documentXML string, scope *TemplateScope, target
 			continue
 		}
 		for _, c := range item.callouts {
-			if !IsInstructionCalloutText(c) {
+			parsedWhole := ParseCalloutFormatRule(c)
+			if !IsInstructionCalloutText(c) && !(commentTexts[c] && hasAnyParsedCalloutRule(parsedWhole)) {
 				continue
 			}
 			clauses := SplitMultiSubjectCalloutClauses(c)
@@ -724,6 +759,9 @@ func ExtractCalloutRoleBindings(documentXML string, scope *TemplateScope, target
 				usedExplicitSubject := false
 				for _, cl := range clauses {
 					if cl.TargetRole == "" {
+						continue
+					}
+					if commentTexts[c] && !hasAnyParsedCalloutRule(cl.Parsed) {
 						continue
 					}
 					usedExplicitSubject = true
@@ -740,7 +778,7 @@ func ExtractCalloutRoleBindings(documentXML string, scope *TemplateScope, target
 					continue
 				}
 			}
-			parsed := ParseCalloutFormatRule(c)
+			parsed := parsedWhole
 			role := item.role
 			hostText := item.host
 			if role == "" {
@@ -767,6 +805,15 @@ func ExtractCalloutRoleBindings(documentXML string, scope *TemplateScope, target
 		}
 	}
 	return bindings
+}
+
+func hasAnyParsedCalloutRule(r CalloutParsedRule) bool {
+	return r.FontEastAsia != "" || r.FontASCII != "" || r.FontSizeHalfPt != "" || r.BoldSet ||
+		r.Alignment != "" || r.FirstLineChars != "" || r.LeftChars != "" || r.HangingChars != "" ||
+		r.RightIndentStepChars != "" || (r.Line != "" && r.LineRule != "") ||
+		r.BeforeLines != "" || r.AfterLines != "" || r.BlankLineHint ||
+		r.TwoCharCenterTitleSpace || r.HeadingNumberSpaceOne ||
+		r.FigureCaptionPosition != "" || r.TableCaptionPosition != ""
 }
 
 var annotationClauseMarkerPattern = regexp.MustCompile(`(?:[“"]?(?:正标题|副标题|摘要内容|“?摘要[：:]?”?|关键词内容|“?关键词[：:]?”?|英文摘要内容|“?Abstract[：:]?”?|“?Key\s*words[：:]?”?|“?目录”二字|目录内容|一级标题|二级标题|三级标题|四级标题|图题|表头及内容|表格内容|注释标题|参考文献标题|参考文献内容|文献顶格|致谢标题|致谢内容|附录标题|附录内容|页眉|页脚|选题题目|封面)[：:]?)`)

@@ -281,8 +281,9 @@ func migrateDatabase() error {
 		// 下载授权幂等凭证（同一 job 只扣一次）
 		&model.DownloadGrant{},
 
-		// 系统设置
+		// 系统设置与客服留言
 		&model.SystemSetting{},
+		&model.ContactMessage{},
 
 		// RBAC 权限管理模型
 		&model.Role{},
