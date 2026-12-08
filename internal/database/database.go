@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/paper-format-checker/backend/internal/config"
 	"github.com/paper-format-checker/backend/internal/model"
@@ -39,6 +40,13 @@ func InitDatabase(config *config.Config) error {
 	})
 	if err != nil {
 		return fmt.Errorf("failed to connect to database: %w", err)
+	}
+	if sqlDB, sqlErr := DB.DB(); sqlErr == nil {
+		// 合理配置连接池，避免高并发后台列表请求频繁建连/断连
+		sqlDB.SetMaxIdleConns(10)
+		sqlDB.SetMaxOpenConns(30)
+		sqlDB.SetConnMaxLifetime(30 * time.Minute)
+		sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	}
 	if err := RepairLegacyFormatTemplateConstraints(DB); err != nil {
 		log.Printf("Warning: failed to repair legacy format template constraints: %v", err)
@@ -142,6 +150,11 @@ func PerformMigration() error {
 	// 8. 确保 CMS 帖子相关表存在
 	if err := DB.AutoMigrate(&model.CmsPost{}, &model.CmsReply{}); err != nil {
 		log.Printf("WARNING: CMS 帖子表迁移失败: %v", err)
+	}
+
+	// 9. 确保后台列表与鉴权黑名单性能索引存在（兼容首次建库顺序）
+	if err := EnsureAdminListPerformanceIndexes(DB); err != nil {
+		log.Printf("WARNING: 后台性能索引创建失败: %v", err)
 	}
 
 	log.Println("数据库迁移和初始化完成")

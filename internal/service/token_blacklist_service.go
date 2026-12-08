@@ -96,6 +96,36 @@ func (s *TokenBlacklistService) AreUserAccessTokensRevoked(userID uuid.UUID, iss
 	return err == nil && !issuedAt.After(entry.RevokedAt)
 }
 
+// IsAccessTokenRevoked 使用单次查询同时校验：
+// 1) 当前访问令牌是否在黑名单中（兼容明文或 SHA256 哈希记录）
+// 2) 用户是否被整账号全局吊销且令牌签发时间不晚于吊销时间
+func (s *TokenBlacklistService) IsAccessTokenRevoked(token string, userID uuid.UUID, issuedAt time.Time) bool {
+	if s == nil || s.db == nil {
+		return false
+	}
+	userScopeHash := tokenHash("user:" + userID.String())
+	tokenDigest := tokenHash(token)
+
+	var entries []model.TokenBlacklist
+	if err := s.db.Select("token, token_type, revoked_at").
+		Where("token IN ? AND expires_at > ?", []string{tokenDigest, token, userScopeHash}, time.Now()).
+		Find(&entries).Error; err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.TokenType == model.TokenTypeAccessAll && entry.Token == userScopeHash {
+			if !issuedAt.After(entry.RevokedAt) {
+				return true
+			}
+			continue
+		}
+		if entry.Token == tokenDigest || entry.Token == token {
+			return true
+		}
+	}
+	return false
+}
+
 func tokenHash(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])

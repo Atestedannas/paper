@@ -16,6 +16,7 @@ import (
 	"github.com/paper-format-checker/backend/internal/model"
 	"github.com/paper-format-checker/backend/internal/service"
 	"github.com/paper-format-checker/backend/internal/utils"
+	"gorm.io/gorm"
 )
 
 // AdminTemplateHandler 后台模板管理处理器
@@ -40,12 +41,21 @@ func (h *AdminTemplateHandler) GetTemplates(c *gin.Context) {
 	// 解析查询参数
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
 	universityID := c.Query("university_id")
 	source := c.Query("source")
 	isActiveStr := c.Query("is_active")
 
-	// 构建查询条件
-	query := database.DB.Model(&model.FormatTemplate{}).Preload("University")
+	// 构建查询条件：列表页排除超大 format_rules JSONB 列，并裁剪 University 关联字段
+	query := database.DB.Model(&model.FormatTemplate{})
 
 	if universityID != "" {
 		if uid, err := strconv.ParseInt(universityID, 10, 64); err == nil {
@@ -65,17 +75,25 @@ func (h *AdminTemplateHandler) GetTemplates(c *gin.Context) {
 
 	// 获取总数
 	var total int64
-	query.Count(&total)
+	if err := query.Count(&total).Error; err != nil {
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取模板总数失败", err.Error())
+		return
+	}
 
-	// 分页查询
+	// 分页查询（仅查列表所需字段，避免读取 TOAST 中的 format_rules）
 	var templates []model.FormatTemplate
 	offset := (page - 1) * pageSize
-	if err := query.Offset(offset).Limit(pageSize).Order("created_at DESC").Find(&templates).Error; err != nil {
+	if err := query.
+		Select("id, template_id, name, university_id, document_type, subject, source, version, is_public, is_active, description, created_at, updated_at").
+		Preload("University", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, name")
+		}).
+		Offset(offset).Limit(pageSize).Order("created_at DESC").Find(&templates).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "获取模板列表失败", err.Error())
 		return
 	}
 
-	// 兼容前端的 items 读取习惯
+	// 只返回轻量 items，去掉包含完整 format_rules 的冗余 templates 数组
 	items := make([]gin.H, 0, len(templates))
 	for _, t := range templates {
 		universityName := ""
@@ -103,7 +121,6 @@ func (h *AdminTemplateHandler) GetTemplates(c *gin.Context) {
 
 	utils.Success(c, gin.H{
 		"items":     items,
-		"templates": templates,
 		"total":     total,
 		"page":      page,
 		"page_size": pageSize,

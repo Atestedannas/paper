@@ -237,28 +237,45 @@ func (s *orderService) GetOrdersByUserID(userID uuid.UUID, page, pageSize int) (
 	return orders, total, nil
 }
 
-// GetAllOrders 管理员获取所有订单列表
+// GetAllOrders 管理员获取所有订单列表（裁剪关联大字段）
 func (s *orderService) GetAllOrders(page, pageSize int, statusFilter string) ([]model.Order, int64, error) {
-	var orders []model.Order
-	var total int64
-
-	// 计算偏移量
-	offset := (page - 1) * pageSize
-
-	query := database.DB.Model(&model.Order{}).Preload("User").Preload("MemberLevel").Preload("PaymentRecord")
-
-	// 如果有状态过滤条件
-	if statusFilter != "" {
-		query = query.Where("order_status = ? OR payment_status = ?", statusFilter, statusFilter)
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 10
+	}
+	if pageSize > 100 {
+		pageSize = 100
 	}
 
-	// 获取总记录数
-	if err := query.Count(&total).Error; err != nil {
+	orders := make([]model.Order, 0)
+	var total int64
+
+	offset := (page - 1) * pageSize
+
+	baseQuery := database.DB.Model(&model.Order{})
+	if statusFilter != "" {
+		baseQuery = baseQuery.Where("order_status = ? OR payment_status = ?", statusFilter, statusFilter)
+	}
+
+	// 获取总记录数（Count 时不带 Preload）
+	if err := baseQuery.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	// 获取分页数据
-	if err := query.Order("created_at DESC, id DESC").
+	// 获取分页数据，关联表仅查列表展示需要的轻量字段
+	if err := baseQuery.
+		Preload("User", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, username, email, full_name")
+		}).
+		Preload("MemberLevel", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, level_name, price, duration_days")
+		}).
+		Preload("PaymentRecord", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, order_id, transaction_id, payment_amount, payment_method, payment_status, payment_time, created_at")
+		}).
+		Order("created_at DESC, id DESC").
 		Offset(offset).Limit(pageSize).
 		Find(&orders).Error; err != nil {
 		return nil, 0, err

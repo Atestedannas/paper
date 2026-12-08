@@ -10,6 +10,7 @@ import (
 	"github.com/paper-format-checker/backend/internal/database"
 	"github.com/paper-format-checker/backend/internal/model"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 )
 
 // UserService 用户服务接口
@@ -264,9 +265,19 @@ func (s *userService) ChangePassword(userID uuid.UUID, oldPassword, newPassword 
 	return database.DB.Save(user).Error
 }
 
-// GetAllUsers 获取所有用户，支持分页
+// GetAllUsers 获取所有用户，支持分页（裁剪列表字段，移除不必要的 DirectPermissions 预加载）
 func (s *userService) GetAllUsers(page, pageSize int) ([]model.User, int64, error) {
-	var users []model.User
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+
+	users := make([]model.User, 0)
 	var total int64
 
 	// 计算偏移量
@@ -277,10 +288,13 @@ func (s *userService) GetAllUsers(page, pageSize int) ([]model.User, int64, erro
 		return nil, 0, err
 	}
 
-	// 获取分页数据，并预加载角色和权限信息
-	if err := database.DB.Where("status != ?", "deleted").
-		Preload("Roles").
-		Preload("DirectPermissions").
+	// 获取分页数据，仅预加载轻量角色信息
+	if err := database.DB.
+		Select("id, username, email, full_name, avatar, status, role, free_checks, is_free_user, created_at, updated_at").
+		Where("status != ?", "deleted").
+		Preload("Roles", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, name, code")
+		}).
 		Offset(offset).Limit(pageSize).Order("created_at DESC").Find(&users).Error; err != nil {
 		return nil, 0, err
 	}

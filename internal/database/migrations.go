@@ -89,6 +89,8 @@ func RunMigrations() error {
 		&Migration20261019V2PaperWriteback{},
 		// 下载授权幂等表：同一 job 只扣一次
 		&Migration20261019DownloadGrants{},
+		// 后台列表与黑名单性能索引
+		&Migration20261208AdminListPerformanceIndexes{},
 	}
 
 	// 按顺序执行迁移。单个迁移失败不阻止后续，也不阻断启动：

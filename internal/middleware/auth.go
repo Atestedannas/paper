@@ -120,13 +120,7 @@ func AuthMiddleware(config *config.Config, db *gorm.DB) gin.HandlerFunc {
 
 		tokenString := parts[1]
 
-		// 检查令牌是否在黑名单中
-		if tokenBlacklistService.IsTokenBlacklisted(tokenString) {
-			abortUnauthorized(c, "登录已失效，请重新登录")
-			return
-		}
-
-		// 解析JWT令牌
+		// 先解析 JWT 签名与有效期，再做单次黑名单/整用户吊销合并查询
 		claims := &JWTClaims{}
 		token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
 			// 验证签名算法
@@ -146,7 +140,7 @@ func AuthMiddleware(config *config.Config, db *gorm.DB) gin.HandlerFunc {
 			abortUnauthorized(c, "登录已过期，请重新登录")
 			return
 		}
-		if claims.IssuedAt == nil || tokenBlacklistService.AreUserAccessTokensRevoked(claims.UserID, claims.IssuedAt.Time) {
+		if claims.IssuedAt == nil || tokenBlacklistService.IsAccessTokenRevoked(tokenString, claims.UserID, claims.IssuedAt.Time) {
 			abortUnauthorized(c, "登录已失效，请重新登录")
 			return
 		}

@@ -83,14 +83,19 @@ func (h *AdminUniversityHandler) convertToFriendlyFormat(formatRules map[string]
 	return adminConvertFormatRulesToChineseFriendly(formatRules)
 }
 
-// 以下是管理员高校管理接口的占位实现
-// GetUniversities 获取高校列表
+// GetUniversities 获取高校列表（列表仅返回轻量字段；完整格式规则和预览链接在点击编辑时由 GetUniversity 按需加载）
 func (h *AdminUniversityHandler) GetUniversities(c *gin.Context) {
-	q := c.Query("q")
+	q := strings.TrimSpace(c.Query("q"))
+	subject := strings.TrimSpace(c.Query("subject"))
 
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "10"))
-
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 10
+	}
 	if pageSize > 100 {
 		pageSize = 100
 	}
@@ -101,25 +106,31 @@ func (h *AdminUniversityHandler) GetUniversities(c *gin.Context) {
 	db := database.DB.Model(&model.University{})
 
 	if q != "" {
-		db = db.Where("name LIKE ? OR abbr LIKE ?", "%"+q+"%", "%"+q+"%")
+		like := "%" + q + "%"
+		db = db.Where("name LIKE ? OR abbr LIKE ?", like, like)
+	}
+	if subject != "" {
+		db = db.Where("EXISTS (SELECT 1 FROM format_templates ft WHERE ft.university_id = universities.id AND ft.subject = ?)", subject)
 	}
 
-	db.Count(&total)
+	if err := db.Count(&total).Error; err != nil {
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取高校总数失败", err.Error())
+		return
+	}
 
 	offset := (page - 1) * pageSize
+	// Preload 仅查轻量元数据，彻底排除 format_rules 大 JSONB，且不在列表循环做 os.Stat
 	result := db.Preload("Templates", func(tx *gorm.DB) *gorm.DB {
-		return tx.Order("is_active DESC, created_at DESC")
+		return tx.Select("id, university_id, name, document_type, subject, is_active, created_at").
+			Order("is_active DESC, created_at DESC")
 	}).Offset(offset).Limit(pageSize).Order("created_at DESC").Find(&universities)
 	if result.Error != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "获取高校列表失败", result.Error.Error())
 		return
 	}
 
-	// 填充虚拟字段
 	for i := range universities {
 		if len(universities[i].Templates) > 0 {
-			// 取最新的模板（假设最后一个或按Version排序，这里简单取第一个）
-			// 实际应该找IsActive=true的
 			var activeTemplate *model.FormatTemplate
 			for j := range universities[i].Templates {
 				if universities[i].Templates[j].IsActive {
@@ -130,10 +141,13 @@ func (h *AdminUniversityHandler) GetUniversities(c *gin.Context) {
 			if activeTemplate == nil {
 				activeTemplate = &universities[i].Templates[0]
 			}
-
-			populateUniversityTemplate(&universities[i], activeTemplate)
-			populateUniversityTemplateURLs(&universities[i])
+			universities[i].DocumentType = activeTemplate.DocumentType
+			universities[i].Subject = activeTemplate.Subject
+			idCopy := activeTemplate.ID
+			universities[i].ActiveTemplateID = &idCopy
 		}
+		// 列表不透传 templates 数组与 format_requirements 大 JSON，避免响应体膨胀
+		universities[i].Templates = nil
 	}
 
 	utils.SuccessResponse(c, "获取成功", gin.H{
@@ -154,12 +168,14 @@ func (h *AdminUniversityHandler) GetUniversity(c *gin.Context) {
 	}
 
 	var university model.University
-	if err := database.DB.Preload("Templates").First(&university, "id = ?", id).Error; err != nil {
+	if err := database.DB.Preload("Templates", func(tx *gorm.DB) *gorm.DB {
+		return tx.Order("is_active DESC, created_at DESC")
+	}).First(&university, "id = ?", id).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "高校不存在", err.Error())
 		return
 	}
 
-	// 填充虚拟字段
+	// 填充虚拟字段与预览链接
 	if len(university.Templates) > 0 {
 		var activeTemplate *model.FormatTemplate
 		for j := range university.Templates {
@@ -173,6 +189,7 @@ func (h *AdminUniversityHandler) GetUniversity(c *gin.Context) {
 		}
 
 		populateUniversityTemplate(&university, activeTemplate)
+		populateUniversityTemplateURLs(&university)
 	}
 
 	utils.SuccessResponse(c, "获取成功", university)

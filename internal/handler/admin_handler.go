@@ -255,9 +255,15 @@ func (h *AdminHandler) GetPapers(c *gin.Context) {
 		return
 	}
 	offset := (page - 1) * pageSize
+	// 列表页裁剪 papers.parsed_info / auto_detected_templates 及关联模板 format_rules 大 JSONB
 	if err := query.
-		Preload("User").
-		Preload("SelectedTemplate").
+		Select("papers.id, papers.user_id, papers.title, papers.description, papers.file_path, papers.file_name, papers.file_size, papers.file_type, papers.selected_template_id, papers.corrected_file_path, papers.latest_job_id, papers.status, papers.deleted_at, papers.created_at, papers.updated_at").
+		Preload("User", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, username, email, full_name")
+		}).
+		Preload("SelectedTemplate", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, name, university_id, document_type, subject")
+		}).
 		Offset(offset).Limit(pageSize).Order("papers.created_at DESC, papers.id DESC").Find(&papers).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "获取论文列表失败", err.Error())
 		return
