@@ -73,8 +73,15 @@ func (h *AdminHandler) GetDashboard(c *gin.Context) {
 	var recentUserList []model.User
 	database.DB.Order("created_at DESC").Limit(5).Find(&recentUserList)
 
+	// 仪表盘只需展示论文列表概要，排除 parsed_info/auto_detected_templates 等大 JSONB 字段，
+	// 否则每条论文可达数 MB，导致响应体膨胀、外网传输数十秒。
 	var recentPapers []model.Paper
-	database.DB.Preload("User").Order("created_at DESC").Limit(5).Find(&recentPapers)
+	database.DB.
+		Select("papers.id, papers.user_id, papers.title, papers.description, papers.file_path, papers.file_name, papers.file_size, papers.file_type, papers.selected_template_id, papers.corrected_file_path, papers.latest_job_id, papers.status, papers.deleted_at, papers.created_at, papers.updated_at").
+		Preload("User", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, username, email, full_name")
+		}).
+		Order("papers.created_at DESC").Limit(5).Find(&recentPapers)
 
 	var usersIncrease, papersIncrease float64
 	if lastMonthNewUsers > 0 {
