@@ -721,6 +721,12 @@ func (h *PaperHandler) GetPaper(c *gin.Context) {
 	// 获取论文详情
 	paper, err := h.paperService.GetPaperByID(userID.(uuid.UUID), paperID)
 	if err != nil {
+		// 论文不存在或不属于当前用户（user_id 过滤后 First 返回 ErrRecordNotFound），
+		// 应返回 404 而非 500，避免前端把正常的权限隔离当作服务端故障。
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			utils.NotFound(c, "论文不存在")
+			return
+		}
 		utils.InternalServerError(c, err.Error())
 		return
 	}
