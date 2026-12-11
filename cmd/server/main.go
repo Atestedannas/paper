@@ -96,6 +96,7 @@ func main() {
 	configHandler := handler.NewConfigHandler()
 	billingHandler := handler.NewBillingHandler()
 	paperWorkflowHandler := handler.NewPaperWorkflowHandler(service.NewPaperWorkflowService(database.DB))
+	paperWorkflowHandler.SetPaymentConfig(cfg)
 	dataPermissionHandler := handler.NewDataPermissionHandler()
 	permissionPackageHandler := handler.NewPermissionPackageHandler()
 
@@ -126,9 +127,10 @@ func main() {
 		api.GET("/config/public/billing", billingHandler.GetServiceConfig)             // Publicly get billing config
 		api.GET("/config/public/billing/check", billingHandler.CheckServicePricing)    // Publicly check service pricing
 
-		// 支付异步通知（支付宝/微信回调不能走 JWT）
+		// 支付异步通知（支付宝/微信回调不能走 JWT）与渠道状态
 		api.POST("/payment/wechat/callback", paymentHandler.HandleWechatCallback)
 		api.POST("/payment/alipay/callback", paymentHandler.HandleAlipayCallback)
+		api.GET("/payment/channels", paymentHandler.GetEnabledChannels)
 
 		api.PUT("/order/:id/status", middleware.AuthMiddleware(cfg, database.DB), orderHandler.UpdateOrderStatus)
 		// Authentication routes
@@ -198,6 +200,7 @@ func main() {
 			order.GET("/:id", orderHandler.GetOrderByID)
 			order.GET("", orderHandler.GetOrdersByUserID)
 			order.PUT("/:id/cancel", orderHandler.CancelOrder)
+			order.POST("/:id/sync-payment", paymentHandler.SyncOrderPayment)
 			order.GET("/statistics", orderHandler.GetOrderStatistics)
 
 			// Payment callback routes (no authentication required)
@@ -411,6 +414,7 @@ func main() {
 
 		apiV1.POST("/payment/wechat/callback", paymentHandler.HandleWechatCallback)
 		apiV1.POST("/payment/alipay/callback", paymentHandler.HandleAlipayCallback)
+		apiV1.GET("/payment/channels", paymentHandler.GetEnabledChannels)
 		apiV1.POST("/promo-codes/redeem", middleware.AuthMiddleware(cfg, database.DB), promoCodeHandler.Redeem)
 
 		// Authentication routes
@@ -479,6 +483,7 @@ func main() {
 			order.GET("/:id", orderHandler.GetOrderByID)
 			order.GET("", orderHandler.GetOrdersByUserID)
 			order.PUT("/:id/cancel", orderHandler.CancelOrder)
+			order.POST("/:id/sync-payment", paymentHandler.SyncOrderPayment)
 			order.GET("/statistics", orderHandler.GetOrderStatistics)
 			order.PUT("/:id/status", orderHandler.UpdateOrderStatus)
 		}
@@ -693,6 +698,10 @@ func main() {
 			admin.GET("/settings/payment/:provider", adminSystemHandler.GetPaymentProviderSettings)
 			admin.PUT("/settings/payment/:provider", adminSystemHandler.UpdatePaymentProviderSettings)
 			admin.POST("/settings/payment/:provider/test", adminSystemHandler.TestPaymentProviderSettings)
+			// QQ email SMTP delivery configuration
+			admin.GET("/settings/email", adminSystemHandler.GetEmailSettings)
+			admin.PUT("/settings/email", adminSystemHandler.UpdateEmailSettings)
+			admin.POST("/settings/email/test", adminSystemHandler.TestEmailSettings)
 
 			// Image upload (admin)
 			admin.POST("/upload/image", adminSystemHandler.UploadImage)
@@ -841,7 +850,10 @@ func main() {
 		apiV2.GET("/jobs/:job_id/preview", paperWorkflowHandler.PreviewJob)
 		// 差异明细：分页返回，数据源是 job 的 rule_audit（v2 不写 check_results）
 		apiV2.GET("/jobs/:job_id/diff", paperWorkflowHandler.GetJobDiff)
-		// 下载：计费闸口（订单/卡密/免费额度/会员/管理员），幂等不重复扣
+		// 下载状态查询、统一解锁、邮箱附件投递与下载：30 分钟防断网有效期内不重复扣费
+		apiV2.GET("/jobs/:job_id/download-status", paperWorkflowHandler.GetDownloadStatus)
+		apiV2.POST("/jobs/:job_id/unlock", paperWorkflowHandler.UnlockDownload)
+		apiV2.POST("/jobs/:job_id/send-email", paperWorkflowHandler.SendJobEmail)
 		apiV2.GET("/jobs/:job_id/download", paperWorkflowHandler.DownloadJob)
 		apiV2.PATCH("/jobs/:job_id/confirm", paperWorkflowHandler.ConfirmJob)
 	}
@@ -863,6 +875,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go service.StartOrderExpirationTask(ctx, time.Minute)
+	service.StartFileCleanupWorker(ctx, service.DefaultPaperCleanupDirs(), service.PaperFileRetentionDuration(), time.Hour)
 
 	server := &http.Server{Addr: serverAddr, Handler: router}
 	go func() {

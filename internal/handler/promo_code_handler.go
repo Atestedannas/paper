@@ -54,8 +54,9 @@ func (h *PromoCodeHandler) Generate(c *gin.Context) {
 	adminID, _ := uid.(uuid.UUID)
 	var req struct {
 		CampaignName string     `json:"campaign_name" binding:"required"`
-		Quantity     int        `json:"quantity" binding:"required,min=1,max=500"`
-		ServiceType  string     `json:"service_type" binding:"required"`
+		CustomCode   string     `json:"custom_code"`
+		Quantity     int        `json:"quantity" binding:"min=0,max=500"`
+		ServiceType  string     `json:"service_type"`
 		MaxUses      int        `json:"max_uses" binding:"required,min=1"`
 		PerUserLimit int        `json:"per_user_limit" binding:"required,min=1"`
 		ExpiresAt    *time.Time `json:"expires_at"`
@@ -64,8 +65,14 @@ func (h *PromoCodeHandler) Generate(c *gin.Context) {
 		utils.BadRequest(c, err.Error())
 		return
 	}
+	if req.Quantity <= 0 {
+		req.Quantity = 1
+	}
+	if strings.TrimSpace(req.ServiceType) == "" {
+		req.ServiceType = "paper_download"
+	}
 	codes, plain, err := h.service.Generate(c.Request.Context(), adminID, service.GeneratePromoCodesInput{
-		CampaignName: req.CampaignName, Quantity: req.Quantity, ServiceType: req.ServiceType,
+		CampaignName: req.CampaignName, CustomCode: req.CustomCode, Quantity: req.Quantity, ServiceType: req.ServiceType,
 		MaxUses: req.MaxUses, PerUserLimit: req.PerUserLimit, ExpiresAt: req.ExpiresAt,
 	})
 	if err != nil {

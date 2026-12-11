@@ -62,13 +62,17 @@ func (h *AdminSystemHandler) GetSecuritySettings(c *gin.Context) {
 // UpdatePaymentConfig 更新支付策略
 func (h *AdminSystemHandler) UpdatePaymentConfig(c *gin.Context) {
 	var req struct {
-		IsCheckFree   *bool    `json:"is_check_free"`
-		FormatCheck   *float64 `json:"format_check"`
-		FormatFix     *float64 `json:"format_fix"`
-		PaymentConfig *struct {
-			IsCheckFree *bool    `json:"is_check_free"`
-			FormatCheck *float64 `json:"format_check"`
-			FormatFix   *float64 `json:"format_fix"`
+		IsCheckFree       *bool    `json:"is_check_free"`
+		PaperDownload     *float64 `json:"paper_download"`
+		FreeDownloadLimit *int     `json:"free_download_limit"`
+		FormatCheck       *float64 `json:"format_check"`
+		FormatFix         *float64 `json:"format_fix"`
+		PaymentConfig     *struct {
+			IsCheckFree       *bool    `json:"is_check_free"`
+			PaperDownload     *float64 `json:"paper_download"`
+			FreeDownloadLimit *int     `json:"free_download_limit"`
+			FormatCheck       *float64 `json:"format_check"`
+			FormatFix         *float64 `json:"format_fix"`
 		} `json:"payment_config"`
 	}
 
@@ -78,20 +82,25 @@ func (h *AdminSystemHandler) UpdatePaymentConfig(c *gin.Context) {
 	}
 
 	var isCheckFree *bool
-	var formatCheck, formatFix *float64
+	var paperDownload, formatCheck, formatFix *float64
+	var freeDownloadLimit *int
 
 	if req.PaymentConfig != nil {
 		isCheckFree = req.PaymentConfig.IsCheckFree
+		paperDownload = req.PaymentConfig.PaperDownload
+		freeDownloadLimit = req.PaymentConfig.FreeDownloadLimit
 		formatCheck = req.PaymentConfig.FormatCheck
 		formatFix = req.PaymentConfig.FormatFix
 	} else {
 		isCheckFree = req.IsCheckFree
+		paperDownload = req.PaperDownload
+		freeDownloadLimit = req.FreeDownloadLimit
 		formatCheck = req.FormatCheck
 		formatFix = req.FormatFix
 	}
 
-	if err := h.settingService.UpdatePaymentConfig(isCheckFree, formatCheck, formatFix); err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "更新支付配置失败", err.Error())
+	if err := h.settingService.UpdateBillingConfig(isCheckFree, paperDownload, freeDownloadLimit, formatCheck, formatFix); err != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, "更新支付配置失败", err.Error())
 		return
 	}
 
@@ -148,7 +157,7 @@ func (h *AdminSystemHandler) UpdatePaymentProviderSettings(c *gin.Context) {
 	utils.SuccessResponse(c, "更新成功", nil)
 }
 
-// TestPaymentProviderSettings 测试支付配置
+// TestPaymentProviderSettings 真实校验支付渠道参数格式与必填完整性
 func (h *AdminSystemHandler) TestPaymentProviderSettings(c *gin.Context) {
 	provider := c.Param("provider")
 	if provider != "alipay" && provider != "wechat" {
@@ -156,17 +165,141 @@ func (h *AdminSystemHandler) TestPaymentProviderSettings(c *gin.Context) {
 		return
 	}
 
-	// 这里可以添加实际的连接测试逻辑
-	// 目前先返回模拟结果
-	// TODO: Implement actual connection test
-
-	result := gin.H{
-		"provider": provider,
-		"status":   "success",
-		"message":  "连接测试成功",
+	raw, enabled, exists, err := h.settingService.GetRawPaymentProviderSettings(provider)
+	if err != nil {
+		utils.ErrorResponse(c, http.StatusInternalServerError, "读取配置失败", err.Error())
+		return
 	}
 
-	utils.SuccessResponse(c, "测试成功", result)
+	checks := make([]gin.H, 0, 6)
+	allPassed := true
+	addCheck := func(name string, ok bool, detail string) {
+		if !ok {
+			allPassed = false
+		}
+		checks = append(checks, gin.H{"item": name, "passed": ok, "detail": detail})
+	}
+
+	addCheck("后台配置已保存", exists && raw != nil, func() string {
+		if exists {
+			return "已在数据库找到加密配置记录"
+		}
+		return "数据库暂无配置记录，当前可能依赖服务器环境变量"
+	}())
+	checks = append(checks, gin.H{
+		"item":   "渠道启用状态",
+		"passed": enabled,
+		"detail": func() string {
+			if enabled {
+				return "已开启"
+			}
+			return "未开启（前台收银台将隐藏该渠道）"
+		}(),
+	})
+
+	if provider == "alipay" && raw != nil {
+		appID, _ := raw["app_id"].(string)
+		privKey, _ := raw["private_key"].(string)
+		pubKey, _ := raw["alipay_public_key"].(string)
+		notifyURL, _ := raw["notify_url"].(string)
+
+		addCheck("App ID", strings.TrimSpace(appID) != "", strings.TrimSpace(appID))
+		if _, err := service.ParseRSAPrivateKeyFlexible(privKey); err != nil {
+			addCheck("应用私钥 RSA 解析", false, err.Error())
+		} else {
+			addCheck("应用私钥 RSA 解析", true, "私钥格式合法")
+		}
+		if _, err := service.ParseRSAPublicKeyFlexible(pubKey); err != nil {
+			addCheck("支付宝公钥解析", false, err.Error())
+		} else {
+			addCheck("支付宝公钥解析", true, "公钥格式合法")
+		}
+		urlOK := strings.HasPrefix(notifyURL, "https://") || strings.HasPrefix(notifyURL, "http://")
+		addCheck("异步通知地址", urlOK, notifyURL)
+	} else if provider == "wechat" && raw != nil {
+		appID, _ := raw["app_id"].(string)
+		mchID, _ := raw["mch_id"].(string)
+		serialNo, _ := raw["serial_no"].(string)
+		privKey, _ := raw["private_key"].(string)
+		apiV3Key, _ := raw["api_v3_key"].(string)
+		pubKey, _ := raw["platform_public_key"].(string)
+		notifyURL, _ := raw["notify_url"].(string)
+
+		addCheck("应用 AppID", strings.TrimSpace(appID) != "", strings.TrimSpace(appID))
+		addCheck("商户号 MchID", strings.TrimSpace(mchID) != "", strings.TrimSpace(mchID))
+		addCheck("商户证书序列号", strings.TrimSpace(serialNo) != "", strings.TrimSpace(serialNo))
+		if _, err := service.ParseRSAPrivateKeyFlexible(privKey); err != nil {
+			addCheck("商户 API 私钥解析", false, err.Error())
+		} else {
+			addCheck("商户 API 私钥解析", true, "apiclient_key 格式合法")
+		}
+		v3Len := len(strings.TrimSpace(apiV3Key))
+		addCheck("APIv3 密钥长度 (32位)", v3Len == 32, fmt.Sprintf("当前长度 %d", v3Len))
+		if strings.TrimSpace(pubKey) != "" {
+			if _, err := service.ParseRSAPublicKeyFlexible(pubKey); err != nil {
+				addCheck("微信支付公钥/平台证书", false, err.Error())
+			} else {
+				addCheck("微信支付公钥/平台证书", true, "公钥格式合法")
+			}
+		} else {
+			checks = append(checks, gin.H{"item": "微信支付公钥/平台证书", "passed": false, "detail": "未填写，将跳过回调验签（建议补全）"})
+		}
+		urlOK := strings.HasPrefix(notifyURL, "https://") || strings.HasPrefix(notifyURL, "http://")
+		addCheck("异步通知地址", urlOK, notifyURL)
+	}
+
+	statusStr := "success"
+	msgStr := "参数格式校验通过"
+	if !allPassed {
+		statusStr = "warning"
+		msgStr = "部分配置待完善，请查看检查明细"
+	}
+
+	utils.SuccessResponse(c, "校验完成", gin.H{
+		"provider": provider,
+		"enabled":  enabled,
+		"status":   statusStr,
+		"message":  msgStr,
+		"checks":   checks,
+	})
+}
+
+// GetEmailSettings 获取 QQ 邮箱 SMTP 配置（授权码脱敏）
+func (h *AdminSystemHandler) GetEmailSettings(c *gin.Context) {
+	settings, err := h.settingService.GetEmailSettings()
+	if err != nil {
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取邮箱配置失败", err.Error())
+		return
+	}
+	utils.SuccessResponse(c, "获取成功", settings)
+}
+
+// UpdateEmailSettings 保存 QQ 邮箱 SMTP 配置
+func (h *AdminSystemHandler) UpdateEmailSettings(c *gin.Context) {
+	var settings map[string]interface{}
+	if err := c.ShouldBindJSON(&settings); err != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, "请求参数错误", err.Error())
+		return
+	}
+	if err := h.settingService.UpdateEmailSettings(settings); err != nil {
+		utils.ErrorResponse(c, http.StatusInternalServerError, "保存邮箱配置失败", err.Error())
+		return
+	}
+	utils.SuccessResponse(c, "邮箱配置已保存", nil)
+}
+
+// TestEmailSettings 发送测试邮件验证 QQ 邮箱 SMTP 连通性
+func (h *AdminSystemHandler) TestEmailSettings(c *gin.Context) {
+	var req struct {
+		TestEmail string `json:"test_email"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	emailSvc := service.NewEmailService()
+	if err := emailSvc.SendTestEmail(c.Request.Context(), req.TestEmail); err != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, err.Error(), "")
+		return
+	}
+	utils.SuccessResponse(c, "测试邮件已发送，请检查收件箱", nil)
 }
 
 // UploadImage 上传图片（支持 WebP/GIF 格式并在压缩失败时回退原图）

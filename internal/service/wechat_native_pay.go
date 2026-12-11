@@ -244,8 +244,12 @@ func (s *WechatNativeService) GenerateQRCodeURL(codeURL string) string {
 }
 
 func (s *WechatNativeService) GenerateQRCodeImageURL(codeURL string, width int) string {
-	if width == 0 {
+	if width <= 0 {
 		width = 256
+	}
+	dataURL, err := GenerateQRCodeDataURL(codeURL, width)
+	if err == nil && dataURL != "" {
+		return dataURL
 	}
 	encodedURL := url.QueryEscape(codeURL)
 	return fmt.Sprintf("https://api.qrserver.com/v1/create-qr-code/?size=%dx%d&data=%s", width, width, encodedURL)

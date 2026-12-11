@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/paper-format-checker/backend/internal/config"
 	"github.com/paper-format-checker/backend/internal/core/formatcheck"
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
 	"github.com/paper-format-checker/backend/internal/database"
@@ -33,6 +35,8 @@ type PaperWorkflowHandler struct {
 	downloadRoot string
 	promoCodes   *service.PromoCodeService
 	guard        *service.DownloadAccessGuard
+	emailSvc     *service.EmailService
+	paymentCfg   *config.Config
 }
 
 func NewPaperWorkflowHandler(svc service.PaperWorkflowService) *PaperWorkflowHandler {
@@ -45,7 +49,26 @@ func NewPaperWorkflowHandlerWithDownloadRoot(svc service.PaperWorkflowService, r
 		downloadRoot: root,
 		promoCodes:   service.NewPromoCodeService(database.DB),
 		guard:        service.NewDownloadAccessGuard(database.DB),
+		emailSvc:     service.NewEmailService(),
 	}
+}
+
+// SetPaymentConfig 注入启动配置以便支付渠道状态感知环境变量兜底。
+func (h *PaperWorkflowHandler) SetPaymentConfig(cfg *config.Config) {
+	if h != nil {
+		h.paymentCfg = cfg
+	}
+}
+
+func (h *PaperWorkflowHandler) emailService() *service.EmailService {
+	if h.emailSvc == nil {
+		h.emailSvc = service.NewEmailService()
+	}
+	return h.emailSvc
+}
+
+func (h *PaperWorkflowHandler) enabledChannels() map[string]bool {
+	return service.NewPaymentService(h.paymentCfg).GetEnabledPaymentChannels()
 }
 
 // accessGuard 惰性初始化：测试里可能构造没有 database.DB 的 handler。
@@ -521,22 +544,57 @@ func (h *PaperWorkflowHandler) DownloadJob(c *gin.Context) {
 	}
 
 	// 计费闸口：订单 / 卡密 / 免费额度 / 会员 / 管理员。
-	// 同一个 job 只扣一次——重复下载命中已有授权直接放行。
-	//
-	// 没有数据库连接时（仅单元测试会出现）无法判定授权，此时放行并告警：
-	// 生产环境 database.DB 一定已初始化，这条分支不可达。
+	// 同一个 job 在 30 分钟防断网有效期内不重复扣费，过期或重新上传需重新获取授权。
 	if database.DB == nil {
 		log.Printf("[WORKFLOW_DOWNLOAD] database unavailable; billing check skipped job=%s", c.Param("job_id"))
 		c.FileAttachment(safePath, filepath.Base(safePath))
 		return
 	}
-	access, err := h.accessGuard().Authorize(c.Request.Context(), job.ID, userID)
-	if err != nil {
-		log.Printf("[WORKFLOW_DOWNLOAD] access check failed job=%s err=%v", c.Param("job_id"), err)
-		utils.ErrorResponse(c, http.StatusInternalServerError, "download access check failed", err.Error())
-		return
+
+	var access service.DownloadAccessResult
+	if rawPromoCode := strings.TrimSpace(c.Query("promo_code")); rawPromoCode != "" {
+		access, err = h.accessGuard().UnlockWithPromoCode(c.Request.Context(), job.ID, userID, rawPromoCode)
+		if err != nil {
+			statusCode := http.StatusBadRequest
+			if !errors.Is(err, service.ErrPromoCodeInvalid) && !errors.Is(err, service.ErrPromoCodeLimit) {
+				statusCode = http.StatusInternalServerError
+			}
+			utils.ErrorResponse(c, statusCode, err.Error(), "")
+			return
+		}
+	} else if rawGrantID := strings.TrimSpace(c.Query("promo_grant_id")); rawGrantID != "" {
+		grantID, parseErr := uuid.Parse(rawGrantID)
+		if parseErr != nil {
+			utils.ErrorResponse(c, http.StatusBadRequest, service.ErrPromoGrantInvalid.Error(), "")
+			return
+		}
+		access, err = h.accessGuard().AuthorizeWithPromoGrant(c.Request.Context(), job.ID, userID, grantID)
+		if err != nil {
+			if errors.Is(err, service.ErrPromoGrantInvalid) {
+				utils.ErrorResponse(c, http.StatusBadRequest, err.Error(), "")
+				return
+			}
+			utils.ErrorResponse(c, http.StatusInternalServerError, "download access check failed", err.Error())
+			return
+		}
+	} else {
+		access, err = h.accessGuard().Authorize(c.Request.Context(), job.ID, userID)
+		if err != nil {
+			log.Printf("[WORKFLOW_DOWNLOAD] access check failed job=%s err=%v", c.Param("job_id"), err)
+			utils.ErrorResponse(c, http.StatusInternalServerError, "download access check failed", err.Error())
+			return
+		}
 	}
+
 	if !access.Granted {
+		channels := h.enabledChannels()
+		accepts := []string{"promo_code", "free_quota"}
+		if channels["wechat"] {
+			accepts = append(accepts, "wechat")
+		}
+		if channels["alipay"] {
+			accepts = append(accepts, "alipay")
+		}
 		// 402 带上价格与可用方式，前端据此弹支付/卡密/免费额度入口。
 		c.JSON(http.StatusPaymentRequired, gin.H{
 			"code":           http.StatusPaymentRequired,
@@ -546,14 +604,299 @@ func (h *PaperWorkflowHandler) DownloadJob(c *gin.Context) {
 			"price":          access.Price,
 			"job_id":         job.ID.String(),
 			"free_remaining": h.freeChecksRemaining(userID),
-			"accepts":        []string{"promo_code", "wechat", "alipay", "free_quota"},
+			"channels":       channels,
+			"accepts":        accepts,
 		})
 		return
 	}
+	_ = h.accessGuard().RecordDownloadHit(c.Request.Context(), job.ID, userID)
 	log.Printf("[WORKFLOW_DOWNLOAD] access granted job=%s source=%s idempotent=%t", c.Param("job_id"), access.Source, access.Idempotent)
 
 	c.FileAttachment(safePath, filepath.Base(safePath))
 	log.Printf("[WORKFLOW_FLOW] download served job=%s path=%s", c.Param("job_id"), safePath)
+}
+
+// GetDownloadStatus GET /api/v2/jobs/:job_id/download-status
+// 只读查询该任务在 30 分钟窗口内是否已解锁、售价、用户剩余免费次数、可用支付渠道及邮箱投递能力。
+func (h *PaperWorkflowHandler) GetDownloadStatus(c *gin.Context) {
+	if h == nil || h.svc == nil {
+		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, "")
+		return
+	}
+	userID, ok := authenticatedUserID(c)
+	if !ok {
+		utils.ErrorResponse(c, http.StatusUnauthorized, "user not authenticated", "")
+		return
+	}
+
+	job, err := h.svc.GetJobForUser(c.Param("job_id"), userID)
+	if err != nil {
+		h.respondJobLookupError(c, err)
+		return
+	}
+	if job == nil || !jobDownloadReady(job) {
+		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, "")
+		return
+	}
+
+	_, fileExists := h.safeDownloadPath(job.DownloadPath)
+	channels := h.enabledChannels()
+	emailEnabled := h.emailService().IsEnabled()
+
+	var userEmail string
+	if database.DB != nil {
+		var user model.User
+		if err := database.DB.Select("email").First(&user, "id = ?", userID).Error; err == nil {
+			if !strings.HasSuffix(strings.ToLower(user.Email), "@example.com") {
+				userEmail = user.Email
+			}
+		}
+	}
+
+	if database.DB == nil {
+		utils.SuccessResponse(c, "获取成功", gin.H{
+			"unlocked":             true,
+			"file_expired":         !fileExists,
+			"is_free_service":      true,
+			"is_privileged":        false,
+			"free_quota_remaining": 0,
+			"price":                0,
+			"channels":             channels,
+			"email_enabled":        emailEnabled,
+			"default_email":        userEmail,
+		})
+		return
+	}
+
+	status, err := h.accessGuard().GetDownloadStatus(c.Request.Context(), job.ID, userID)
+	if err != nil {
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取下载状态失败", err.Error())
+		return
+	}
+
+	utils.SuccessResponse(c, "获取成功", gin.H{
+		"unlocked":             status.Unlocked,
+		"source":               status.Source,
+		"expires_at":           status.ExpiresAt,
+		"remaining_seconds":    status.RemainingSeconds,
+		"file_expired":         !fileExists,
+		"is_free_service":      status.IsFreeService,
+		"is_privileged":        status.IsPrivileged,
+		"free_quota_remaining": status.FreeQuotaRemaining,
+		"price":                status.Price,
+		"channels":             channels,
+		"email_enabled":        emailEnabled,
+		"default_email":        userEmail,
+	})
+}
+
+// UnlockDownload POST /api/v2/jobs/:job_id/unlock
+// 统一下载解锁入口：支持 free_quota / promo_code / order / direct（限免或特权），并支持同时发附件到 QQ 邮箱。
+func (h *PaperWorkflowHandler) UnlockDownload(c *gin.Context) {
+	if h == nil || h.svc == nil {
+		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, "")
+		return
+	}
+	userID, ok := authenticatedUserID(c)
+	if !ok {
+		utils.ErrorResponse(c, http.StatusUnauthorized, "user not authenticated", "")
+		return
+	}
+
+	var req struct {
+		Mode      string `json:"mode" binding:"required"`
+		PromoCode string `json:"promo_code"`
+		OrderID   string `json:"order_id"`
+		SendEmail bool   `json:"send_email"`
+		Email     string `json:"email"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, "请求参数不正确", err.Error())
+		return
+	}
+
+	job, err := h.svc.GetJobForUser(c.Param("job_id"), userID)
+	if err != nil {
+		h.respondJobLookupError(c, err)
+		return
+	}
+	if job == nil || !jobDownloadReady(job) {
+		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, "")
+		return
+	}
+	safePath, fileOK := h.safeDownloadPath(job.DownloadPath)
+	if !fileOK {
+		utils.ErrorResponse(c, http.StatusGone, "该修正稿文件已超过保存期限并被系统清理，请重新上传论文生成", "")
+		return
+	}
+
+	var recipientEmail string
+	if req.SendEmail {
+		if !h.emailService().IsEnabled() {
+			utils.ErrorResponse(c, http.StatusBadRequest, "系统尚未启用邮箱投递功能，请先直接下载", "")
+			return
+		}
+		recipientEmail, err = service.ValidateRecipientEmail(req.Email)
+		if err != nil {
+			utils.ErrorResponse(c, http.StatusBadRequest, err.Error(), "")
+			return
+		}
+	}
+
+	if database.DB == nil {
+		utils.SuccessResponse(c, "解锁成功", gin.H{
+			"unlocked": true,
+			"source":   model.DownloadSourceFreeService,
+		})
+		return
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	var access service.DownloadAccessResult
+	switch mode {
+	case "free_quota", "direct":
+		access, err = h.accessGuard().UnlockWithFreeQuota(c.Request.Context(), job.ID, userID)
+	case "promo_code":
+		access, err = h.accessGuard().UnlockWithPromoCode(c.Request.Context(), job.ID, userID, req.PromoCode)
+	case "order":
+		var orderUUID uuid.UUID
+		if strings.TrimSpace(req.OrderID) != "" {
+			orderUUID, err = uuid.Parse(strings.TrimSpace(req.OrderID))
+			if err != nil {
+				utils.ErrorResponse(c, http.StatusBadRequest, "无效的订单 ID", "")
+				return
+			}
+		}
+		access, err = h.accessGuard().UnlockWithOrder(c.Request.Context(), job.ID, userID, orderUUID)
+	default:
+		utils.ErrorResponse(c, http.StatusBadRequest, "不支持的解锁方式", mode)
+		return
+	}
+
+	if err != nil {
+		statusCode := http.StatusBadRequest
+		if !errors.Is(err, service.ErrPromoCodeInvalid) && !errors.Is(err, service.ErrPromoCodeLimit) &&
+			!strings.Contains(err.Error(), "订单") && !strings.Contains(err.Error(), "支付") {
+			statusCode = http.StatusInternalServerError
+		}
+		utils.ErrorResponse(c, statusCode, err.Error(), "")
+		return
+	}
+
+	if !access.Granted {
+		c.JSON(http.StatusPaymentRequired, gin.H{
+			"code":           http.StatusPaymentRequired,
+			"msg":            access.Reason,
+			"error":          "payment_required",
+			"price":          access.Price,
+			"free_remaining": h.freeChecksRemaining(userID),
+			"channels":       h.enabledChannels(),
+		})
+		return
+	}
+
+	emailQueued := false
+	emailMessage := ""
+	if req.SendEmail && recipientEmail != "" {
+		emailQueued = true
+		emailMessage = fmt.Sprintf("修正稿正在发送至 %s，请注意查收", recipientEmail)
+		paperTitle := h.lookupPaperTitle(job.PaperID)
+		targetJobID := job.ID.String()
+		emailSvc := h.emailService()
+		go func() {
+			sendCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			if sendErr := emailSvc.SendPaperAttachment(sendCtx, recipientEmail, paperTitle, safePath); sendErr != nil {
+				log.Printf("[WORKFLOW_EMAIL] async send failed job=%s to=%s err=%v", targetJobID, recipientEmail, sendErr)
+				return
+			}
+			log.Printf("[WORKFLOW_EMAIL] async send ok job=%s to=%s", targetJobID, recipientEmail)
+		}()
+	}
+
+	utils.SuccessResponse(c, "解锁成功", gin.H{
+		"unlocked":      true,
+		"source":        access.Source,
+		"expires_at":    access.ExpiresAt,
+		"idempotent":    access.Idempotent,
+		"email_queued":  emailQueued,
+		"email_message": emailMessage,
+	})
+}
+
+// SendJobEmail POST /api/v2/jobs/:job_id/send-email
+// 为已在 30 分钟窗口内解锁的任务补发修正稿附件到指定邮箱。
+func (h *PaperWorkflowHandler) SendJobEmail(c *gin.Context) {
+	if h == nil || h.svc == nil {
+		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, "")
+		return
+	}
+	userID, ok := authenticatedUserID(c)
+	if !ok {
+		utils.ErrorResponse(c, http.StatusUnauthorized, "user not authenticated", "")
+		return
+	}
+
+	var req struct {
+		Email string `json:"email" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, "请输入接收邮箱地址", err.Error())
+		return
+	}
+	recipient, err := service.ValidateRecipientEmail(req.Email)
+	if err != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, err.Error(), "")
+		return
+	}
+
+	job, err := h.svc.GetJobForUser(c.Param("job_id"), userID)
+	if err != nil {
+		h.respondJobLookupError(c, err)
+		return
+	}
+	if job == nil || !jobDownloadReady(job) {
+		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, "")
+		return
+	}
+	safePath, fileOK := h.safeDownloadPath(job.DownloadPath)
+	if !fileOK {
+		utils.ErrorResponse(c, http.StatusGone, "该修正稿文件已超过保存期限并被系统清理，请重新上传生成", "")
+		return
+	}
+
+	if database.DB != nil {
+		status, err := h.accessGuard().GetDownloadStatus(c.Request.Context(), job.ID, userID)
+		if err != nil {
+			utils.ErrorResponse(c, http.StatusInternalServerError, "校验下载授权失败", err.Error())
+			return
+		}
+		if !status.Unlocked {
+			utils.ErrorResponse(c, http.StatusPaymentRequired, "请先完成下载解锁后再发送到邮箱", "")
+			return
+		}
+	}
+
+	paperTitle := h.lookupPaperTitle(job.PaperID)
+	if err := h.emailService().SendPaperAttachment(c.Request.Context(), recipient, paperTitle, safePath); err != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, err.Error(), "")
+		return
+	}
+	utils.SuccessResponse(c, fmt.Sprintf("修正稿已成功发送至 %s", recipient), gin.H{"email": recipient})
+}
+
+func (h *PaperWorkflowHandler) lookupPaperTitle(paperID uuid.UUID) string {
+	if database.DB == nil || paperID == uuid.Nil {
+		return ""
+	}
+	var paper model.Paper
+	if err := database.DB.Select("title", "file_name").First(&paper, "id = ?", paperID).Error; err == nil {
+		if strings.TrimSpace(paper.Title) != "" {
+			return paper.Title
+		}
+		return strings.TrimSuffix(paper.FileName, filepath.Ext(paper.FileName))
+	}
+	return ""
 }
 
 // PreviewJob GET /api/v2/jobs/:job_id/preview?side=original|corrected

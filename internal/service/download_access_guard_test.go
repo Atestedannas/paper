@@ -47,8 +47,16 @@ func openGuardTestDB(t *testing.T) *gorm.DB {
 		)`,
 		`CREATE TABLE download_grants (
 			id text PRIMARY KEY, job_id text NOT NULL, user_id text NOT NULL,
-			paper_id text NOT NULL, source text NOT NULL, ref_id text, created_at datetime,
+			paper_id text NOT NULL, source text NOT NULL, ref_id text,
+			expires_at datetime, download_count integer DEFAULT 0, created_at datetime,
 			UNIQUE(job_id, user_id)
+		)`,
+		`CREATE TABLE promo_codes (
+			id text PRIMARY KEY, campaign_name text NOT NULL, code_hash text UNIQUE NOT NULL,
+			code_mask text NOT NULL, service_type text NOT NULL, max_uses integer NOT NULL,
+			used_count integer DEFAULT 0 NOT NULL, per_user_limit integer DEFAULT 1 NOT NULL,
+			expires_at datetime, is_active integer DEFAULT 1 NOT NULL, created_by text NOT NULL,
+			created_at datetime, updated_at datetime
 		)`,
 		`CREATE TABLE system_settings (
 			id integer PRIMARY KEY AUTOINCREMENT, key text UNIQUE, value text,

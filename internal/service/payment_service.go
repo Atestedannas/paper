@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -24,7 +25,10 @@ import (
 type PaymentService interface {
 	CreatePayment(orderID uuid.UUID, paymentMethod string, paymentType string, clientIP string) (*model.PaymentRecord, map[string]interface{}, error)
 	HandleWeChatCallback(data []byte) (map[string]interface{}, error)
+	HandleWeChatV3Callback(headers http.Header, data []byte) error
 	HandleAlipayCallback(data map[string]interface{}) error
+	GetEnabledPaymentChannels() map[string]bool
+	SyncOrderPaymentStatus(orderID, userID uuid.UUID) (*model.Order, error)
 	GetPaymentByID(id uuid.UUID) (*model.PaymentRecord, error)
 	GetPaymentByOrderID(orderID uuid.UUID) (*model.PaymentRecord, error)
 	GetPaymentByTransactionID(transactionID string) (*model.PaymentRecord, error)
@@ -37,6 +41,7 @@ type PaymentService interface {
 type paymentService struct {
 	config               *config.Config
 	wechatNativeService  *WechatNativeService
+	wechatV3Service      *WechatV3NativeService
 	alipayPagePayService *AlipayPagePayService
 }
 
@@ -45,6 +50,7 @@ func NewPaymentService(config *config.Config) PaymentService {
 	return &paymentService{
 		config:               config,
 		wechatNativeService:  NewWechatNativeService(config),
+		wechatV3Service:      NewWechatV3NativeService(config),
 		alipayPagePayService: NewAlipayPagePayService(config),
 	}
 }
@@ -126,6 +132,9 @@ func (s *paymentService) CreatePayment(orderID uuid.UUID, paymentMethod string, 
 func (s *paymentService) closePendingProviderOrder(paymentMethod, orderNo string) error {
 	switch paymentMethod {
 	case "wechat":
+		if s.wechatV3Service != nil && s.wechatV3Service.IsReadyForV3() {
+			return s.wechatV3Service.CloseOrder(orderNo)
+		}
 		return s.wechatNativeService.CloseOrder(orderNo)
 	case "alipay":
 		return s.alipayPagePayService.CloseTrade(orderNo)
@@ -146,23 +155,44 @@ func (s *paymentService) generatePaymentParams(payment *model.PaymentRecord, ord
 	}
 }
 
-// generateWeChatPaymentParams 生成微信支付参数
+// generateWeChatPaymentParams 生成微信支付参数（优先 API v3，未配 v3 时兼容 V2）
 func (s *paymentService) generateWeChatPaymentParams(payment *model.PaymentRecord, order *model.Order, clientIP string, paymentType string) (map[string]interface{}, error) {
 	switch paymentType {
 	case "native":
-		result, err := s.wechatNativeService.CreateNativePayOrder(order, payment.ID.String(), clientIP, order.TotalAmount)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create wechat native order: %w", err)
+		var codeURL string
+		if s.wechatV3Service != nil {
+			v3Cfg, _ := s.wechatV3Service.ResolveConfig()
+			if v3Cfg != nil && !v3Cfg.Enabled && !s.wechatV3Service.IsLegacyV2Fallback() {
+				return nil, errors.New("微信支付未启用")
+			}
+			if s.wechatV3Service.IsReadyForV3() {
+				u, err := s.wechatV3Service.CreateNativeOrder(order, order.TotalAmount)
+				if err != nil {
+					return nil, fmt.Errorf("failed to create wechat v3 native order: %w", err)
+				}
+				codeURL = u
+			} else if !s.wechatV3Service.IsLegacyV2Fallback() {
+				return nil, errors.New("微信支付 API v3 参数未配置完整，请前往后台支付设置填写")
+			}
+		}
+		if codeURL == "" {
+			result, err := s.wechatNativeService.CreateNativePayOrder(order, payment.ID.String(), clientIP, order.TotalAmount)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create wechat native order: %w", err)
+			}
+			codeURL = result.CodeURL
 		}
 
-		qrCodeURL := s.wechatNativeService.GenerateQRCodeImageURL(result.CodeURL, 256)
+		qrCodeURL, qrErr := GenerateQRCodeDataURL(codeURL, 256)
+		if qrErr != nil || qrCodeURL == "" {
+			qrCodeURL = s.wechatNativeService.GenerateQRCodeImageURL(codeURL, 256)
+		}
 
 		return map[string]interface{}{
 			"payment_type": "native",
-			"code_url":     result.CodeURL,
+			"code_url":     codeURL,
 			"qr_code_url":  qrCodeURL,
-			"prepay_id":    result.PrepayID,
-			"trade_type":   result.TradeType,
+			"trade_type":   "NATIVE",
 			"order_no":     order.OrderNo,
 			"total_amount": order.TotalAmount,
 		}, nil
@@ -315,6 +345,112 @@ func (s *paymentService) verifyAlipaySign(params map[string]interface{}) error {
 		return fmt.Errorf("missing sign")
 	}
 	return s.alipayPagePayService.VerifySign(strParams, sign)
+}
+
+// HandleWeChatV3Callback 处理微信支付 API v3 加密 JSON 异步回调。
+func (s *paymentService) HandleWeChatV3Callback(headers http.Header, data []byte) error {
+	if s.wechatV3Service == nil {
+		return errors.New("wechat v3 service unavailable")
+	}
+	tx, err := s.wechatV3Service.VerifyAndDecryptCallback(headers, data)
+	if err != nil {
+		return err
+	}
+	if tx.TradeState != "SUCCESS" {
+		return fmt.Errorf("wechat v3 callback trade_state=%s", tx.TradeState)
+	}
+	cfg, _ := s.wechatV3Service.ResolveConfig()
+	if cfg != nil && cfg.AppID != "" && tx.AppID != cfg.AppID {
+		return errors.New("wechat v3 appid mismatch")
+	}
+	if cfg != nil && cfg.MchID != "" && tx.MchID != cfg.MchID {
+		return errors.New("wechat v3 mchid mismatch")
+	}
+	payment, err := s.resolvePaymentByOutTradeNo(tx.OutTradeNo)
+	if err != nil {
+		return err
+	}
+	if tx.Amount.Total > 0 && tx.Amount.Total != int64(math.Round(payment.PaymentAmount*100)) {
+		return errors.New("wechat v3 payment amount mismatch")
+	}
+	if err := s.UpdatePaymentStatus(payment.ID, "success", tx.TransactionID); err != nil {
+		return err
+	}
+	return NewOrderService().UpdateOrderStatus(payment.OrderID, "completed", "paid")
+}
+
+// GetEnabledPaymentChannels 返回后台已启用且配置完整的支付渠道状态。
+func (s *paymentService) GetEnabledPaymentChannels() map[string]bool {
+	alipayEnabled := s.alipayPagePayService != nil && s.alipayPagePayService.IsEnabledAndComplete()
+	wechatEnabled := s.wechatV3Service != nil && (s.wechatV3Service.IsReadyForV3() || s.wechatV3Service.IsLegacyV2Fallback())
+	return map[string]bool{
+		"alipay": alipayEnabled,
+		"wechat": wechatEnabled,
+	}
+}
+
+// SyncOrderPaymentStatus 主动向支付渠道查询订单并同步本地支付状态（防止异步回调延迟）。
+func (s *paymentService) SyncOrderPaymentStatus(orderID, userID uuid.UUID) (*model.Order, error) {
+	orderService := NewOrderService()
+	order, err := orderService.GetOrderByID(orderID)
+	if err != nil || order == nil || order.UserID != userID {
+		return nil, errors.New("订单不存在")
+	}
+	if order.PaymentStatus == "paid" {
+		return order, nil
+	}
+
+	switch order.PaymentMethod {
+	case "alipay":
+		if s.alipayPagePayService == nil {
+			return order, nil
+		}
+		q, err := s.alipayPagePayService.QueryTrade(order.OrderNo)
+		if err != nil {
+			return nil, err
+		}
+		if q.AlipayTradeQueryResponse.TradeStatus == "TRADE_SUCCESS" || q.AlipayTradeQueryResponse.TradeStatus == "TRADE_FINISHED" {
+			if p, pErr := s.resolvePaymentByOutTradeNo(order.OrderNo); pErr == nil && p != nil {
+				_ = s.UpdatePaymentStatus(p.ID, "success", q.AlipayTradeQueryResponse.TradeNo)
+			}
+			if err := orderService.UpdateOrderStatus(order.ID, "completed", "paid"); err != nil {
+				return nil, err
+			}
+			return orderService.GetOrderByID(orderID)
+		}
+	case "wechat":
+		if s.wechatV3Service != nil && s.wechatV3Service.IsReadyForV3() {
+			tx, err := s.wechatV3Service.QueryOrder(order.OrderNo)
+			if err != nil {
+				return nil, err
+			}
+			if tx.TradeState == "SUCCESS" {
+				if p, pErr := s.resolvePaymentByOutTradeNo(order.OrderNo); pErr == nil && p != nil {
+					_ = s.UpdatePaymentStatus(p.ID, "success", tx.TransactionID)
+				}
+				if err := orderService.UpdateOrderStatus(order.ID, "completed", "paid"); err != nil {
+					return nil, err
+				}
+				return orderService.GetOrderByID(orderID)
+			}
+		} else if s.wechatNativeService != nil {
+			q, err := s.wechatNativeService.QueryOrder(order.OrderNo)
+			if err != nil {
+				return nil, err
+			}
+			if q.TradeState == "SUCCESS" {
+				if p, pErr := s.resolvePaymentByOutTradeNo(order.OrderNo); pErr == nil && p != nil {
+					_ = s.UpdatePaymentStatus(p.ID, "success", q.TransactionID)
+				}
+				if err := orderService.UpdateOrderStatus(order.ID, "completed", "paid"); err != nil {
+					return nil, err
+				}
+				return orderService.GetOrderByID(orderID)
+			}
+		}
+	}
+
+	return order, nil
 }
 
 // HandleWeChatCallback 处理微信支付回调
@@ -546,12 +682,19 @@ func (s *paymentService) RefundPayment(paymentID uuid.UUID, amount float64) erro
 
 	switch payment.PaymentMethod {
 	case "wechat":
-		result, err := s.wechatNativeService.RefundOrder(&payment.Order, amount, payment.TransactionID)
-		if err != nil {
-			return err
-		}
-		if result.ResultCode != "SUCCESS" {
-			return fmt.Errorf("wechat refund failed: %s", result.ReturnMsg)
+		if s.wechatV3Service != nil && s.wechatV3Service.IsReadyForV3() {
+			refundNo := fmt.Sprintf("RF_%s_%d", payment.Order.OrderNo, time.Now().Unix())
+			if err := s.wechatV3Service.RefundOrder(payment.Order.OrderNo, refundNo, amount, payment.PaymentAmount); err != nil {
+				return err
+			}
+		} else {
+			result, err := s.wechatNativeService.RefundOrder(&payment.Order, amount, payment.TransactionID)
+			if err != nil {
+				return err
+			}
+			if result.ResultCode != "SUCCESS" {
+				return fmt.Errorf("wechat refund failed: %s", result.ReturnMsg)
+			}
 		}
 	case "alipay":
 		result, err := s.alipayPagePayService.RefundTrade(payment.Order.OrderNo, amount)

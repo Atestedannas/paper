@@ -68,13 +68,15 @@ func (s *userService) Register(username, email, password string) (*model.User, e
 		return nil, err
 	}
 
+	freeLimit := GetSystemSettingService().GetFreeDownloadLimit()
+
 	// 创建新用户
 	user := &model.User{
 		Username:     username,
 		Email:        email,
 		PasswordHash: string(hashedPassword),
 		Status:       "active",
-		FreeChecks:   2, // 新用户默认送2次免费额度
+		FreeChecks:   freeLimit, // 按后台配置的新用户免费下载次数发放
 		CreatedAt:    time.Now(),
 		UpdatedAt:    time.Now(),
 	}
@@ -82,6 +84,10 @@ func (s *userService) Register(username, email, password string) (*model.User, e
 	// 保存到数据库
 	if err := database.DB.Create(user).Error; err != nil {
 		return nil, errors.New("service unavailable")
+	}
+	if freeLimit == 0 && user.FreeChecks != 0 {
+		_ = database.DB.Model(user).UpdateColumn("free_checks", 0).Error
+		user.FreeChecks = 0
 	}
 
 	return user, nil
@@ -163,6 +169,7 @@ func (s *userService) CreateOrUpdateWechatUser(openID, nickname, unionID, avatar
 
 	if err != nil {
 		// 用户不存在，创建新用户
+		freeLimit := GetSystemSettingService().GetFreeDownloadLimit()
 		user = model.User{
 			Username:     fmt.Sprintf("wechat_%s", openID[:10]),
 			Email:        fmt.Sprintf("wechat_%s@example.com", openID),
@@ -170,7 +177,7 @@ func (s *userService) CreateOrUpdateWechatUser(openID, nickname, unionID, avatar
 			Avatar:       avatar,
 			WechatOpenID: &openID,
 			Status:       "active",
-			FreeChecks:   2, // 微信新用户也送2次
+			FreeChecks:   freeLimit,
 			CreatedAt:    time.Now(),
 			UpdatedAt:    time.Now(),
 		}
@@ -178,6 +185,10 @@ func (s *userService) CreateOrUpdateWechatUser(openID, nickname, unionID, avatar
 		// 保存到数据库
 		if err := database.DB.Create(&user).Error; err != nil {
 			return nil, fmt.Errorf("failed to create wechat user: %w", err)
+		}
+		if freeLimit == 0 && user.FreeChecks != 0 {
+			_ = database.DB.Model(&user).UpdateColumn("free_checks", 0).Error
+			user.FreeChecks = 0
 		}
 	} else {
 		// 用户已存在，更新用户信息
@@ -202,6 +213,7 @@ func (s *userService) CreateOrUpdateAlipayUser(userID, openID, nickname, avatar,
 
 	if err != nil {
 		// 用户不存在，创建新用户
+		freeLimit := GetSystemSettingService().GetFreeDownloadLimit()
 		user = model.User{
 			Username:     fmt.Sprintf("alipay_%s", userID[:10]),
 			Email:        fmt.Sprintf("alipay_%s@example.com", userID),
@@ -209,7 +221,7 @@ func (s *userService) CreateOrUpdateAlipayUser(userID, openID, nickname, avatar,
 			Avatar:       avatar,
 			AlipayOpenID: &openID,
 			Status:       "active",
-			FreeChecks:   2, // 支付宝新用户也送2次
+			FreeChecks:   freeLimit,
 			CreatedAt:    time.Now(),
 			UpdatedAt:    time.Now(),
 		}
@@ -217,6 +229,10 @@ func (s *userService) CreateOrUpdateAlipayUser(userID, openID, nickname, avatar,
 		// 保存到数据库
 		if err := database.DB.Create(&user).Error; err != nil {
 			return nil, fmt.Errorf("failed to create alipay user: %w", err)
+		}
+		if freeLimit == 0 && user.FreeChecks != 0 {
+			_ = database.DB.Model(&user).UpdateColumn("free_checks", 0).Error
+			user.FreeChecks = 0
 		}
 	} else {
 		// 用户已存在，更新用户信息
@@ -383,6 +399,7 @@ func (s *userService) CreateUser(username, email, password string, role, status,
 		return nil, err
 	}
 
+	freeLimit := GetSystemSettingService().GetFreeDownloadLimit()
 	user := &model.User{
 		Username:     username,
 		Email:        email,
@@ -390,13 +407,17 @@ func (s *userService) CreateUser(username, email, password string, role, status,
 		FullName:     fullName,
 		Role:         role,
 		Status:       status,
-		FreeChecks:   2,
+		FreeChecks:   freeLimit,
 		CreatedAt:    time.Now(),
 		UpdatedAt:    time.Now(),
 	}
 
 	if err := database.DB.Create(user).Error; err != nil {
 		return nil, errors.New("failed to create user")
+	}
+	if freeLimit == 0 && user.FreeChecks != 0 {
+		_ = database.DB.Model(user).UpdateColumn("free_checks", 0).Error
+		user.FreeChecks = 0
 	}
 
 	return user, nil

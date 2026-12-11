@@ -24,6 +24,7 @@ var (
 
 type GeneratePromoCodesInput struct {
 	CampaignName string
+	CustomCode   string
 	Quantity     int
 	ServiceType  string
 	MaxUses      int
@@ -35,8 +36,47 @@ type PromoCodeService struct{ db *gorm.DB }
 
 func NewPromoCodeService(db *gorm.DB) *PromoCodeService { return &PromoCodeService{db: db} }
 
+func normalizeCustomPromoCode(raw string) (string, error) {
+	trimmed := strings.ToUpper(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return "", nil
+	}
+	var b strings.Builder
+	prevDash := false
+	for _, r := range trimmed {
+		switch {
+		case (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevDash = false
+		case r == '-' || r == '_':
+			if b.Len() > 0 && !prevDash {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		default:
+			return "", errors.New("自定义卡密口令仅支持字母、数字和连字符 (-)")
+		}
+	}
+	display := strings.Trim(b.String(), "-")
+	compact := strings.ReplaceAll(display, "-", "")
+	if len(compact) < 4 || len(display) > 32 {
+		return "", errors.New("自定义卡密口令需为 4 至 32 位字母或数字组合")
+	}
+	return display, nil
+}
+
 func (s *PromoCodeService) Generate(ctx context.Context, adminID uuid.UUID, input GeneratePromoCodesInput) ([]model.PromoCode, []string, error) {
 	input.CampaignName = strings.TrimSpace(input.CampaignName)
+	if strings.TrimSpace(input.ServiceType) == "" {
+		input.ServiceType = "paper_download"
+	}
+	customDisplay, err := normalizeCustomPromoCode(input.CustomCode)
+	if err != nil {
+		return nil, nil, err
+	}
+	if customDisplay != "" {
+		input.Quantity = 1
+	}
 	if input.CampaignName == "" || input.Quantity < 1 || input.Quantity > 500 || input.MaxUses < 1 || input.PerUserLimit < 1 || !validPromoService(input.ServiceType) {
 		return nil, nil, errors.New("卡密生成参数不正确")
 	}
@@ -46,7 +86,29 @@ func (s *PromoCodeService) Generate(ctx context.Context, adminID uuid.UUID, inpu
 
 	codes := make([]model.PromoCode, 0, input.Quantity)
 	plain := make([]string, 0, input.Quantity)
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if customDisplay != "" {
+			hash := promoCodeHash(customDisplay)
+			var count int64
+			if err := tx.Model(&model.PromoCode{}).Where("code_hash = ?", hash).Count(&count).Error; err != nil {
+				return err
+			}
+			if count > 0 {
+				return errors.New("该卡密口令已存在，请更换其他口令")
+			}
+			code := model.PromoCode{
+				ID: uuid.New(), CampaignName: input.CampaignName, CodeHash: hash,
+				CodeMask: customDisplay, ServiceType: input.ServiceType, MaxUses: input.MaxUses,
+				PerUserLimit: input.PerUserLimit, ExpiresAt: input.ExpiresAt, IsActive: true, CreatedBy: adminID,
+			}
+			if err := tx.Create(&code).Error; err != nil {
+				return err
+			}
+			codes = append(codes, code)
+			plain = append(plain, customDisplay)
+			return nil
+		}
+
 		for i := 0; i < input.Quantity; i++ {
 			value, err := generatePromoCode()
 			if err != nil {
@@ -79,7 +141,7 @@ func (s *PromoCodeService) Redeem(ctx context.Context, userID uuid.UUID, rawCode
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("code_hash = ?", promoCodeHash(rawCode)).First(&code).Error; err != nil {
 			return ErrPromoCodeInvalid
 		}
-		if !code.IsActive || code.UsedCount >= code.MaxUses || (code.ExpiresAt != nil && !code.ExpiresAt.After(time.Now())) || code.ServiceType != serviceType {
+		if !code.IsActive || code.UsedCount >= code.MaxUses || (code.ExpiresAt != nil && !code.ExpiresAt.After(time.Now())) || !promoServiceMatches(code.ServiceType, serviceType) {
 			return ErrPromoCodeInvalid
 		}
 
@@ -180,6 +242,17 @@ func validPromoService(value string) bool {
 	default:
 		return false
 	}
+}
+
+// promoServiceMatches 判定卡密权益是否覆盖当前业务；下载场景兼容历史 check_and_fix 卡密。
+func promoServiceMatches(codeService, targetService string) bool {
+	if codeService == targetService {
+		return true
+	}
+	if targetService == "paper_download" && codeService == "check_and_fix" {
+		return true
+	}
+	return false
 }
 
 func promoCodeHash(value string) string {

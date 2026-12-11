@@ -91,6 +91,8 @@ func RunMigrations() error {
 		&Migration20261019DownloadGrants{},
 		// 后台列表与黑名单性能索引
 		&Migration20261208AdminListPerformanceIndexes{},
+		// 下载授权 30 分钟有效期与下载计数列
+		&Migration20261211DownloadGrantExpiry{},
 	}
 
 	// 按顺序执行迁移。单个迁移失败不阻止后续，也不阻断启动：

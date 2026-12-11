@@ -242,20 +242,9 @@ func minInt(a, b int) int {
 	return b
 }
 
-// effectiveSignType 获取实际生效的签名类型（沙箱优先，默认 RSA2）
+// effectiveSignType 获取实际生效的签名类型（优先数据库设置，沙箱优先，默认 RSA2）
 func (s *AlipayPagePayService) effectiveSignType() string {
-	if s.config.Alipay.SandboxEnabled && s.config.Alipay.SandboxSignType != "" {
-		st := strings.ToUpper(strings.TrimSpace(s.config.Alipay.SandboxSignType))
-		if st == "RSA" {
-			return "RSA"
-		}
-		return "RSA2"
-	}
-	st := strings.ToUpper(strings.TrimSpace(s.config.Alipay.SignType))
-	if st == "RSA" {
-		return "RSA"
-	}
-	return "RSA2"
+	return s.resolveRuntimeConfig().SignType
 }
 
 // looksLikeFilePath 判断字符串是否看起来像文件路径而非 base64 私钥。
@@ -462,7 +451,7 @@ func parseAlipayRSAPublicKey(raw string, s *AlipayPagePayService) (*rsa.PublicKe
 }
 
 func (s *AlipayPagePayService) VerifySign(params map[string]string, sign string) error {
-	key, err := parseAlipayRSAPublicKey(s.config.Alipay.AlipayPublicKey, s)
+	key, err := parseAlipayRSAPublicKey(s.effectivePublicKey(), s)
 	if err != nil {
 		return fmt.Errorf("load alipay public key: %w", err)
 	}
@@ -653,42 +642,123 @@ func (s *AlipayPagePayService) CreateTradeWapPay(order *model.Order, paymentAmou
 	return paymentURL, nil
 }
 
-// effectiveAppID 返回当前生效的 AppID（按沙箱开关）
-func (s *AlipayPagePayService) effectiveAppID() string {
-	if s.config.Alipay.SandboxEnabled && s.config.Alipay.SandboxAppID != "" {
-		return s.config.Alipay.SandboxAppID
-	}
-	return s.config.Alipay.AppID
+type alipayRuntimeConfig struct {
+	Enabled         bool
+	AppID           string
+	PrivateKey      string
+	AlipayPublicKey string
+	SignType        string
+	NotifyURL       string
+	ReturnURL       string
 }
 
-// effectivePrivateKey 返回当前生效的私钥（按沙箱开关）
-func (s *AlipayPagePayService) effectivePrivateKey() string {
-	if s.config.Alipay.SandboxEnabled && s.config.Alipay.SandboxAppPrivateKey != "" {
-		return s.config.Alipay.SandboxAppPrivateKey
+func (s *AlipayPagePayService) resolveRuntimeConfig() alipayRuntimeConfig {
+	cfg := alipayRuntimeConfig{
+		Enabled:  true,
+		SignType: "RSA2",
 	}
-	return s.config.Alipay.AppPrivateKey
+	if s.config != nil {
+		if s.config.Alipay.SandboxEnabled && s.config.Alipay.SandboxAppID != "" {
+			cfg.AppID = s.config.Alipay.SandboxAppID
+		} else {
+			cfg.AppID = s.config.Alipay.AppID
+		}
+		if s.config.Alipay.SandboxEnabled && s.config.Alipay.SandboxAppPrivateKey != "" {
+			cfg.PrivateKey = s.config.Alipay.SandboxAppPrivateKey
+		} else {
+			cfg.PrivateKey = s.config.Alipay.AppPrivateKey
+		}
+		cfg.AlipayPublicKey = s.config.Alipay.AlipayPublicKey
+		st := s.config.Alipay.SignType
+		if s.config.Alipay.SandboxEnabled && s.config.Alipay.SandboxSignType != "" {
+			st = s.config.Alipay.SandboxSignType
+		}
+		if strings.EqualFold(strings.TrimSpace(st), "RSA") {
+			cfg.SignType = "RSA"
+		}
+		if s.config.Alipay.SandboxEnabled && s.config.Alipay.SandboxNotifyURL != "" {
+			cfg.NotifyURL = s.config.Alipay.SandboxNotifyURL
+		} else {
+			cfg.NotifyURL = s.config.Alipay.NotifyURL
+		}
+		if s.config.Alipay.SandboxEnabled && s.config.Alipay.SandboxReturnURL != "" {
+			cfg.ReturnURL = s.config.Alipay.SandboxReturnURL
+		} else {
+			cfg.ReturnURL = s.config.Alipay.ReturnURL
+		}
+	}
+
+	raw, enabled, exists, err := GetSystemSettingService().GetRawPaymentProviderSettings("alipay")
+	if err == nil && exists {
+		cfg.Enabled = enabled
+		if v, _ := raw["app_id"].(string); strings.TrimSpace(v) != "" {
+			cfg.AppID = strings.TrimSpace(v)
+		}
+		if v, _ := raw["private_key"].(string); strings.TrimSpace(v) != "" {
+			cfg.PrivateKey = strings.TrimSpace(v)
+		}
+		if v, _ := raw["alipay_public_key"].(string); strings.TrimSpace(v) != "" {
+			cfg.AlipayPublicKey = strings.TrimSpace(v)
+		}
+		if v, _ := raw["sign_type"].(string); strings.TrimSpace(v) != "" {
+			if strings.EqualFold(strings.TrimSpace(v), "RSA") {
+				cfg.SignType = "RSA"
+			} else {
+				cfg.SignType = "RSA2"
+			}
+		}
+		if v, _ := raw["notify_url"].(string); strings.TrimSpace(v) != "" {
+			cfg.NotifyURL = strings.TrimSpace(v)
+		}
+		if v, _ := raw["return_url"].(string); strings.TrimSpace(v) != "" {
+			cfg.ReturnURL = strings.TrimSpace(v)
+		}
+	}
+	return cfg
+}
+
+// effectiveAppID 返回当前生效的 AppID（优先后台设置）
+func (s *AlipayPagePayService) effectiveAppID() string {
+	return s.resolveRuntimeConfig().AppID
+}
+
+// effectivePrivateKey 返回当前生效的私钥（优先后台设置）
+func (s *AlipayPagePayService) effectivePrivateKey() string {
+	return s.resolveRuntimeConfig().PrivateKey
+}
+
+// effectivePublicKey 返回当前生效的支付宝公钥（优先后台设置）
+func (s *AlipayPagePayService) effectivePublicKey() string {
+	return s.resolveRuntimeConfig().AlipayPublicKey
 }
 
 // effectiveNotifyURL 返回当前生效的异步通知地址
 func (s *AlipayPagePayService) effectiveNotifyURL() string {
-	if s.config.Alipay.SandboxEnabled && s.config.Alipay.SandboxNotifyURL != "" {
-		return s.config.Alipay.SandboxNotifyURL
-	}
-	return s.config.Alipay.NotifyURL
+	return s.resolveRuntimeConfig().NotifyURL
 }
 
 // effectiveReturnURL 返回当前生效的同步跳转地址
 func (s *AlipayPagePayService) effectiveReturnURL() string {
-	if s.config.Alipay.SandboxEnabled && s.config.Alipay.SandboxReturnURL != "" {
-		return s.config.Alipay.SandboxReturnURL
+	return s.resolveRuntimeConfig().ReturnURL
+}
+
+// IsEnabledAndComplete 判断支付宝渠道是否已启用且密钥有效。
+func (s *AlipayPagePayService) IsEnabledAndComplete() bool {
+	cfg := s.resolveRuntimeConfig()
+	if !cfg.Enabled {
+		return false
 	}
-	return s.config.Alipay.ReturnURL
+	return s.isAlipayConfigComplete()
 }
 
 // isAlipayConfigComplete 检查支付宝配置是否完整且私钥可用
 func (s *AlipayPagePayService) isAlipayConfigComplete() bool {
-	appID := s.effectiveAppID()
-	rawKey := strings.TrimSpace(s.effectivePrivateKey())
+	cfg := s.resolveRuntimeConfig()
+	if !cfg.Enabled {
+		return false
+	}
+	appID := strings.TrimSpace(cfg.AppID)
+	rawKey := strings.TrimSpace(cfg.PrivateKey)
 	if appID == "" || rawKey == "" {
 		return false
 	}
@@ -961,8 +1031,12 @@ func (s *AlipayPagePayService) buildQueryURL(params map[string]string) string {
 }
 
 func (s *AlipayPagePayService) GenerateQRCodeImageURL(paymentURL string, width int) string {
-	if width == 0 {
+	if width <= 0 {
 		width = 256
+	}
+	dataURL, err := GenerateQRCodeDataURL(paymentURL, width)
+	if err == nil && dataURL != "" {
+		return dataURL
 	}
 	encodedURL := url.QueryEscape(paymentURL)
 	return fmt.Sprintf("https://api.qrserver.com/v1/create-qr-code/?size=%dx%d&data=%s", width, width, encodedURL)

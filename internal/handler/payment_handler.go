@@ -1,10 +1,12 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/xml"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"log"
+	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -77,7 +79,8 @@ func (h *PaymentHandler) CreatePayment(c *gin.Context) {
 	if err != nil {
 		msg := err.Error()
 		// 配置/业务类错误返回 400，便于前端展示原因，避免一律 500
-		if strings.Contains(msg, "未配置") || strings.Contains(msg, "alipay precreate failed") ||
+		if strings.Contains(msg, "未配置") || strings.Contains(msg, "未启用") ||
+			strings.Contains(msg, "alipay precreate failed") ||
 			strings.Contains(msg, "order is not in pending") || strings.Contains(msg, "order has expired") ||
 			strings.Contains(msg, "failed to create wechat") || strings.Contains(msg, "incomplete") {
 			utils.BadRequest(c, msg)
@@ -112,22 +115,65 @@ func (h *PaymentHandler) GenerateAlipayPayment(c *gin.Context) {
 	utils.BadRequest(c, "该方法已废弃，请使用CreatePayment")
 }
 
-// HandleWechatCallback 处理微信支付回调
+// HandleWechatCallback 处理微信支付回调（自动识别 API v3 JSON 与 V2 XML）
 func (h *PaymentHandler) HandleWechatCallback(c *gin.Context) {
-	// 读取回调数据
-	data, err := ioutil.ReadAll(c.Request.Body)
+	data, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		utils.BadRequest(c, err.Error())
 		return
 	}
 
-	// 处理微信支付回调
+	trimmed := bytes.TrimSpace(data)
+	contentType := strings.ToLower(c.GetHeader("Content-Type"))
+	if strings.Contains(contentType, "json") || bytes.HasPrefix(trimmed, []byte("{")) {
+		if err := h.paymentService.HandleWeChatV3Callback(c.Request.Header, data); err != nil {
+			log.Printf("[WechatV3Callback] failed: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"code": "FAIL", "message": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"code": "SUCCESS", "message": "成功"})
+		return
+	}
+
+	// 兼容旧 V2 XML 回调
 	result, err := h.paymentService.HandleWeChatCallback(data)
 	if err != nil {
 		writeWechatCallbackResponse(c, "FAIL", err.Error())
 		return
 	}
 	writeWechatCallbackResponse(c, fmt.Sprint(result["return_code"]), fmt.Sprint(result["return_msg"]))
+}
+
+// GetEnabledChannels 公开返回当前启用的扫码支付渠道，前端未开启微信支付时自动隐藏微信选项。
+func (h *PaymentHandler) GetEnabledChannels(c *gin.Context) {
+	channels := h.paymentService.GetEnabledPaymentChannels()
+	utils.SuccessResponse(c, "获取成功", gin.H{
+		"channels": channels,
+	})
+}
+
+// SyncOrderPayment 主动向支付宝/微信查单同步订单支付状态（防回调延迟）。
+func (h *PaymentHandler) SyncOrderPayment(c *gin.Context) {
+	userID, ok := authenticatedUserID(c)
+	if !ok || userID == uuid.Nil {
+		utils.Unauthorized(c, "user not authenticated")
+		return
+	}
+	orderID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		utils.BadRequest(c, "invalid order id")
+		return
+	}
+	order, err := h.paymentService.SyncOrderPaymentStatus(orderID, userID)
+	if err != nil {
+		if strings.Contains(err.Error(), "不存在") {
+			utils.NotFound(c, err.Error())
+			return
+		}
+		utils.BadRequest(c, err.Error())
+		return
+	}
+	utils.Success(c, order)
 }
 
 func writeWechatCallbackResponse(c *gin.Context, code, message string) {

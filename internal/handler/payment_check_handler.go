@@ -1,13 +1,16 @@
 package handler
 
 import (
+	"net/http"
+	"strconv"
+	"strings"
+
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/paper-format-checker/backend/internal/database"
 	"github.com/paper-format-checker/backend/internal/model"
 	"github.com/paper-format-checker/backend/internal/service"
 	"github.com/paper-format-checker/backend/internal/utils"
-	"net/http"
 )
 
 // PaymentCheckHandler 付费检查处理器
@@ -36,23 +39,46 @@ func (h *PaymentCheckHandler) CheckPaperPaymentStatus(c *gin.Context) {
 	price := paperServicePrice(config, serviceType)
 
 	isCheckFree, _ := config["is_check_free"].(bool)
+	paperDownload := parsePriceFloat(config["paper_download"])
 
 	//  返回配置和计算后的价格
 	response := gin.H{
-		"format_check":     config["format_check"],
-		"format_fix":       config["format_fix"],
-		"is_check_free":    isCheckFree,
-		"service_type":     serviceType,
-		"price":            price,
-		"payment_required": price > 0,
+		"format_check":        config["format_check"],
+		"format_fix":          config["format_fix"],
+		"paper_download":      paperDownload,
+		"free_download_limit": config["free_download_limit"],
+		"is_check_free":       isCheckFree,
+		"service_type":        serviceType,
+		"price":               price,
+		"payment_required":    price > 0,
 	}
 
 	utils.SuccessResponse(c, "获取成功", response)
 }
 
+func parsePriceFloat(raw interface{}) float64 {
+	switch v := raw.(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	case string:
+		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+			return f
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
 func paperServicePrice(config map[string]interface{}, serviceType string) float64 {
-	formatCheck, _ := config["format_check"].(float64)
-	formatFix, _ := config["format_fix"].(float64)
+	formatCheck := parsePriceFloat(config["format_check"])
+	formatFix := parsePriceFloat(config["format_fix"])
 	isCheckFree, _ := config["is_check_free"].(bool)
 	if isCheckFree {
 		return 0
@@ -60,8 +86,7 @@ func paperServicePrice(config map[string]interface{}, serviceType string) float6
 
 	switch serviceType {
 	case "paper_download":
-		price, _ := config["paper_download"].(float64)
-		return price
+		return parsePriceFloat(config["paper_download"])
 	case "format_check":
 		return formatCheck
 	case "format_fix":
