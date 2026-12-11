@@ -50,6 +50,11 @@ func (p *Parser) Parse(ctx context.Context, docPath string) (*ParsedPaper, error
 		if _, exists := paper.CoverFields[key]; !exists {
 			paper.CoverFields[key] = value
 		}
+		if canonical := canonicalCoverFieldKey(key); canonical != "" {
+			if _, exists := paper.CoverFields[canonical]; !exists {
+				paper.CoverFields[canonical] = value
+			}
+		}
 	}
 	return paper, nil
 }
@@ -60,10 +65,17 @@ const (
 	sectionCover section = iota
 	sectionAbstractCN
 	sectionKeywordsCN
+	sectionAbstractEN
+	sectionKeywordsEN
 	sectionTOC
 	sectionBody
 	sectionReferences
 	sectionAcknowledgements
+)
+
+var (
+	coverYearPattern = regexp.MustCompile(`(20\d{2})\s*届`)
+	coverDatePattern = regexp.MustCompile(`^(20\d{2})\s*年\s*(\d{1,2})?\s*月?(?:\s*(\d{1,2})\s*日?)?$`)
 )
 
 var headingPattern = regexp.MustCompile(`^(\d+(?:\.\d+){0,3})(?:\.)?[\s　]+(.+)$`)
@@ -162,7 +174,18 @@ func parseElementsWithStyles(elements []bodyElement, styleLevels map[string]int)
 			continue
 		}
 
-		if content, ok := splitSectionMarker(text, "摘要"); ok {
+		if isDeclarationLine(text) {
+			if current == sectionCover || current == sectionTOC || len(paper.Body) == 0 {
+				paper.HasDeclaration = true
+				continue
+			}
+		}
+		if current == sectionCover && strings.Contains(text, "授权") && (strings.Contains(text, "本人完全了解") || strings.Contains(text, "本人声明") || strings.Contains(text, "版权")) {
+			paper.HasDeclaration = true
+			continue
+		}
+
+		if content, ok := splitSectionMarkerFold(text, "中文摘要", "摘要"); ok {
 			current = sectionAbstractCN
 			appendContentBlock(paper, "section_label", 0, text)
 			if content != "" {
@@ -170,15 +193,35 @@ func parseElementsWithStyles(elements []bodyElement, styleLevels map[string]int)
 			}
 			continue
 		}
-		if content, ok := splitSectionMarker(text, "关键词"); ok {
+		if content, ok := splitSectionMarkerFold(text, "关键词"); ok {
 			appendContentBlock(paper, "section_label", 0, text)
 			if content == "" {
 				current = sectionKeywordsCN
 			} else {
 				paper.KeywordsCN = parseKeywords(content)
-				current = sectionBody
+				current = sectionAbstractEN
 			}
 			continue
+		}
+		if current != sectionBody && current != sectionReferences && current != sectionAcknowledgements {
+			if content, ok := splitSectionMarkerFold(text, "abstract"); ok {
+				current = sectionAbstractEN
+				appendContentBlock(paper, "section_label", 0, text)
+				if content != "" {
+					paper.AbstractEN = append(paper.AbstractEN, content)
+				}
+				continue
+			}
+			if content, ok := splitSectionMarkerFold(text, "keywords", "key words"); ok {
+				appendContentBlock(paper, "section_label", 0, text)
+				if content == "" {
+					current = sectionKeywordsEN
+				} else {
+					paper.KeywordsEN = parseKeywords(content)
+					current = sectionBody
+				}
+				continue
+			}
 		}
 		if content, ok := splitSectionMarker(text, "参考文献"); ok {
 			current = sectionReferences
@@ -217,8 +260,14 @@ func parseElementsWithStyles(elements []bodyElement, styleLevels map[string]int)
 		case sectionCover:
 			if key, value, ok := parseCoverField(text); ok {
 				paper.CoverFields[key] = value
+				if canonical := canonicalCoverFieldKey(key); canonical != "" {
+					if _, exists := paper.CoverFields[canonical]; !exists {
+						paper.CoverFields[canonical] = value
+					}
+				}
 				continue
 			}
+			captureLooseCoverLine(paper.CoverFields, text)
 			continue
 		case sectionAbstractCN:
 			paper.AbstractCN = append(paper.AbstractCN, text)
@@ -226,6 +275,14 @@ func parseElementsWithStyles(elements []bodyElement, styleLevels map[string]int)
 		case sectionKeywordsCN:
 			paper.KeywordsCN = parseKeywords(text)
 			appendContentBlock(paper, "keywords_cn", 0, text)
+			current = sectionAbstractEN
+		case sectionAbstractEN:
+			// 如果在中文关键词之后没有英文摘要直接进入了正文或无英摘内容，保持合理收集
+			paper.AbstractEN = append(paper.AbstractEN, text)
+			appendContentBlock(paper, "abstract_en", 0, text)
+		case sectionKeywordsEN:
+			paper.KeywordsEN = parseKeywords(text)
+			appendContentBlock(paper, "keywords_en", 0, text)
 			current = sectionBody
 		case sectionReferences:
 			paper.References = append(paper.References, text)
@@ -875,4 +932,131 @@ func parseCoverField(text string) (string, string, bool) {
 		return "", "", false
 	}
 	return key, value, true
+}
+
+func isDeclarationLine(text string) bool {
+	compact := compactMarkerText(text)
+	return compact == "原创性声明" ||
+		compact == "独创性声明" ||
+		compact == "学位论文原创性声明" ||
+		compact == "毕业论文原创性声明" ||
+		compact == "版权使用授权书" ||
+		compact == "学位论文版权使用授权书" ||
+		strings.Contains(compact, "原创性声明") && strings.Contains(compact, "授权")
+}
+
+func splitSectionMarkerFold(text string, markers ...string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", false
+	}
+	compact := compactMarkerText(trimmed)
+	for _, m := range markers {
+		nm := compactMarkerText(m)
+		if strings.EqualFold(compact, nm) {
+			return "", true
+		}
+	}
+	// 尝试提取前缀到第一个冒号或分号前，或以“摘 要 正文”形式分隔
+	lowerTrimmed := strings.ToLower(trimmed)
+	for _, m := range markers {
+		// 先直接前缀匹配（支持“摘要：xxx”、“Abstract: xxx”）
+		nm := strings.ToLower(compactMarkerText(m))
+		if content, ok := extractFoldedMarkerRemainder(trimmed, lowerTrimmed, nm); ok {
+			return content, true
+		}
+	}
+	return "", false
+}
+
+func extractFoldedMarkerRemainder(original, lowerOriginal, compactLowerMarker string) (string, bool) {
+	// 找到 original 前几个非空白字符拼接刚好等于 compactLowerMarker 的字节结束位置
+	var compactBuilder strings.Builder
+	cutPos := -1
+	for idx, r := range lowerOriginal {
+		if r == ' ' || r == '\t' || r == '\u00a0' || r == '\u3000' {
+			continue
+		}
+		compactBuilder.WriteRune(r)
+		cur := compactBuilder.String()
+		if cur == compactLowerMarker {
+			cutPos = idx + len(string(r))
+			break
+		}
+		if !strings.HasPrefix(compactLowerMarker, cur) {
+			return "", false
+		}
+	}
+	if cutPos < 0 || cutPos > len(original) {
+		return "", false
+	}
+	remainder := strings.TrimSpace(original[cutPos:])
+	if remainder == "" {
+		return "", true
+	}
+	for _, sep := range []string{"：", ":", "；", ";"} {
+		if strings.HasPrefix(remainder, sep) {
+			return strings.TrimSpace(strings.TrimPrefix(remainder, sep)), true
+		}
+	}
+	return "", false
+}
+
+func compactMarkerText(s string) string {
+	return strings.NewReplacer(" ", "", "\t", "", "\u00a0", "", "\u3000", "").Replace(strings.TrimSpace(s))
+}
+
+func canonicalCoverFieldKey(raw string) string {
+	compact := compactMarkerText(raw)
+	switch strings.ToLower(compact) {
+	case "题目", "论文题目", "毕业论文题目", "title":
+		return "题目"
+	case "副标题", "subtitle":
+		return "副标题"
+	case "题目续行":
+		return "题目续行"
+	case "学院", "院系", "二级学院", "系别", "college", "department":
+		return "学院"
+	case "专业", "major":
+		return "专业"
+	case "班级", "class":
+		return "班级"
+	case "学号", "studentid":
+		return "学号"
+	case "姓名", "作者", "作者姓名", "学生姓名", "author", "name":
+		return "姓名"
+	case "指导教师", "指导老师", "导师", "advisor":
+		return "指导教师"
+	default:
+		return compact
+	}
+}
+
+func captureLooseCoverLine(fields map[string]string, text string) {
+	if fields == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return
+	}
+	if strings.HasPrefix(trimmed, "——") || strings.HasPrefix(trimmed, "--") {
+		sub := strings.TrimSpace(strings.TrimLeft(trimmed, "—- "))
+		if sub != "" {
+			if _, exists := fields["副标题"]; !exists {
+				fields["副标题"] = sub
+			}
+		}
+		return
+	}
+	if m := coverYearPattern.FindStringSubmatch(trimmed); len(m) == 2 {
+		if _, exists := fields["届"]; !exists {
+			fields["届"] = m[1]
+		}
+	}
+	if coverDatePattern.MatchString(trimmed) && !strings.Contains(trimmed, "202X") {
+		if _, exists := fields["日期"]; !exists {
+			fields["日期"] = trimmed
+		}
+	}
 }

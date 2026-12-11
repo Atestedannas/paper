@@ -122,16 +122,72 @@ func (s *WechatV3NativeService) ResolveConfig() (*WechatV3Config, error) {
 	return cfg, nil
 }
 
-// IsReadyForV3 判断微信支付 v3 是否启用且关键参数齐全。
+// isPlaceholderCredential 过滤常见的 .env 示例占位值，避免误判为已配置真实支付商户。
+func isPlaceholderCredential(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	for _, token := range []string{"your_", "your-", "placeholder", "在此填入", "请填写", "example", "<", ">"} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return strings.Trim(lower, "x*") == ""
+}
+
+func isLikelyValidWechatAppAndMch(appID, mchID string) bool {
+	a := strings.TrimSpace(appID)
+	m := strings.TrimSpace(mchID)
+	if isPlaceholderCredential(a) || isPlaceholderCredential(m) {
+		return false
+	}
+	if !strings.HasPrefix(a, "wx") || len(a) < 12 {
+		return false
+	}
+	if len(m) < 8 {
+		return false
+	}
+	for _, ch := range m {
+		if ch < '0' || ch > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isLikelyValidNotifyURL(notifyURL string) bool {
+	u := strings.TrimSpace(notifyURL)
+	if u == "" {
+		return false
+	}
+	lower := strings.ToLower(u)
+	if strings.Contains(lower, "your_") || strings.Contains(lower, "your-") || strings.Contains(lower, "placeholder") || strings.Contains(lower, "在此填入") {
+		return false
+	}
+	return strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")
+}
+
+// IsReadyForV3 判断微信支付 v3 是否启用且关键参数真实有效。
 func (s *WechatV3NativeService) IsReadyForV3() bool {
 	cfg, err := s.ResolveConfig()
 	if err != nil || cfg == nil || !cfg.Enabled {
 		return false
 	}
-	return cfg.AppID != "" && cfg.MchID != "" && cfg.SerialNo != "" && cfg.PrivateKey != "" && len(cfg.APIv3Key) == 32 && cfg.NotifyURL != ""
+	if !isLikelyValidWechatAppAndMch(cfg.AppID, cfg.MchID) {
+		return false
+	}
+	if isPlaceholderCredential(cfg.SerialNo) || len(cfg.APIv3Key) != 32 || isPlaceholderCredential(cfg.APIv3Key) || !isLikelyValidNotifyURL(cfg.NotifyURL) {
+		return false
+	}
+	if _, err := ParseRSAPrivateKeyFlexible(cfg.PrivateKey); err != nil {
+		return false
+	}
+	return true
 }
 
-// IsLegacyV2Configured 检查是否仅配置了旧 V2 参数且微信已允许启用。
+// IsLegacyV2Fallback 检查是否仅配置了真实的旧 V2 参数且允许启用（绝不把 .env 占位示例值当成已配置）。
 func (s *WechatV3NativeService) IsLegacyV2Fallback() bool {
 	if s.settingService != nil {
 		raw, enabled, exists, err := s.settingService.GetRawPaymentProviderSettings("wechat")
@@ -139,17 +195,23 @@ func (s *WechatV3NativeService) IsLegacyV2Fallback() bool {
 			if !enabled {
 				return false
 			}
-			// 若配了 v3 私钥则走 v3，否则若配了旧 api_key 走 v2
+			appID, _ := raw["app_id"].(string)
+			mchID, _ := raw["mch_id"].(string)
 			pk, _ := raw["private_key"].(string)
 			ak, _ := raw["api_key"].(string)
-			if strings.TrimSpace(pk) == "" && strings.TrimSpace(ak) != "" {
+			notify, _ := raw["notify_url"].(string)
+			if strings.TrimSpace(pk) == "" && !isPlaceholderCredential(ak) && len(strings.TrimSpace(ak)) >= 16 && isLikelyValidWechatAppAndMch(appID, mchID) && isLikelyValidNotifyURL(notify) {
 				return true
 			}
 			return false
 		}
 	}
-	return s.config != nil && strings.TrimSpace(s.config.Wechat.AppID) != "" &&
-		strings.TrimSpace(s.config.Wechat.MchID) != "" && strings.TrimSpace(s.config.Wechat.ApiKey) != ""
+	if s.config == nil {
+		return false
+	}
+	return isLikelyValidWechatAppAndMch(s.config.Wechat.AppID, s.config.Wechat.MchID) &&
+		!isPlaceholderCredential(s.config.Wechat.ApiKey) && len(strings.TrimSpace(s.config.Wechat.ApiKey)) >= 16 &&
+		isLikelyValidNotifyURL(s.config.Wechat.NotifyURL)
 }
 
 func (s *WechatV3NativeService) CreateNativeOrder(order *model.Order, paymentAmount float64) (string, error) {

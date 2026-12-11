@@ -78,15 +78,23 @@ func (h *PaymentHandler) CreatePayment(c *gin.Context) {
 	payment, paymentParams, err := h.paymentService.CreatePayment(req.OrderID, req.PaymentMethod, req.PaymentType, clientIP)
 	if err != nil {
 		msg := err.Error()
-		// 配置/业务类错误返回 400，便于前端展示原因，避免一律 500
-		if strings.Contains(msg, "未配置") || strings.Contains(msg, "未启用") ||
-			strings.Contains(msg, "alipay precreate failed") ||
-			strings.Contains(msg, "order is not in pending") || strings.Contains(msg, "order has expired") ||
-			strings.Contains(msg, "failed to create wechat") || strings.Contains(msg, "incomplete") {
+		// 统一返回清晰中文，避免把底层英文网关错误信息直接甩给用户
+		switch {
+		case strings.Contains(msg, "未启用"):
 			utils.BadRequest(c, msg)
-			return
+		case strings.Contains(msg, "未配置") || strings.Contains(msg, "incomplete") || strings.Contains(msg, "不完整"):
+			utils.BadRequest(c, "支付渠道尚未配置完成，请联系管理员检查后台支付设置")
+		case strings.Contains(msg, "order is not in pending"):
+			utils.BadRequest(c, "当前订单状态不可支付，请关闭弹窗后重新发起")
+		case strings.Contains(msg, "order has expired"):
+			utils.BadRequest(c, "订单已过期，请关闭弹窗后重新下单")
+		case strings.Contains(msg, "alipay"):
+			utils.BadRequest(c, "发起支付宝支付失败，请核对后台支付宝参数或改用推广卡密")
+		case strings.Contains(msg, "wechat"):
+			utils.BadRequest(c, "发起微信支付失败，请核对后台微信支付配置或改用其他方式")
+		default:
+			utils.InternalServerError(c, "创建支付请求失败，请稍后重试")
 		}
-		utils.InternalServerError(c, msg)
 		return
 	}
 

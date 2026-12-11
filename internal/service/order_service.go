@@ -132,8 +132,8 @@ func (s *orderService) CreatePaperCheckOrder(userID uuid.UUID, serviceType strin
 		parsedPaperID = &id
 		var existing model.Order
 		if err := database.DB.Where(
-			"user_id = ? AND service_type = ? AND paper_id = ? AND order_status = ? AND payment_status = ? AND expired_at > ?",
-			userID, serviceType, id, "created", "pending", time.Now(),
+			"user_id = ? AND service_type = ? AND paper_id = ? AND order_status = ? AND payment_status = ? AND expired_at > ? AND ABS(total_amount - ?) < 0.001",
+			userID, serviceType, id, "created", "pending", time.Now(), amount,
 		).Order("created_at DESC").First(&existing).Error; err == nil {
 			return &existing, nil
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {

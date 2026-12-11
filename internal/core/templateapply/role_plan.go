@@ -64,6 +64,11 @@ func BuildRoleFormatPlan(profile *templateprofile.Profile, assignments []rolecla
 		if item.ParagraphOnly {
 			item.ReviewProperties = []string{"runFormat"}
 		}
+		if assignment.ReviewReason == "template_skeleton_preserved" {
+			item.Reason = assignment.ReviewReason
+			plan = append(plan, item)
+			continue
+		}
 		item.PreserveRunSemantics = !item.ParagraphOnly && mixedBodyEligible(profile, assignment)
 		if assignment.ReviewReason != "" && !item.PreserveRunSemantics {
 			item.Reason = assignment.ReviewReason

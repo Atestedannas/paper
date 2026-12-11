@@ -30,6 +30,7 @@ import (
 	"github.com/paper-format-checker/backend/internal/core/templatecompile"
 	"github.com/paper-format-checker/backend/internal/core/templatecontract"
 	"github.com/paper-format-checker/backend/internal/core/templateprofile"
+	"github.com/paper-format-checker/backend/internal/core/templateskeleton"
 	"github.com/paper-format-checker/backend/internal/core/transplant"
 	"github.com/paper-format-checker/backend/internal/core/verify"
 	"github.com/paper-format-checker/backend/internal/core/workflow"
@@ -273,15 +274,17 @@ type WorkflowJobView struct {
 
 // WorkflowJobSummary 是后端聚合好的修正统计，前端直接展示，不做二次计算。
 type WorkflowJobSummary struct {
-	TotalChanges     int            `json:"total_changes"`
-	ByCategory       map[string]int `json:"by_category"`
-	RulesChecked     int            `json:"rules_checked"`
-	RulesPassed      int            `json:"rules_passed"`
-	RulesReview      int            `json:"rules_review"`
-	RulesFailed      int            `json:"rules_failed"`
-	Passed           bool           `json:"passed"`
-	ComplianceStatus string         `json:"compliance_status"`
-	PageCount        int            `json:"page_count"`
+	TotalChanges       int            `json:"total_changes"`
+	ByCategory         map[string]int `json:"by_category"`
+	RulesChecked       int            `json:"rules_checked"`
+	RulesPassed        int            `json:"rules_passed"`
+	RulesReview        int            `json:"rules_review"`
+	RulesFailed        int            `json:"rules_failed"`
+	Passed             bool           `json:"passed"`
+	ComplianceStatus   string         `json:"compliance_status"`
+	PageCount          int            `json:"page_count"`
+	SkeletonActions    []string       `json:"skeleton_actions,omitempty"`
+	MissingCoverFields []string       `json:"missing_cover_fields,omitempty"`
 }
 
 type CompiledTemplateView struct {
@@ -986,7 +989,10 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		sourceStructure.Drawings+sourceStructure.Pictures, sourceStructure.FootnoteReferences+sourceStructure.EndnoteReferences)
 
 	var usedAutoSlotAssembly bool
-	profile, usedAutoSlotAssembly, err = s.buildWorkflowOutputWithMode(ctx, job.Paper.FilePath, outputPath, job.CompiledTemplate, profile, transplantEnabled, isAutoSlotTransplant)
+	var graftReport *templateskeleton.GraftReport
+	var sourceParsedForGate *paperparse.ParsedPaper
+	var postCoverGraftStructure *repaircontract.StructureSnapshot
+	profile, usedAutoSlotAssembly, graftReport, sourceParsedForGate, postCoverGraftStructure, err = s.buildWorkflowOutputWithSkeleton(ctx, job.Paper.FilePath, outputPath, job.CompiledTemplate, job.Paper.Title, profile, transplantEnabled, isAutoSlotTransplant)
 	if transplantEnabled && !usedAutoSlotAssembly && isAutoSlotTransplant {
 		// 自动建槽装配平滑回退到了就地修复
 		transplantEnabled = false
@@ -1047,7 +1053,25 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	// ── 阶段 8.5：内容保全备份 ──
 	// 如果修复合同涉及"可见内容重写"，在执行后续修复前先备份输出文件
 	// 用于修复失败时回滚，确保学生原文内容不丢失
+	// 若分区无损嫁接改写了前置骨架（封面/校徽/声明/摘要重排/目录），需基于嫁接后的输出刷新 AST、
+	// 结构保全基线与 RoleAssignments，并冻结保护嫁接区不被后续 FormatPlan 用单一样式覆盖。
 	applyInPlacePostStages := !transplantEnabled || usedAutoSlotAssembly
+	if applyInPlacePostStages && graftReport != nil && graftReport.Changed {
+		postGraftAST, postASTErr := paperast.Extract(outputPath)
+		if postASTErr != nil {
+			return nil, fmt.Errorf("extract post-graft AST: %w", postASTErr)
+		}
+		ast = postGraftAST
+		if postCoverGraftStructure != nil {
+			sourceStructure = *postCoverGraftStructure
+		}
+		contract = repaircontract.Build(rules, ast)
+		ast.Nodes = roleclassify.EnforceDocumentTree(ast.Nodes)
+		roleAssignments = protectGraftedFrontMatterAssignments(ast.Nodes, roleclassify.Freeze(ast.Nodes), outputPath, graftReport)
+		roleFormatPlan = templateapply.BuildRoleFormatPlan(profile, roleAssignments)
+		fileprocessor.FormatLogPrintf(ctx, "前置骨架分区嫁接完成：动作=%v；缺失字段=%v；已同步更新 AST 与保护前置双样式段落。",
+			graftReport.AppliedActions, graftReport.MissingCoverFields)
+	}
 	contractBackup := outputPath + ".contract-backup"
 	if applyInPlacePostStages && contract.Blocks("visible_content_rewrite") {
 		if err := copyFile(outputPath, contractBackup); err != nil {
@@ -1282,6 +1306,11 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 				return nil, fmt.Errorf("repair contract violation: %s; restore backup: %w", contentIssues[0].Message, restoreErr)
 			}
 			return nil, fmt.Errorf("repair contract violation: %s", contentIssues[0].Message)
+		}
+		if graftReport != nil && graftReport.Changed && sourceParsedForGate != nil {
+			if missing := missingSourceContentAfterFrontMatterGraft(ctx, sourceParsedForGate, outputPath, authorizedTextRewrites); len(missing) > 0 {
+				return nil, fmt.Errorf("front-matter skeleton graft lost source content: %s", missing[0])
+			}
 		}
 		fileprocessor.FormatLogPrintf(ctx, "内容保全检查：通过；输出可见内容未删除、重排或改写。")
 	}
@@ -1670,7 +1699,7 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	// ── 阶段 16.2：聚合修正统计 ──
 	// 「23 处修改 / 47 项规则 / 分类占比」由后端算一次存库，
 	// 不让前端从几百 KB 的 rule_audit.entries 里硬算。
-	summary := buildWorkflowJobSummary(audit, result.VerifyResult)
+	summary := buildWorkflowJobSummaryWithSkeleton(audit, result.VerifyResult, graftReport)
 	if err := s.db.WithContext(ctx).Model(&model.PaperWorkflowJob{}).Where("id = ?", job.ID).
 		Update("result_summary_json", mustWorkflowJSON(summary)).Error; err != nil {
 		return nil, fmt.Errorf("persist result summary: %w", err)
@@ -2459,23 +2488,28 @@ func (s *paperWorkflowService) buildWorkflowOutput(ctx context.Context, sourcePa
 }
 
 func (s *paperWorkflowService) buildWorkflowOutputWithMode(ctx context.Context, sourcePath string, outputPath string, record model.CompiledTemplate, profile *templateprofile.Profile, transplantEnabled bool, allowAutoSlot bool) (*templateprofile.Profile, bool, error) {
+	p, autoSlotUsed, _, _, _, err := s.buildWorkflowOutputWithSkeleton(ctx, sourcePath, outputPath, record, "", profile, transplantEnabled, allowAutoSlot)
+	return p, autoSlotUsed, err
+}
+
+func (s *paperWorkflowService) buildWorkflowOutputWithSkeleton(ctx context.Context, sourcePath string, outputPath string, record model.CompiledTemplate, paperTitle string, profile *templateprofile.Profile, transplantEnabled bool, allowAutoSlot bool) (*templateprofile.Profile, bool, *templateskeleton.GraftReport, *paperparse.ParsedPaper, *repaircontract.StructureSnapshot, error) {
 	// 提取模板文件路径，用于后续分支操作
 	templatePath := strings.TrimSpace(record.SourceFilePath)
 	// Profile 为空时无格式参照，直接复制原文作为输出
 	if profile == nil {
-		return nil, false, copyFile(sourcePath, outputPath)
+		return nil, false, nil, nil, nil, copyFile(sourcePath, outputPath)
 	}
 	// 模板路径为空 → 无法进行任何格式参照，报错
 	if templatePath == "" {
-		return profile, false, fmt.Errorf("selected template path is empty")
+		return profile, false, nil, nil, nil, fmt.Errorf("selected template path is empty")
 	}
 	// 防御：模板路径等于学生论文路径 → 配置错误，报错防止丢失原文
 	if templatePath == sourcePath {
-		return profile, false, fmt.Errorf("selected template path incorrectly points to the student paper")
+		return profile, false, nil, nil, nil, fmt.Errorf("selected template path incorrectly points to the student paper")
 	}
 	coverParsed, err := paperparse.NewParser().Parse(ctx, sourcePath)
 	if err != nil {
-		return profile, false, fmt.Errorf("parse student paper for template transplant: %w", err)
+		return profile, false, nil, nil, nil, fmt.Errorf("parse student paper for template transplant: %w", err)
 	}
 	if transplantEnabled && allowAutoSlot && templatecompile.IsPureCompletedThesisExemplar(templatePath) && len(coverParsed.CoverFields) >= 2 {
 		fileprocessor.FormatLogPrintf(ctx, "检测到上传模板为纯往届成稿范例论文且学生原稿已有封面信息，启用分区混合重构以保护学生封面零串味。")
@@ -2515,33 +2549,49 @@ func (s *paperWorkflowService) buildWorkflowOutputWithMode(ctx context.Context, 
 				})
 				if genErr == nil && (!autoSlottedUsed || generatedOutputPreservesSourceContent(ctx, coverParsed, outputPath)) {
 					fileprocessor.FormatLogPrintf(ctx, "模板装配生成成功（autoSlotted=%t）；绑定=%d，生成块=%d。", autoSlottedUsed, len(mapping.Bindings), len(mapping.GeneratedBlocks))
-					return profile, autoSlottedUsed, nil
+					return profile, autoSlottedUsed, nil, coverParsed, nil, nil
 				}
 				if autoSlottedUsed {
 					_ = os.Remove(outputPath)
 					fileprocessor.FormatLogPrintf(ctx, "自动建槽装配未完整覆盖原稿或生成失败(%v)，安全回退至就地修复。", genErr)
 				} else if genErr != nil {
-					return profile, false, fmt.Errorf("generate document from template skeleton: %w", genErr)
+					return profile, false, nil, nil, nil, fmt.Errorf("generate document from template skeleton: %w", genErr)
 				}
 			} else if autoSlottedUsed {
 				fileprocessor.FormatLogPrintf(ctx, "自动建槽映射含未决块(%v)，安全回退至就地修复。", mapErr)
 			} else if mapErr != nil {
-				return profile, false, fmt.Errorf("map student content to template slots: %w", mapErr)
+				return profile, false, nil, nil, nil, fmt.Errorf("map student content to template slots: %w", mapErr)
 			} else {
-				return profile, false, fmt.Errorf("template transplant requires review: ambiguous=%v unmapped=%v", mapping.AmbiguousBlocks, mapping.UnmappedBlocks)
+				return profile, false, nil, nil, nil, fmt.Errorf("template transplant requires review: ambiguous=%v unmapped=%v", mapping.AmbiguousBlocks, mapping.UnmappedBlocks)
 			}
 		} else if !allowAutoSlot && compileErr != nil {
-			return profile, false, fmt.Errorf("compile selected template skeleton: %w", compileErr)
+			return profile, false, nil, nil, nil, fmt.Errorf("compile selected template skeleton: %w", compileErr)
 		}
 	}
 	if err := copyFile(sourcePath, outputPath); err != nil {
-		return profile, false, err
+		return profile, false, nil, nil, nil, err
 	}
-	if err := fileprocessor.CopyTemplateHeaderFooter(templatePath, outputPath, coverParsed.CoverFields); err != nil {
-		return profile, false, fmt.Errorf("copy template header/footer: %w", err)
+	graftReport, graftErr := templateskeleton.GraftFrontMatter(ctx, templatePath, outputPath, paperTitle, coverParsed)
+	if graftErr != nil {
+		fileprocessor.FormatLogPrintf(ctx, "前置骨架分区嫁接未执行(%v)，继续执行页眉与样式修复。", graftErr)
 	}
-	fileprocessor.FormatLogPrintf(ctx, "selected DOCX copied; profile application is deferred to the single RunJob format stage")
-	return profile, false, nil
+	var postCoverGraftStructure *repaircontract.StructureSnapshot
+	if graftReport != nil && graftReport.Changed && graftReport.CoverAction == templateskeleton.CoverActionGrafted {
+		if snap, snapErr := repaircontract.CaptureStructure(outputPath); snapErr == nil {
+			postCoverGraftStructure = &snap
+		} else {
+			return profile, false, graftReport, coverParsed, nil, fmt.Errorf("capture post-cover-graft structure: %w", snapErr)
+		}
+	}
+	mergedFields := mergeCoverAndHeaderFields(coverParsed, paperTitle, outputPath)
+	if err := fileprocessor.CopyTemplateHeaderFooter(templatePath, outputPath, mergedFields); err != nil {
+		return profile, false, graftReport, coverParsed, postCoverGraftStructure, fmt.Errorf("copy template header/footer: %w", err)
+	}
+	if _, err := templateskeleton.FillHeaderFooterPlaceholders(outputPath, mergedFields); err != nil {
+		fileprocessor.FormatLogPrintf(ctx, "页眉动态占位符填充跳过：%v", err)
+	}
+	fileprocessor.FormatLogPrintf(ctx, "selected DOCX copied with partitioned front-matter grafting; profile application proceeds to RunJob format stage")
+	return profile, false, graftReport, coverParsed, postCoverGraftStructure, nil
 }
 
 func WorkflowTemplatePath(template model.FormatTemplate) string {
@@ -2593,6 +2643,13 @@ func templateUsesNativeTransplant(templatePath string) bool {
 
 func autoSlotTransplantEnabled(templatePath string, profile *templateprofile.Profile) bool {
 	if strings.TrimSpace(templatePath) == "" || profile == nil || templateContainsReviewMarkup(templatePath) {
+		return false
+	}
+	// 普通非原生锚点模板默认优先走「分区无损嫁接 + 正文原地强保真」链路，
+	// 仅在显式开启 PAPER_LEGACY_AUTO_SLOT=1 时启用旧版整篇自动建槽重装。
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("PAPER_LEGACY_AUTO_SLOT"))) {
+	case "1", "true", "yes", "on":
+	default:
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(cqrwstTemplateTransplantEnabledEnv))) {
@@ -2902,6 +2959,100 @@ func newDeepSeekSemanticBlockClient() templateapply.SemanticAIClient {
 
 func generatedOutputPreservesSourceContent(ctx context.Context, source *paperparse.ParsedPaper, outputPath string) bool {
 	return len(missingGeneratedSourceContent(ctx, source, outputPath)) == 0
+}
+
+var (
+	graftCompareCaptionNormRegex = regexp.MustCompile(`([图表])\s*(\d+)\s*[-.．—–]\s*(\d+)`)
+	sectionLabelPrefixPattern    = regexp.MustCompile(`^(?i)(?:中文摘要|摘要|关键词|abstract|key\s*words?)\s*[:：]\s*`)
+)
+
+func canonicalGraftCompareText(text string) string {
+	norm := graftCompareCaptionNormRegex.ReplaceAllString(text, "${1}${2}.${3}")
+	norm = strings.ToLower(norm)
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\r', '\n', '\u00a0', '\u3000', ',', ';', '，', '；', '、', ':', '：':
+			return -1
+		}
+		return r
+	}, norm)
+}
+
+func missingSourceContentAfterFrontMatterGraft(ctx context.Context, source *paperparse.ParsedPaper, outputPath string, authorizedRewrites []repaircontract.AuthorizedTextRewrite) []string {
+	if source == nil || len(source.ContentBlocks) == 0 {
+		return nil
+	}
+
+	generated, err := paperparse.NewParser().Parse(ctx, outputPath)
+	if err != nil {
+		return []string{"parse generated output: " + err.Error()}
+	}
+
+	generatedText := normalizeContentText(joinContentBlockText(generated.ContentBlocks))
+	if generatedText == "" {
+		return []string{"generated output has no body content"}
+	}
+	canonicalGen := canonicalGraftCompareText(generatedText)
+
+	authorizedAfterByCompact := make(map[string]string, len(authorizedRewrites))
+	for _, rw := range authorizedRewrites {
+		beforeKey := canonicalGraftCompareText(rw.Before)
+		if beforeKey != "" {
+			authorizedAfterByCompact[beforeKey] = normalizeContentText(rw.After)
+		}
+	}
+
+	missing := make([]string, 0)
+	for _, block := range source.ContentBlocks {
+		if shouldSkipContentPreservationBlock(block) {
+			continue
+		}
+		sourceText := normalizeContentText(block.Text)
+		if sourceText == "" {
+			continue
+		}
+		if afterText, ok := authorizedAfterByCompact[canonicalGraftCompareText(sourceText)]; ok {
+			if afterText == "" {
+				continue
+			}
+			sourceText = afterText
+		}
+		if block.Kind == "section_label" {
+			remainder := stripSectionLabelPrefix(sourceText)
+			if remainder == "" {
+				continue
+			}
+			sourceText = remainder
+		}
+		preserved := strings.Contains(generatedText, sourceText)
+		if !preserved {
+			preserved = strings.Contains(canonicalGen, canonicalGraftCompareText(sourceText))
+		}
+		if !preserved {
+			missing = append(missing, sourceText)
+			if len(missing) >= 10 {
+				break
+			}
+		}
+	}
+	return missing
+}
+
+func stripSectionLabelPrefix(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	loc := sectionLabelPrefixPattern.FindStringIndex(trimmed)
+	if loc != nil && loc[0] == 0 {
+		return strings.TrimSpace(trimmed[loc[1]:])
+	}
+	compact := strings.Join(strings.Fields(trimmed), "")
+	switch strings.ToLower(compact) {
+	case "摘要", "中文摘要", "关键词", "abstract", "keywords", "参考文献", "致谢":
+		return ""
+	}
+	return trimmed
 }
 
 func missingGeneratedSourceContent(ctx context.Context, source *paperparse.ParsedPaper, outputPath string) []string {
@@ -3240,4 +3391,117 @@ func syncRoleAssignmentsAcrossInPlaceTextRewrite(beforeAST, afterAST paperast.Sn
 		}
 	}
 	return updated
+}
+
+func mergeCoverAndHeaderFields(parsed *paperparse.ParsedPaper, paperTitle string, outputPath string) map[string]string {
+	merged := map[string]string{}
+	if parsed != nil {
+		for k, v := range parsed.CoverFields {
+			if strings.TrimSpace(v) != "" {
+				merged[k] = v
+			}
+		}
+	}
+	if detected, err := templateskeleton.DetectStudentFrontMatter(context.Background(), outputPath, paperTitle, parsed, nil); err == nil && detected != nil {
+		for k, v := range detected.ExtractedFields {
+			if strings.TrimSpace(v) != "" {
+				if _, exists := merged[k]; !exists {
+					merged[k] = v
+				}
+			}
+		}
+	}
+	// 同时补充常见中文别名供 CopyTemplateHeaderFooter 兼容读取
+	aliasMap := map[string]string{
+		"title":   "题目",
+		"major":   "专业",
+		"college": "学院",
+		"author":  "姓名",
+		"year":    "届",
+	}
+	for canon, cnKey := range aliasMap {
+		if v := strings.TrimSpace(merged[canon]); v != "" {
+			if _, exists := merged[cnKey]; !exists {
+				merged[cnKey] = v
+			}
+		} else if v := strings.TrimSpace(merged[cnKey]); v != "" {
+			merged[canon] = v
+		}
+	}
+	return merged
+}
+
+// protectGraftedFrontMatterAssignments 将分区嫁接生成的封面、声明、补齐标题/目录及同段双样式摘要/关键词节点标记为受保护骨架，
+// 避免被后续单一样式 FormatPlan 覆盖，并确保 CheckRoleFormatPlan 幂等复检差异为 0。
+func protectGraftedFrontMatterAssignments(nodes []paperast.Node, assignments []roleclassify.Assignment, outputPath string, graftReport *templateskeleton.GraftReport) []roleclassify.Assignment {
+	if graftReport == nil || !graftReport.Changed || len(assignments) == 0 {
+		return assignments
+	}
+	frontTopLevelParas := 0
+	if graftReport.ProtectedFrontElementCount > 0 {
+		if pkg, err := ooxmlpkg.Open(outputPath); err == nil {
+			if rawDoc, ok := pkg.Get("word/document.xml"); ok {
+				if spans, spanErr := roleclassify.ExtractBodyChildSpans(string(rawDoc)); spanErr == nil {
+					countedElems := 0
+					for _, sp := range spans {
+						if sp.LocalName != "p" && sp.LocalName != "tbl" && sp.LocalName != "sdt" {
+							continue
+						}
+						if countedElems >= graftReport.ProtectedFrontElementCount {
+							break
+						}
+						countedElems++
+						if sp.LocalName == "p" {
+							frontTopLevelParas++
+						}
+					}
+				}
+			}
+		}
+	}
+
+	preservedTexts := map[string]bool{}
+	for _, txt := range graftReport.PreservedInlinePrefixes {
+		key := strings.Join(strings.Fields(strings.TrimSpace(txt)), "")
+		if key != "" {
+			preservedTexts[key] = true
+		}
+	}
+
+	paraOrdinalByID := make(map[string]int, len(nodes))
+	nodeByID := make(map[string]paperast.Node, len(nodes))
+	ordinal := 0
+	for _, n := range nodes {
+		nodeByID[strings.ToUpper(n.NodeID)] = n
+		if n.NodeType == "paragraph" && (n.SourcePart == "" || n.SourcePart == "word/document.xml") {
+			paraOrdinalByID[strings.ToUpper(n.NodeID)] = ordinal
+			ordinal++
+		}
+	}
+
+	out := append([]roleclassify.Assignment(nil), assignments...)
+	for i := range out {
+		upperID := strings.ToUpper(out[i].NodeID)
+		node, ok := nodeByID[upperID]
+		if !ok {
+			continue
+		}
+		if node.NodeType != "paragraph" || (node.SourcePart != "" && node.SourcePart != "word/document.xml") {
+			continue
+		}
+		ord, hasOrd := paraOrdinalByID[upperID]
+		compactText := strings.Join(strings.Fields(strings.TrimSpace(node.Text)), "")
+		protect := false
+		if hasOrd && ord < frontTopLevelParas {
+			protect = true
+		} else if compactText != "" && preservedTexts[compactText] {
+			protect = true
+		}
+		if protect {
+			out[i].ReviewReason = "template_skeleton_preserved"
+			out[i].Trusted = false
+			out[i].Confidence = 0
+		}
+	}
+	return out
 }

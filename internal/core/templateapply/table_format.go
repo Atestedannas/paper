@@ -160,7 +160,7 @@ func isProtectedCoverOrFormulaTable(tableXML string) bool {
 	}
 	text := paragraphPlainText(tableXML)
 	matches := 0
-	for _, marker := range []string{"题目", "学院", "专业", "班级", "学号", "姓名", "指导教师"} {
+	for _, marker := range []string{"题目", "学院", "院系", "系别", "专业", "班级", "学号", "姓名", "作者", "指导教师", "导师", "Title", "College", "Major", "Author", "Student ID"} {
 		if strings.Contains(text, marker) || strings.Contains(tableXML, ">"+marker+"<") {
 			matches++
 		}

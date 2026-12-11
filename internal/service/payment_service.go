@@ -72,14 +72,14 @@ func (s *paymentService) CreatePayment(orderID uuid.UUID, paymentMethod string, 
 		return nil, nil, errors.New("order has expired")
 	}
 
-	// 幂等：同订单存在 pending 支付记录则复用；切换渠道前先关闭旧渠道订单。
+	// 幂等：同订单存在 pending 支付记录则复用；切换渠道前尽力关闭旧渠道订单，关单失败不阻断用户切渠道。
 	var existing model.PaymentRecord
 	if err := database.DB.
 		Where("order_id = ? AND payment_status = 'pending'", orderID).
 		First(&existing).Error; err == nil {
 		if existing.PaymentMethod != paymentMethod {
-			if err := s.closePendingProviderOrder(existing.PaymentMethod, order.OrderNo); err != nil {
-				return nil, nil, fmt.Errorf("close previous payment order: %w", err)
+			if closeErr := s.closePendingProviderOrder(existing.PaymentMethod, order.OrderNo); closeErr != nil {
+				log.Printf("[PaymentService] close previous %s order %s ignored: %v", existing.PaymentMethod, order.OrderNo, closeErr)
 			}
 			if err := database.DB.Transaction(func(tx *gorm.DB) error {
 				if err := tx.Model(&existing).Updates(map[string]interface{}{
@@ -123,6 +123,8 @@ func (s *paymentService) CreatePayment(orderID uuid.UUID, paymentMethod string, 
 
 	paymentParams, err := s.generatePaymentParams(payment, order, clientIP, paymentMethod, paymentType)
 	if err != nil {
+		// 下单失败时清理刚创建的空占位支付记录，避免污染后续切换支付渠道
+		_ = database.DB.Delete(payment).Error
 		return nil, nil, err
 	}
 
@@ -314,12 +316,16 @@ func (s *paymentService) generateAlipayPaymentParams(payment *model.PaymentRecor
 			"total_amount": order.TotalAmount,
 		}, nil
 	case "auto":
-		result, err := s.generateAlipayPaymentParams(payment, order, "precreate")
-		if err != nil {
-			log.Printf("[AlipayAuto] precreate 失败: %v，降级到 page 模式", err)
-			return s.generateAlipayPaymentParams(payment, order, "page")
+		result, preErr := s.generateAlipayPaymentParams(payment, order, "precreate")
+		if preErr == nil {
+			return result, nil
 		}
-		return result, nil
+		log.Printf("[AlipayAuto] precreate 失败: %v，降级到 page 模式", preErr)
+		pageResult, pageErr := s.generateAlipayPaymentParams(payment, order, "page")
+		if pageErr != nil {
+			return nil, pageErr
+		}
+		return pageResult, nil
 	default:
 		return nil, errors.New("unsupported alipay payment type")
 	}

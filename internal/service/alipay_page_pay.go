@@ -177,10 +177,19 @@ func NewAlipayPagePayService(cfg *config.Config) *AlipayPagePayService {
 }
 
 func (s *AlipayPagePayService) GetGatewayURL() string {
-	if s.config.Alipay.SandboxEnabled {
-		return s.config.Alipay.SandboxGatewayURL
+	if s.config == nil {
+		return "https://openapi.alipay.com/gateway.do"
 	}
-	return s.config.Alipay.GatewayURL
+	if s.config.Alipay.SandboxEnabled {
+		if strings.TrimSpace(s.config.Alipay.SandboxGatewayURL) != "" {
+			return s.config.Alipay.SandboxGatewayURL
+		}
+		return "https://openapi.alipaydev.com/gateway.do"
+	}
+	if strings.TrimSpace(s.config.Alipay.GatewayURL) != "" {
+		return s.config.Alipay.GatewayURL
+	}
+	return "https://openapi.alipay.com/gateway.do"
 }
 
 func (s *AlipayPagePayService) readPrivateKeyFromFile(filePath string) ([]byte, error) {
@@ -506,11 +515,11 @@ func (s *AlipayPagePayService) CreateTradePagePay(order *model.Order, paymentAmo
 	log.Printf("[CreateTradePagePay] GatewayURL: %s", s.GetGatewayURL())
 
 	if !s.isAlipayConfigComplete() {
-		return "", fmt.Errorf("alipay payment config is incomplete or private key is invalid")
+		return "", fmt.Errorf("支付宝未启用或参数配置不完整，请在后台支付设置中核对 AppID 与应用私钥")
 	}
 
-	subject := "论文格式检查服务"
-	body := "论文格式检查服务"
+	subject := "论文格式修正与下载服务"
+	body := "论文格式修正与下载服务"
 	if order.MemberLevel != nil {
 		subject = fmt.Sprintf("购买%s会员", order.MemberLevel.LevelName)
 		body = fmt.Sprintf("购买%s会员，有效期%d天", order.MemberLevel.LevelName, order.MemberLevel.DurationDays)
@@ -557,14 +566,8 @@ func (s *AlipayPagePayService) CreateTradePagePay(order *model.Order, paymentAmo
 	}
 	params["sign"] = sign
 	log.Printf("[CreateTradePagePay] Sign generated successfully, sign length: %d", len(sign))
-	log.Printf("[CreateTradePagePay] All params: %v", params)
 
-	var queryParts []string
-	for k, v := range params {
-		queryParts = append(queryParts, fmt.Sprintf("%s=%s", url.QueryEscape(k), url.QueryEscape(v)))
-	}
-
-	paymentURL := fmt.Sprintf("%s?%s", s.GetGatewayURL(), strings.Join(queryParts, "&"))
+	paymentURL := s.buildQueryURL(params)
 	log.Printf("[CreateTradePagePay] Final payment URL length: %d", len(paymentURL))
 	log.Printf("[CreateTradePagePay] Payment URL (first 500 chars): %s", paymentURL[:minInt(500, len(paymentURL))])
 
@@ -579,11 +582,11 @@ func (s *AlipayPagePayService) CreateTradeWapPay(order *model.Order, paymentAmou
 	log.Printf("[CreateTradeWapPay] GatewayURL: %s", s.GetGatewayURL())
 
 	if !s.isAlipayConfigComplete() {
-		return "", fmt.Errorf("alipay payment config is incomplete or private key is invalid")
+		return "", fmt.Errorf("支付宝未启用或参数配置不完整，请在后台支付设置中核对 AppID 与应用私钥")
 	}
 
-	subject := "论文格式检查服务"
-	body := "论文格式检查服务"
+	subject := "论文格式修正与下载服务"
+	body := "论文格式修正与下载服务"
 	if order.MemberLevel != nil {
 		subject = fmt.Sprintf("购买%s会员", order.MemberLevel.LevelName)
 		body = fmt.Sprintf("购买%s会员，有效期%d天", order.MemberLevel.LevelName, order.MemberLevel.DurationDays)
@@ -630,12 +633,7 @@ func (s *AlipayPagePayService) CreateTradeWapPay(order *model.Order, paymentAmou
 	params["sign"] = sign
 	log.Printf("[CreateTradeWapPay] Sign generated successfully, sign length: %d", len(sign))
 
-	var queryParts []string
-	for k, v := range params {
-		queryParts = append(queryParts, fmt.Sprintf("%s=%s", url.QueryEscape(k), url.QueryEscape(v)))
-	}
-
-	paymentURL := fmt.Sprintf("%s?%s", s.GetGatewayURL(), strings.Join(queryParts, "&"))
+	paymentURL := s.buildQueryURL(params)
 	log.Printf("[CreateTradeWapPay] Final URL length: %d", len(paymentURL))
 	log.Printf("[CreateTradeWapPay] URL (first 500 chars): %s", paymentURL[:minInt(500, len(paymentURL))])
 
@@ -789,11 +787,11 @@ func (s *AlipayPagePayService) CreateTradePrecreate(order *model.Order, paymentA
 	log.Printf("[CreateTradePrecreate] GatewayURL: %s", s.GetGatewayURL())
 
 	if !s.isAlipayConfigComplete() {
-		return "", fmt.Errorf("alipay payment config is incomplete or private key is invalid")
+		return "", fmt.Errorf("支付宝未启用或参数配置不完整，请在后台支付设置中核对 AppID 与应用私钥")
 	}
 
-	subject := "论文格式检查服务"
-	body := "论文格式检查服务"
+	subject := "论文格式修正与下载服务"
+	body := "论文格式修正与下载服务"
 	if order.MemberLevel != nil {
 		subject = fmt.Sprintf("购买%s会员", order.MemberLevel.LevelName)
 		body = fmt.Sprintf("购买%s会员，有效期%d天", order.MemberLevel.LevelName, order.MemberLevel.DurationDays)
@@ -846,12 +844,7 @@ func (s *AlipayPagePayService) CreateTradePrecreate(order *model.Order, paymentA
 	params["sign"] = sign
 	log.Printf("[CreateTradePrecreate] Sign generated successfully, sign length: %d", len(sign))
 
-	var queryParts []string
-	for k, v := range params {
-		queryParts = append(queryParts, fmt.Sprintf("%s=%s", url.QueryEscape(k), url.QueryEscape(v)))
-	}
-
-	requestURL := fmt.Sprintf("%s?%s", s.GetGatewayURL(), strings.Join(queryParts, "&"))
+	requestURL := s.buildQueryURL(params)
 	log.Printf("[CreateTradePrecreate] Request URL (first 500 chars): %s", requestURL[:minInt(500, len(requestURL))])
 
 	// 发送请求到支付宝
@@ -1023,9 +1016,17 @@ func (s *AlipayPagePayService) HandleNotify(params map[string]string) (*AlipayNo
 }
 
 func (s *AlipayPagePayService) buildQueryURL(params map[string]string) string {
-	var queryParts []string
+	keys := make([]string, 0, len(params))
 	for k, v := range params {
-		queryParts = append(queryParts, fmt.Sprintf("%s=%s", url.QueryEscape(k), url.QueryEscape(v)))
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	queryParts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		queryParts = append(queryParts, fmt.Sprintf("%s=%s", url.QueryEscape(k), url.QueryEscape(params[k])))
 	}
 	return fmt.Sprintf("%s?%s", s.GetGatewayURL(), strings.Join(queryParts, "&"))
 }

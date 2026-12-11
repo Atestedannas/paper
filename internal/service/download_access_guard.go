@@ -146,8 +146,8 @@ func (g *DownloadAccessGuard) Authorize(ctx context.Context, jobID, userID uuid.
 		return DownloadAccessResult{Granted: true, Source: model.DownloadSourceMember, ExpiresAt: &exp}, nil
 	}
 
-	// ⑤ 免费额度（复用 user.free_checks，扣减与写入 grant 同事务原子执行）
-	if granted, exp, err := g.tryFreeQuota(ctx, userID, job); err != nil {
+	// ⑤ 免费额度（与后台 free_download_limit 实时联动，扣减与写入 grant 同事务原子执行）
+	if granted, exp, err := g.tryFreeQuota(ctx, userID, job, user.FreeChecks); err != nil {
 		if existingGrant, ok := g.lookupActiveGrant(ctx, job.ID, userID); ok {
 			expVal := grantEffectiveExpiry(existingGrant)
 			return DownloadAccessResult{Granted: true, Source: existingGrant.Source, RefID: existingGrant.RefID, Idempotent: true, ExpiresAt: &expVal}, nil
@@ -312,12 +312,117 @@ func (g *DownloadAccessGuard) tryMember(ctx context.Context, userID uuid.UUID, j
 	return granted, exp, nil
 }
 
-// tryFreeQuota 消耗一次用户免费额度（复用 user.free_checks）。
-// 扣减与 download_grants 写入在同一事务内，失败自动回滚。
-func (g *DownloadAccessGuard) tryFreeQuota(ctx context.Context, userID uuid.UUID, job model.PaperWorkflowJob) (bool, time.Time, error) {
+// configuredFreeDownloadLimit 读取后台显式配置的免费次数上限。
+// 返回 (次数上限, 是否已显式配置)。若两处配置均未设置（如精简测试库），返回 (0, false) 以兼容按 users.free_checks 校验。
+func (g *DownloadAccessGuard) configuredFreeDownloadLimit(ctx context.Context) (int, bool) {
+	if settings, err := g.paymentSettings(ctx); err == nil {
+		if raw, exists := settings[SettingFreeDownloadLimit]; exists && raw != nil {
+			if parsed, ok := parseConfigInt(raw); ok {
+				if parsed < 0 {
+					return 0, true
+				}
+				return parsed, true
+			}
+		}
+	}
+	var setting model.SystemSetting
+	if err := g.db.WithContext(ctx).Where("key = ?", SettingFreeDownloadLimit).First(&setting).Error; err == nil {
+		trimmed := strings.TrimSpace(setting.Value)
+		if trimmed != "" {
+			val := intFromSettingValue(trimmed)
+			if val < 0 {
+				val = 0
+			}
+			return val, true
+		}
+	}
+	return 0, false
+}
+
+// EffectiveFreeQuotaRemaining 实时计算用户当前剩余可用免费下载次数（绝不依赖前端缓存）。
+// 当后台显式配置了 free_download_limit：
+//   - 若为 0：全站所有用户（含老账号残留余额）均返回 0；
+//   - 若 > 0：按 max(0, free_download_limit - 该用户历史消耗 free_quota 次数) 实时计算。
+func (g *DownloadAccessGuard) EffectiveFreeQuotaRemaining(ctx context.Context, userID uuid.UUID) int {
+	if g == nil || g.db == nil || userID == uuid.Nil {
+		return 0
+	}
+	var user model.User
+	userFreeChecks := 0
+	if err := g.db.WithContext(ctx).Select("free_checks").First(&user, "id = ?", userID).Error; err == nil {
+		userFreeChecks = user.FreeChecks
+	}
+	return g.effectiveFreeQuotaRemainingWithDB(ctx, g.db, userID, userFreeChecks)
+}
+
+func (g *DownloadAccessGuard) effectiveFreeQuotaRemainingWithDB(ctx context.Context, db *gorm.DB, userID uuid.UUID, userFreeChecks int) int {
+	limit, configured := g.configuredFreeDownloadLimit(ctx)
+	if !configured {
+		if userFreeChecks < 0 {
+			return 0
+		}
+		return userFreeChecks
+	}
+	if limit <= 0 {
+		return 0
+	}
+	var usedCount int64
+	if err := db.WithContext(ctx).Model(&model.DownloadGrant{}).
+		Where("user_id = ? AND source = ?", userID, model.DownloadSourceFreeQuota).
+		Count(&usedCount).Error; err != nil {
+		return 0
+	}
+	rem := limit - int(usedCount)
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+// tryFreeQuota 消耗一次用户免费额度。
+// 扣减/计数校验与 download_grants 写入在同一事务内，失败自动回滚。
+func (g *DownloadAccessGuard) tryFreeQuota(ctx context.Context, userID uuid.UUID, job model.PaperWorkflowJob, _ int) (bool, time.Time, error) {
 	granted := false
 	var exp time.Time
+	limit, configured := g.configuredFreeDownloadLimit(ctx)
+	if configured && limit <= 0 {
+		return false, time.Time{}, nil
+	}
+
 	err := g.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if configured {
+			// 锁住用户行串行化同一账号的并发免费额度扣减
+			var userRow model.User
+			if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
+				Select("id").First(&userRow, "id = ?", userID).Error; err != nil {
+				return err
+			}
+			var usedCount int64
+			if err := tx.WithContext(ctx).Model(&model.DownloadGrant{}).
+				Where("user_id = ? AND source = ?", userID, model.DownloadSourceFreeQuota).
+				Count(&usedCount).Error; err != nil {
+				return err
+			}
+			if int(usedCount) >= limit {
+				return nil
+			}
+			now := time.Now()
+			exp = now.Add(model.DownloadGrantTTL)
+			if err := g.grantInTxWithTime(ctx, tx, job, model.DownloadSourceFreeQuota, nil, now, exp); err != nil {
+				return err
+			}
+			newRem := limit - int(usedCount) - 1
+			if newRem < 0 {
+				newRem = 0
+			}
+			if err := tx.WithContext(ctx).Model(&model.User{}).Where("id = ?", userID).
+				UpdateColumn("free_checks", newRem).Error; err != nil {
+				return err
+			}
+			granted = true
+			return nil
+		}
+
 		result := tx.WithContext(ctx).Model(&model.User{}).
 			Where("id = ? AND free_checks > 0", userID).
 			UpdateColumn("free_checks", gorm.Expr("free_checks - 1"))
@@ -430,7 +535,7 @@ func (g *DownloadAccessGuard) GetDownloadStatus(ctx context.Context, jobID, user
 	status := &DownloadStatusResult{
 		IsFreeService:      serviceFree,
 		IsPrivileged:       isPrivileged,
-		FreeQuotaRemaining: user.FreeChecks,
+		FreeQuotaRemaining: g.effectiveFreeQuotaRemainingWithDB(ctx, g.db, userID, user.FreeChecks),
 		Price:              price,
 	}
 
@@ -514,7 +619,7 @@ func (g *DownloadAccessGuard) UnlockWithFreeQuota(ctx context.Context, jobID, us
 		return DownloadAccessResult{Granted: true, Source: model.DownloadSourceMember, ExpiresAt: &exp}, nil
 	}
 
-	if granted, exp, err := g.tryFreeQuota(ctx, userID, job); err != nil {
+	if granted, exp, err := g.tryFreeQuota(ctx, userID, job, user.FreeChecks); err != nil {
 		return DownloadAccessResult{}, err
 	} else if granted {
 		return DownloadAccessResult{Granted: true, Source: model.DownloadSourceFreeQuota, ExpiresAt: &exp}, nil

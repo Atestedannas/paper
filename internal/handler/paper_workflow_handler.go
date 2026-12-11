@@ -104,27 +104,27 @@ func (h *PaperWorkflowHandler) CompileTemplate(c *gin.Context) {
 		file, err = c.FormFile("file")
 	}
 	if err != nil {
-		utils.ErrorResponse(c, http.StatusBadRequest, "template file is required", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "请选择要上传的模板文件", err.Error())
 		return
 	}
 	if !strings.EqualFold(filepath.Ext(file.Filename), ".docx") {
-		utils.ErrorResponse(c, http.StatusBadRequest, "only .docx files are supported", "")
+		utils.ErrorResponse(c, http.StatusBadRequest, "仅支持上传 .docx 格式的模板文件，请先另存为 .docx", "")
 		return
 	}
 	safeName := filepath.Base(file.Filename)
 	inputDir := filepath.Join("uploads", "workflow_templates")
 	if err := os.MkdirAll(inputDir, 0755); err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "failed to prepare template directory", err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "创建模板目录失败，请稍后重试", err.Error())
 		return
 	}
 	inputPath := filepath.Join(inputDir, uuid.New().String()+"_"+safeName)
 	if err := c.SaveUploadedFile(file, inputPath); err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "failed to save template file", err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "保存模板文件失败，请稍后重试", err.Error())
 		return
 	}
 	if err := ooxmlpkg.Validate(inputPath); err != nil {
 		_ = os.Remove(inputPath)
-		utils.ErrorResponse(c, http.StatusBadRequest, "unsafe or invalid DOCX", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "模板文件格式无效或已损坏，请上传有效的 .docx 文件（若由 .doc/.wps 改名而来，请先用 Word 另存为 .docx）", err.Error())
 		return
 	}
 
@@ -167,34 +167,34 @@ func (h *PaperWorkflowHandler) CreatePaperJob(c *gin.Context) {
 		file, err = c.FormFile("file")
 	}
 	if err != nil {
-		utils.ErrorResponse(c, http.StatusBadRequest, "paper file is required", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "请选择要上传的论文文件", err.Error())
 		return
 	}
 	if !strings.EqualFold(filepath.Ext(file.Filename), ".docx") {
-		utils.ErrorResponse(c, http.StatusBadRequest, "only .docx files are supported", "")
+		utils.ErrorResponse(c, http.StatusBadRequest, "仅支持上传 .docx 格式的 Word 文档，请先在 Word/WPS 中另存为 .docx", "")
 		return
 	}
 
 	complianceContext, err := formatcheck.DecodeContext(c.PostForm("compliance_context"))
 	if err != nil {
-		utils.ErrorResponse(c, http.StatusBadRequest, "invalid compliance_context", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "合规上下文参数无效", err.Error())
 		return
 	}
 	safeName := filepath.Base(file.Filename)
 	storedName := uuid.New().String() + "_" + safeName
 	inputDir := filepath.Join("uploads", "workflow_inputs", userID.String())
 	if err := os.MkdirAll(inputDir, 0755); err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "failed to prepare upload directory", err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "准备上传目录失败，请稍后重试", err.Error())
 		return
 	}
 	inputPath := filepath.Join(inputDir, storedName)
 	if err := c.SaveUploadedFile(file, inputPath); err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "failed to save paper file", err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "保存论文文件失败，请稍后重试", err.Error())
 		return
 	}
 	if err := ooxmlpkg.Validate(inputPath); err != nil {
 		_ = os.Remove(inputPath)
-		utils.ErrorResponse(c, http.StatusBadRequest, "unsafe or invalid DOCX", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "文件格式无效或已损坏：请上传有效的 .docx 文档（若由 .doc/.wps 直接改扩展名而来，请先另存为 .docx）", err.Error())
 		return
 	}
 	var templateID uuid.UUID
@@ -208,7 +208,7 @@ func (h *PaperWorkflowHandler) CreatePaperJob(c *gin.Context) {
 
 	if err != nil {
 		_ = os.Remove(inputPath)
-		utils.ErrorResponse(c, http.StatusBadRequest, "invalid template_id", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "所选学校模板无效，请重新选择模板", err.Error())
 		return
 	}
 
@@ -603,7 +603,7 @@ func (h *PaperWorkflowHandler) DownloadJob(c *gin.Context) {
 			"service_type":   "paper_download",
 			"price":          access.Price,
 			"job_id":         job.ID.String(),
-			"free_remaining": h.freeChecksRemaining(userID),
+			"free_remaining": h.accessGuard().EffectiveFreeQuotaRemaining(c.Request.Context(), userID),
 			"channels":       channels,
 			"accepts":        accepts,
 		})
@@ -619,6 +619,8 @@ func (h *PaperWorkflowHandler) DownloadJob(c *gin.Context) {
 // GetDownloadStatus GET /api/v2/jobs/:job_id/download-status
 // 只读查询该任务在 30 分钟窗口内是否已解锁、售价、用户剩余免费次数、可用支付渠道及邮箱投递能力。
 func (h *PaperWorkflowHandler) GetDownloadStatus(c *gin.Context) {
+	c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
+	c.Header("Pragma", "no-cache")
 	if h == nil || h.svc == nil {
 		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, "")
 		return
@@ -1030,9 +1032,9 @@ func (h *PaperWorkflowHandler) respondWorkflowError(c *gin.Context, err error) {
 	case errors.Is(err, service.ErrInvalidJobID):
 		utils.ErrorResponse(c, http.StatusBadRequest, "invalid job id", err.Error())
 	case errors.Is(err, service.ErrInvalidPaperUpload):
-		utils.ErrorResponse(c, http.StatusBadRequest, "invalid paper upload", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "论文文件上传无效，请确认是有效的 .docx 文档", err.Error())
 	case errors.Is(err, service.ErrTemplateDOCXMissing):
-		utils.ErrorResponse(c, http.StatusUnprocessableEntity, "selected template is not usable", err.Error())
+		utils.ErrorResponse(c, http.StatusUnprocessableEntity, "所选模板暂不可用，请重新选择或上传有效模板", err.Error())
 	case errors.Is(err, service.ErrServiceUnavailable):
 		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, err.Error())
 	case errors.Is(err, gorm.ErrRecordNotFound):

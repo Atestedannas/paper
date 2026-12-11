@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/paper-format-checker/backend/internal/core/templateskeleton"
 	"github.com/paper-format-checker/backend/internal/core/verify"
 )
 
@@ -118,6 +119,20 @@ func workflowTraceCategory(ruleID string) string {
 	default:
 		return summaryCategoryOther
 	}
+}
+
+// buildWorkflowJobSummaryWithSkeleton 在统计基础上附加模板前置骨架补齐动作与缺失封面字段提示。
+func buildWorkflowJobSummaryWithSkeleton(audit workflowRuleAudit, result verify.Result, graftReport *templateskeleton.GraftReport) WorkflowJobSummary {
+	summary := buildWorkflowJobSummary(audit, result)
+	if graftReport != nil {
+		if len(graftReport.AppliedActions) > 0 {
+			summary.SkeletonActions = append([]string(nil), graftReport.AppliedActions...)
+		}
+		if len(graftReport.MissingCoverFields) > 0 {
+			summary.MissingCoverFields = append([]string(nil), graftReport.MissingCoverFields...)
+		}
+	}
+	return summary
 }
 
 // mustWorkflowJSON 序列化聚合统计。失败时返回 "{}" 而不是 panic：

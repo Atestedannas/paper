@@ -141,6 +141,48 @@ func MergeSourcePackageResources(srcPkg, dstPkg *ooxmlpkg.DocxPackage, xmlBlocks
 	return out, nil
 }
 
+// MergeFrontMatterPackageResources 将模板包 srcPkg 中被 xmlBlocks（封面校徽、校名图、声明页等）
+// 引用的媒体资源、关系 rId、书签 ID 与编号定义无损并入学生包 dstPkg，并重写 xmlBlocks 中的引用 ID。
+// 与 MergeSourcePackageResources 不同之处在于：保留封面/声明块内显式分节符，不强制剥离 <w:sectPr>。
+func MergeFrontMatterPackageResources(srcPkg, dstPkg *ooxmlpkg.DocxPackage, xmlBlocks []string) ([]string, error) {
+	if srcPkg == nil || dstPkg == nil || len(xmlBlocks) == 0 {
+		return xmlBlocks, nil
+	}
+	out := append([]string(nil), xmlBlocks...)
+
+	// 1. 迁移主文档关系 rId 与媒体/外部链接目标（自动避让同名 media 并补充 Content_Types）
+	ridMap, err := mergeRelationshipsAndMedia(srcPkg, dstPkg, docRelsPart, out)
+	if err != nil {
+		return nil, err
+	}
+	if len(ridMap) > 0 {
+		for i, blk := range out {
+			out[i] = remapRIDsInXML(blk, ridMap)
+		}
+	}
+
+	// 2. 重映射书签 ID 防止与目标包已有书签冲突
+	bookmarkMap := allocateBookmarkIDMap(dstPkg, out)
+	if len(bookmarkMap) > 0 {
+		for i, blk := range out {
+			out[i] = remapBookmarkIDsInXML(blk, bookmarkMap)
+		}
+	}
+
+	// 3. 迁移列表多级编号定义 (numId -> abstractNumId) 并重写引用 numId
+	numMap, err := mergeNumberingDefinitions(srcPkg, dstPkg, out)
+	if err != nil {
+		return nil, err
+	}
+	if len(numMap) > 0 {
+		for i, blk := range out {
+			out[i] = remapNumIDsInXML(blk, numMap)
+		}
+	}
+
+	return out, nil
+}
+
 func mergeRelationshipsAndMedia(srcPkg, dstPkg *ooxmlpkg.DocxPackage, relsPath string, xmlBlocks []string) (map[string]string, error) {
 	neededRIDs := collectReferencedRIDs(xmlBlocks)
 	if len(neededRIDs) == 0 {

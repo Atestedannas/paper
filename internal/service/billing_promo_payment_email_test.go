@@ -432,3 +432,133 @@ func TestFileCleanupService(t *testing.T) {
 		t.Fatalf("template directory must never be touched: %v", err)
 	}
 }
+
+func TestFreeDownloadLimitZeroDisablesLegacyUserFreeChecks(t *testing.T) {
+	db := openGuardTestDB(t)
+	oldDB := database.DB
+	database.DB = db
+	defer func() { database.DB = oldDB }()
+
+	// 老账号数据库里历史残留 free_checks = 2
+	job1, user := seedJobAndUser(t, db, "user", 2)
+	guard := NewDownloadAccessGuard(db)
+	settingSvc := &systemSettingService{}
+
+	// 1. 后台设为免费 1 次、单次售价 20 元 -> 实时剩余应为 1，而不是老账号的 2
+	isFree := false
+	price := 20.0
+	limit := 1
+	if err := settingSvc.UpdateBillingConfig(&isFree, &price, &limit, nil, nil); err != nil {
+		t.Fatalf("UpdateBillingConfig(limit=1): %v", err)
+	}
+	st1, err := guard.GetDownloadStatus(context.Background(), job1.ID, user.ID)
+	if err != nil {
+		t.Fatalf("GetDownloadStatus: %v", err)
+	}
+	if st1.FreeQuotaRemaining != 1 {
+		t.Fatalf("FreeQuotaRemaining = %d, want 1 (should obey system free_download_limit)", st1.FreeQuotaRemaining)
+	}
+
+	// 2. 消费这 1 次免费次数后，实时剩余变为 0
+	res1, err := guard.UnlockWithFreeQuota(context.Background(), job1.ID, user.ID)
+	if err != nil || !res1.Granted || res1.Source != model.DownloadSourceFreeQuota {
+		t.Fatalf("UnlockWithFreeQuota = %+v, err=%v", res1, err)
+	}
+	paper2 := model.Paper{ID: uuid.New(), UserID: user.ID, Title: "p2", FilePath: "f2.docx", FileName: "f2.docx", FileSize: 1, FileType: "docx"}
+	if err := db.Create(&paper2).Error; err != nil {
+		t.Fatal(err)
+	}
+	job2 := model.PaperWorkflowJob{
+		ID: uuid.New(), PaperID: paper2.ID, UserID: user.ID, CompiledTemplateID: uuid.New(),
+		Status: "verified_pass", Stage: "verified", DownloadPath: "out/f2.docx",
+		VerifyResultJSON: "{}", ResultSummaryJSON: "{}",
+	}
+	if err := db.Create(&job2).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. 此时老账号表字段即使仍被改成 1，后台把 free_download_limit 改为 0 后：
+	//    必须全站强制返回剩余 0 且禁止免费抵扣！
+	_ = db.Model(&model.User{}).Where("id = ?", user.ID).UpdateColumn("free_checks", 1).Error
+	zeroLimit := 0
+	if err := settingSvc.UpdateBillingConfig(&isFree, &price, &zeroLimit, nil, nil); err != nil {
+		t.Fatalf("UpdateBillingConfig(limit=0): %v", err)
+	}
+	st2, err := guard.GetDownloadStatus(context.Background(), job2.ID, user.ID)
+	if err != nil {
+		t.Fatalf("GetDownloadStatus(limit=0): %v", err)
+	}
+	if st2.FreeQuotaRemaining != 0 {
+		t.Fatalf("FreeQuotaRemaining with limit=0 = %d, want 0", st2.FreeQuotaRemaining)
+	}
+	denied, err := guard.Authorize(context.Background(), job2.ID, user.ID)
+	if err != nil {
+		t.Fatalf("Authorize(limit=0): %v", err)
+	}
+	if denied.Granted {
+		t.Fatalf("expected denied when free_download_limit=0, got %+v", denied)
+	}
+
+	// 4. 后台改回 limit=2 -> 用过 1 次的用户实时还剩 1 次并可正常解锁
+	twoLimit := 2
+	if err := settingSvc.UpdateBillingConfig(&isFree, &price, &twoLimit, nil, nil); err != nil {
+		t.Fatalf("UpdateBillingConfig(limit=2): %v", err)
+	}
+	st3, err := guard.GetDownloadStatus(context.Background(), job2.ID, user.ID)
+	if err != nil || st3.FreeQuotaRemaining != 1 {
+		t.Fatalf("GetDownloadStatus(limit=2) = %+v, err=%v", st3, err)
+	}
+	res2, err := guard.Authorize(context.Background(), job2.ID, user.ID)
+	if err != nil || !res2.Granted || res2.Source != model.DownloadSourceFreeQuota {
+		t.Fatalf("Authorize(limit=2) = %+v, err=%v", res2, err)
+	}
+}
+
+func TestWechatPlaceholderEnvDoesNotEnableChannel(t *testing.T) {
+	db := openSettingTestDB(t)
+	oldDB := database.DB
+	database.DB = db
+	defer func() { database.DB = oldDB }()
+
+	svc := NewWechatV3NativeService(&config.Config{
+		Wechat: config.WechatConfig{
+			AppID:     "your_wechat_app_id",
+			MchID:     "your_mch_id",
+			ApiKey:    "your_api_key_placeholder",
+			NotifyURL: "https://example.com/notify",
+		},
+	})
+	if svc.IsReadyForV3() || svc.IsLegacyV2Fallback() {
+		t.Fatal("placeholder wechat env config must never enable wechat channel")
+	}
+}
+
+func TestAlipayPagePayURLSkipsEmptyParams(t *testing.T) {
+	privKey, err := rsa.GenerateKey(crand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privDER, _ := x509.MarshalPKCS8PrivateKey(privKey)
+	privPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER}))
+
+	svc := NewAlipayPagePayService(&config.Config{
+		Alipay: config.AlipayConfig{
+			AppID:         "2021000123456789",
+			AppPrivateKey: privPEM,
+			GatewayURL:    "https://openapi.alipay.com/gateway.do",
+			SignType:      "RSA2",
+			NotifyURL:     "https://api.example.com/api/v1/payment/alipay/callback",
+			ReturnURL:     "",
+		},
+	})
+	urlStr, err := svc.CreateTradePagePay(&model.Order{OrderNo: "ORD_PAGE_001"}, 20.0)
+	if err != nil {
+		t.Fatalf("CreateTradePagePay: %v", err)
+	}
+	if strings.Contains(urlStr, "return_url=") {
+		t.Fatalf("empty return_url must not appear in gateway query string: %s", urlStr)
+	}
+	if !strings.HasPrefix(urlStr, "https://openapi.alipay.com/gateway.do?") {
+		t.Fatalf("unexpected gateway URL: %s", urlStr)
+	}
+}
