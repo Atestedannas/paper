@@ -907,9 +907,13 @@ func buildAllowedOriginMatcher(cfg *config.Config) func(string) bool {
 	if cfg != nil {
 		for _, candidate := range []string{
 			cfg.Wechat.RedirectURL,
+			cfg.Wechat.NotifyURL,
 			cfg.Alipay.RedirectURL,
 			cfg.Alipay.QRRedirectURL,
 			cfg.Alipay.ReturnURL,
+			// 支付宝异步通知地址通常是前端主站域名（如 https://liyian.top），
+			// 前端页面从该域名跨子域调用 api 子域，必须一并放行，否则浏览器 CORS 拦截。
+			cfg.Alipay.NotifyURL,
 		} {
 			if origin := extractNormalizedOrigin(candidate); origin != "" {
 				allowed[origin] = true
