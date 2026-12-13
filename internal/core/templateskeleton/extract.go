@@ -9,6 +9,7 @@ import (
 
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
 	"github.com/paper-format-checker/backend/internal/core/templateprofile"
+	"github.com/paper-format-checker/backend/internal/core/transplant"
 )
 
 var (
@@ -148,10 +149,22 @@ func ExtractTemplateSkeleton(ctx context.Context, templatePath string, preferred
 		skel.KeywordsEN.Separator = detectKeywordSeparator(elements[kwENIdx], ",  ")
 	}
 
-	// 5. 目录标题提取
+	// 5. 目录标题与目录收录无编号标题规则提取
 	if tocIdx >= 0 {
 		skel.HasTOC = true
 		skel.TOCHeadingElement = stripInlineTemplateInstructions(elements[tocIdx])
+		tocEnd := bodyStartIdx
+		if tocEnd < tocIdx+1 || tocEnd > len(elements) {
+			tocEnd = len(elements)
+		}
+		var tocLines []string
+		for _, el := range elements[tocIdx+1 : tocEnd] {
+			txt := strings.TrimSpace(extractPlainText(stripInlineTemplateInstructions(el)))
+			if txt != "" {
+				tocLines = append(tocLines, txt)
+			}
+		}
+		skel.TOCIncludedUnnumbered = transplant.ExtractTemplateTOCUnnumberedCategories(tocLines)
 	}
 
 	// 6. 页眉动态占位符扫描

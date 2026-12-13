@@ -3,7 +3,9 @@ package handler
 import (
 	"fmt"
 	"log"
+	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -140,11 +142,15 @@ func (h *OrderHandler) GetOrdersByUserID(c *gin.Context) {
 	})
 }
 
-// UpdateOrderStatus 更新订单状态
+// UpdateOrderStatus 更新订单状态（仅限管理员调用，纵深防御校验权限与订单ID一致性）
 func (h *OrderHandler) UpdateOrderStatus(c *gin.Context) {
-	// 解析请求数据
+	if !isAdminRequest(c) {
+		utils.ErrorResponse(c, http.StatusForbidden, "仅管理员可修改订单状态", "")
+		return
+	}
+
 	var req struct {
-		OrderID       uuid.UUID `json:"order_id" binding:"required"`
+		OrderID       uuid.UUID `json:"order_id"`
 		OrderStatus   string    `json:"order_status" binding:"required"`
 		PaymentStatus string    `json:"payment_status" binding:"required"`
 	}
@@ -154,7 +160,26 @@ func (h *OrderHandler) UpdateOrderStatus(c *gin.Context) {
 		return
 	}
 
-	if err := h.orderService.UpdateOrderStatus(req.OrderID, req.OrderStatus, req.PaymentStatus); err != nil {
+	pathIDRaw := strings.TrimSpace(c.Param("id"))
+	targetOrderID := req.OrderID
+	if pathIDRaw != "" {
+		pathID, err := uuid.Parse(pathIDRaw)
+		if err != nil || pathID == uuid.Nil {
+			utils.BadRequest(c, "invalid order id")
+			return
+		}
+		if req.OrderID != uuid.Nil && req.OrderID != pathID {
+			utils.BadRequest(c, "order_id mismatch")
+			return
+		}
+		targetOrderID = pathID
+	}
+	if targetOrderID == uuid.Nil {
+		utils.BadRequest(c, "order_id is required")
+		return
+	}
+
+	if err := h.orderService.UpdateOrderStatus(targetOrderID, req.OrderStatus, req.PaymentStatus); err != nil {
 		utils.InternalServerError(c, err.Error())
 		return
 	}

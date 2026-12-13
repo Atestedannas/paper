@@ -119,3 +119,102 @@ func TestOrderAndPaymentRequireOwner(t *testing.T) {
 		})
 	}
 }
+
+type paymentDetailTestService struct {
+	ownedPaymentTestService
+	payment *model.PaymentRecord
+}
+
+func (s *paymentDetailTestService) GetPaymentByID(id uuid.UUID) (*model.PaymentRecord, error) {
+	return s.payment, nil
+}
+
+type orderUpdateSpyService struct {
+	ownedOrderTestService
+	updateCalls int
+}
+
+func (s *orderUpdateSpyService) UpdateOrderStatus(id uuid.UUID, orderStatus, paymentStatus string) error {
+	s.updateCalls++
+	return nil
+}
+
+func TestPaymentGetByIDAndOrderStatusRequireAuthz(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	owner := uuid.New()
+	other := uuid.New()
+	orderID := uuid.New()
+	paymentID := uuid.New()
+
+	t.Run("GET /payment/:id enforces ownership", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			userID uuid.UUID
+			role   string
+			want   int
+		}{
+			{"owner", owner, "user", http.StatusOK},
+			{"admin", uuid.New(), "admin", http.StatusOK},
+			{"other user", other, "user", http.StatusNotFound},
+			{"unauthenticated", uuid.Nil, "", http.StatusUnauthorized},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				payments := &paymentDetailTestService{
+					payment: &model.PaymentRecord{
+						ID:            paymentID,
+						OrderID:       orderID,
+						TransactionID: "secret-tx-9999",
+						PaymentAmount: 99.5,
+						Order:         model.Order{ID: orderID, UserID: owner},
+					},
+				}
+				h := &PaymentHandler{paymentService: payments}
+				router := gin.New()
+				router.Use(func(c *gin.Context) {
+					if tc.userID != uuid.Nil {
+						c.Set("user_id", tc.userID)
+						c.Set("role", tc.role)
+					}
+				})
+				router.GET("/payment/:id", h.GetPaymentByID)
+
+				req := httptest.NewRequest(http.MethodGet, "/payment/"+paymentID.String(), nil)
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, req)
+
+				if w.Code != tc.want {
+					t.Fatalf("status = %d, want %d: %s", w.Code, tc.want, w.Body.String())
+				}
+				if tc.want != http.StatusOK && strings.Contains(w.Body.String(), "secret-tx-9999") {
+					t.Fatalf("leaked transaction id in unauthorized response: %s", w.Body.String())
+				}
+			})
+		}
+	})
+
+	t.Run("UpdateOrderStatus blocks non-admin users", func(t *testing.T) {
+		spy := &orderUpdateSpyService{
+			ownedOrderTestService: ownedOrderTestService{order: &model.Order{ID: orderID, UserID: owner}},
+		}
+		h := &OrderHandler{orderService: spy}
+		router := gin.New()
+		router.Use(func(c *gin.Context) {
+			c.Set("user_id", owner)
+			c.Set("role", "user")
+		})
+		router.PUT("/order/:id/status", h.UpdateOrderStatus)
+
+		req := httptest.NewRequest(http.MethodPut, "/order/"+orderID.String()+"/status",
+			strings.NewReader(`{"order_id":"`+orderID.String()+`","order_status":"completed","payment_status":"paid"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for non-admin user, got %d: %s", w.Code, w.Body.String())
+		}
+		if spy.updateCalls != 0 {
+			t.Fatalf("UpdateOrderStatus mutated order for non-admin user: calls=%d", spy.updateCalls)
+		}
+	})
+}

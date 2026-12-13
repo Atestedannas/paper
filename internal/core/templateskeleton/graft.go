@@ -3,6 +3,7 @@ package templateskeleton
 import (
 	"context"
 	"fmt"
+	"html"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -276,7 +277,7 @@ func GraftFrontMatter(ctx context.Context, templatePath string, studentOutputPat
 		cursor = student.BodyStartIndex
 	}
 	if skel.HasTOC && !student.HasTOC && student.BodyStartIndex < len(elements) {
-		tocBlocks := buildMissingTOCElems(skel.TOCHeadingElement)
+		tocBlocks := buildMissingTOCElems(skel.TOCHeadingElement, elements[student.BodyStartIndex:], skel.TOCIncludedUnnumbered)
 		rebuiltFront = append(rebuiltFront, tocBlocks...)
 		protectedFrontCount += len(tocBlocks)
 		report.Changed = true
@@ -694,19 +695,90 @@ func renderAlignedSection(spec InlineSectionSkeleton, paras []string, isKeywords
 	return nil, false
 }
 
-func buildMissingTOCElems(tocHeadingXML string) []string {
+var (
+	tocArabicHeadingRegex = regexp.MustCompile(`^([1-9]\d*(?:\.\d+){0,2})\s+\S+`)
+	tocCNChapterRegex     = regexp.MustCompile(`^第[一二三四五六七八九十百零]+章\s*\S*`)
+)
+
+type tocCachedItem struct {
+	title string
+	level int
+}
+
+func extractCachedTOCEntriesFromBody(bodyElems []string, allowedUnnumbered map[string]bool) []tocCachedItem {
+	items := make([]tocCachedItem, 0, 24)
+	seen := make(map[string]bool)
+	for _, el := range bodyElems {
+		if !strings.HasPrefix(strings.TrimSpace(el), "<w:p") {
+			continue
+		}
+		text := strings.TrimSpace(strings.Join(strings.Fields(extractPlainText(el)), " "))
+		if text == "" || len([]rune(text)) > 48 {
+			continue
+		}
+		// 跳过明显属于正文句子的文本（以中文句末标点结尾）
+		if strings.HasSuffix(text, "。") || strings.HasSuffix(text, "；") || strings.HasSuffix(text, "，") {
+			continue
+		}
+		level := 0
+		display := text
+		if m := tocArabicHeadingRegex.FindStringSubmatch(text); len(m) == 2 {
+			dots := strings.Count(m[1], ".")
+			if dots <= 2 {
+				level = dots + 1
+			}
+		} else if tocCNChapterRegex.MatchString(text) {
+			level = 1
+		} else if transplant.MatchAllowedUnnumberedTOCHeading(text, allowedUnnumbered) {
+			level = 1
+			display = transplant.NormalizeUnnumberedTOCHeadingDisplay(text)
+		}
+		if level == 0 || display == "" || seen[display] {
+			continue
+		}
+		seen[display] = true
+		items = append(items, tocCachedItem{title: display, level: level})
+	}
+	return items
+}
+
+func buildMissingTOCElems(tocHeadingXML string, bodyElems []string, allowedUnnumbered map[string]bool) []string {
 	heading := strings.TrimSpace(tocHeadingXML)
 	if heading == "" {
 		heading = `<w:p><w:pPr><w:pageBreakBefore/><w:jc w:val="center"/></w:pPr><w:r><w:t>目      录</w:t></w:r></w:p>`
 	} else {
 		heading = prependPageBreakBefore(stripPageBreakAndSectPrPreserveBreak(heading))
 	}
-	tocFieldPara := `<w:p><w:pPr><w:pStyle w:val="TOC1"/><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr>` +
-		`<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r>` +
-		`<w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r>` +
-		`<w:r><w:fldChar w:fldCharType="separate"/></w:r>` +
-		`<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`
-	return []string{heading, tocFieldPara}
+	entries := extractCachedTOCEntriesFromBody(bodyElems, allowedUnnumbered)
+	if len(entries) == 0 {
+		tocFieldPara := `<w:p><w:pPr><w:pStyle w:val="TOC1"/><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr>` +
+			`<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r>` +
+			`<w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r>` +
+			`<w:r><w:fldChar w:fldCharType="separate"/></w:r>` +
+			`<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`
+		return []string{heading, tocFieldPara}
+	}
+
+	out := make([]string, 0, len(entries)+3)
+	out = append(out, heading)
+	// TOC 域起始段（带 dirty=true，Word/LibreOffice 刷新时用真实页码替换 separate..end 之间条目，未刷新时直接展示下方缓存条目）
+	out = append(out, `<w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p>`)
+	for _, entry := range entries {
+		styleID := fmt.Sprintf("TOC%d", entry.level)
+		escaped := html.EscapeString(entry.title)
+		tTag := `<w:t>` + escaped + `</w:t>`
+		if strings.Contains(entry.title, " ") {
+			tTag = `<w:t xml:space="preserve">` + escaped + `</w:t>`
+		}
+		out = append(out, fmt.Sprintf(
+			`<w:p><w:pPr><w:pStyle w:val="%s"/><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9000"/></w:tabs></w:pPr>`+
+				`<w:r>%s</w:r><w:r><w:tab/></w:r><w:r><w:t>1</w:t></w:r></w:p>`,
+			styleID, tTag,
+		))
+	}
+	// TOC 域结束段兼节尾分节符（保证整个目录位于独立分节，后续正文另页起）
+	out = append(out, `<w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`)
+	return out
 }
 
 func stripPageBreakAndSectPrPreserveBreak(paraXML string) string {

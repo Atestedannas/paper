@@ -19,7 +19,7 @@ const (
 	defaultRightMarginTwips  = 1800
 	minPrintableWidthTwips   = 2880
 	tableThreeLineTopSize    = 12 // 1.5pt fallback when template declares three-line in text only
-	tableThreeLineHeaderSize = 6  // 0.75pt
+	tableThreeLineHeaderSize = 8  // 1pt
 	tableThreeLineBottomSize = 12 // 1.5pt
 	longCellProseRunesThresh = 36
 	overtallRowRunesThresh   = 220

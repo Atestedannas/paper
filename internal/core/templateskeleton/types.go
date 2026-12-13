@@ -62,8 +62,9 @@ type TemplateSkeleton struct {
 	AbstractEN InlineSectionSkeleton `json:"abstract_en"`
 	KeywordsEN InlineSectionSkeleton `json:"keywords_en"`
 
-	HasTOC            bool   `json:"has_toc"`
-	TOCHeadingElement string `json:"-"`
+	HasTOC                  bool            `json:"has_toc"`
+	TOCHeadingElement       string          `json:"-"`
+	TOCIncludedUnnumbered   map[string]bool `json:"toc_included_unnumbered,omitempty"`
 
 	HeaderHasDynamicPlaceholder bool     `json:"header_has_dynamic_placeholder"`
 	HeaderPlaceholderTokens     []string `json:"header_placeholder_tokens,omitempty"`

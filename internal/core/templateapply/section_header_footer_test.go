@@ -82,3 +82,93 @@ func TestApplyMultiSectionHeaderFooterAndPageNumbering(t *testing.T) {
 		t.Errorf("expected evenAndOddHeaders in word/settings.xml: %s", string(settings))
 	}
 }
+
+func TestApplyMultiSectionHeaderFooter_SingleSectionDocFollowsTemplatePolicy(t *testing.T) {
+	t.Run("splits single-section student paper according to template cover/front/toc/body requirements", func(t *testing.T) {
+		doc := `<w:p w14:paraId="C001"><w:r><w:t>本科毕业论文 学号 2026001</w:t></w:r></w:p>` +
+			`<w:p w14:paraId="A001"><w:r><w:t>摘要：本文研究文档排版引擎。</w:t></w:r></w:p>` +
+			`<w:p w14:paraId="T001"><w:r><w:t>目录</w:t></w:r></w:p>` +
+			`<w:p w14:paraId="B001"><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+			`<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>`
+		path := writeCQRWSTDocx(t, doc)
+
+		profile := &templateprofile.Profile{
+			Header: templateprofile.HeaderFooterRule{
+				Exists:         true,
+				Text:           "某大学本科毕业论文",
+				FontEastAsia:   "宋体",
+				FontSizeHalfPt: "18",
+			},
+			Footer: templateprofile.HeaderFooterRule{
+				Exists:       true,
+				HasPageField: true,
+			},
+			RulePack: templateprofile.RulePack{
+				StaticHeaderText:     "某大学本科毕业论文",
+				PageNumbering:        "front_roman_body_arabic_center",
+				FrontPageFormat:      "upperRoman",
+				BodyPageFormat:       "decimal",
+				BodyPageStart:        1,
+				HeaderStartsAtAbstract: true,
+				TOCNoFooter:          true,
+			},
+		}
+		assignments := []roleclassify.Assignment{
+			{NodeID: "p:C001", Role: "cover_title", Confidence: 0.99, Trusted: true, Index: 0},
+			{NodeID: "p:A001", Role: "abstract_body", Confidence: 0.99, Trusted: true, Index: 1},
+			{NodeID: "p:T001", Role: "toc_title", Confidence: 0.99, Trusted: true, Index: 2},
+			{NodeID: "p:B001", Role: "heading_1", Confidence: 0.99, Trusted: true, Index: 3},
+		}
+
+		changed, err := ApplyMultiSectionHeaderFooterAndPageNumbering(context.Background(), path, profile, assignments)
+		if err != nil || changed == 0 {
+			t.Fatalf("ApplyMultiSectionHeaderFooterAndPageNumbering = %d, %v", changed, err)
+		}
+
+		got := readCQRWSTDocumentXML(t, path)
+		sections := docSectPrPattern.FindAllString(got, -1)
+		if len(sections) != 4 {
+			t.Fatalf("expected 4 sections derived from template policy, got %d: %s", len(sections), got)
+		}
+		if strings.Contains(sections[0], "<w:headerReference") || strings.Contains(sections[0], "<w:pgNumType") {
+			t.Errorf("cover section should have no header/pageNumber: %s", sections[0])
+		}
+		if !strings.Contains(sections[1], "<w:headerReference") || !strings.Contains(sections[1], `w:fmt="upperRoman"`) {
+			t.Errorf("abstract section should follow template (header + upperRoman): %s", sections[1])
+		}
+		if !strings.Contains(sections[2], "<w:headerReference") || strings.Contains(sections[2], "<w:pgNumType") {
+			t.Errorf("toc section should suppress footer per TOCNoFooter: %s", sections[2])
+		}
+		if !strings.Contains(sections[3], "<w:headerReference") || !strings.Contains(sections[3], `w:fmt="decimal" w:start="1"`) {
+			t.Errorf("body section should use decimal starting at 1: %s", sections[3])
+		}
+	})
+
+	t.Run("keeps single section intact when template requires neither header nor page number", func(t *testing.T) {
+		doc := `<w:p w14:paraId="C001"><w:r><w:t>本科毕业论文 学号 2026001</w:t></w:r></w:p>` +
+			`<w:p w14:paraId="A001"><w:r><w:t>摘要：本文研究文档排版引擎。</w:t></w:r></w:p>` +
+			`<w:p w14:paraId="B001"><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+			`<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>`
+		path := writeCQRWSTDocx(t, doc)
+
+		profile := &templateprofile.Profile{}
+		assignments := []roleclassify.Assignment{
+			{NodeID: "p:C001", Role: "cover_title", Confidence: 0.99, Trusted: true, Index: 0},
+			{NodeID: "p:A001", Role: "abstract_body", Confidence: 0.99, Trusted: true, Index: 1},
+			{NodeID: "p:B001", Role: "heading_1", Confidence: 0.99, Trusted: true, Index: 2},
+		}
+
+		changed, err := ApplyMultiSectionHeaderFooterAndPageNumbering(context.Background(), path, profile, assignments)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if changed != 0 {
+			t.Fatalf("expected 0 changes when template sets no header/footer, got %d", changed)
+		}
+		got := readCQRWSTDocumentXML(t, path)
+		sections := docSectPrPattern.FindAllString(got, -1)
+		if len(sections) != 1 {
+			t.Fatalf("expected 1 section preserved, got %d", len(sections))
+		}
+	})
+}

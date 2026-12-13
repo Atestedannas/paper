@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"math"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpatch"
@@ -364,7 +366,8 @@ func buildNamedParagraphStyleXML(styleID, name string, rule templateprofile.Styl
 	if rule.LeftChars != "" {
 		pPr.WriteString(fmt.Sprintf(`<w:ind w:leftChars="%s"/>`, html.EscapeString(rule.LeftChars)))
 	} else if rule.FirstLineChars != "" && rule.FirstLineChars != "0" {
-		pPr.WriteString(fmt.Sprintf(`<w:ind w:firstLineChars="%s" w:firstLine="%d"/>`, html.EscapeString(rule.FirstLineChars), 480))
+		firstLineTwips := computeFirstLineTwips(rule.FirstLineChars, sz)
+		pPr.WriteString(fmt.Sprintf(`<w:ind w:firstLineChars="%s" w:firstLine="%d"/>`, html.EscapeString(rule.FirstLineChars), firstLineTwips))
 	}
 	if rule.Alignment != "" {
 		pPr.WriteString(fmt.Sprintf(`<w:jc w:val="%s"/>`, html.EscapeString(rule.Alignment)))
@@ -383,6 +386,21 @@ func buildNamedParagraphStyleXML(styleID, name string, rule templateprofile.Styl
 
 	return fmt.Sprintf(`<w:style w:type="paragraph" w:customStyle="1" w:styleId="%s"><w:name w:val="%s"/><w:qFormat/>%s%s</w:style>`,
 		html.EscapeString(styleID), html.EscapeString(name), pPr.String(), rPr)
+}
+
+// computeFirstLineTwips 根据首行缩进字符数（百分之一字符，如 "200"=2字符）与字号（半磅，如 "24"=12pt/小四）动态计算 twips；无法解析时兜底 480。
+func computeFirstLineTwips(firstLineChars, fontSizeHalfPt string) int {
+	charsVal, errC := strconv.Atoi(strings.TrimSpace(firstLineChars))
+	szVal, errS := strconv.Atoi(strings.TrimSpace(fontSizeHalfPt))
+	if errC != nil || charsVal <= 0 || errS != nil || szVal <= 0 {
+		return 480
+	}
+	// 1 字符宽度 = fontSizePt = szVal / 2 pt = szVal * 10 twips；charsVal/100 字符 -> charsVal * szVal / 10 twips
+	twips := int(math.Round(float64(charsVal) * float64(szVal) / 10.0))
+	if twips <= 0 {
+		return 480
+	}
+	return twips
 }
 
 func updateTOCBlockState(paraXML string, inTOCBlock *bool) bool {

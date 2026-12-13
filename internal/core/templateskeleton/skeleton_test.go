@@ -270,6 +270,126 @@ func TestGraftFrontMatter_ReverseInlineToStandaloneAbstract(t *testing.T) {
 	}
 }
 
+func TestGraftFrontMatter_MissingTOCEmitsCachedEntriesByTemplatePolicy(t *testing.T) {
+	t.Run("includes unnumbered headings present in template TOC", func(t *testing.T) {
+		ctx := context.Background()
+		tplPath := filepath.Join(t.TempDir(), "tpl_with_backmatter_toc.docx")
+		stuPath := filepath.Join(t.TempDir(), "stu_missing_toc.docx")
+
+		tplDoc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>目      录</w:t></w:r></w:p>
+    <w:p><w:r><w:t>1 绪论..................1</w:t></w:r></w:p>
+    <w:p><w:r><w:t>参考文献................16</w:t></w:r></w:p>
+    <w:p><w:r><w:t>致谢....................17</w:t></w:r></w:p>
+    <w:p><w:r><w:t>附录A（无附录内容可删除本条内容）....18</w:t></w:r></w:p>
+    <w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>
+    <w:p><w:r><w:t>范例正文。</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+  </w:body>
+</w:document>`
+		writeMinimalDocx(t, tplPath, map[string][]byte{
+			"[Content_Types].xml": []byte(defaultContentTypes),
+			"_rels/.rels":         []byte(defaultRootRels),
+			"word/document.xml":   []byte(tplDoc),
+		})
+
+		stuDoc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>摘要：这是测试摘要。</w:t></w:r></w:p>
+    <w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>
+    <w:p><w:r><w:t>1.1 研究背景</w:t></w:r></w:p>
+    <w:p><w:r><w:t>正文第一段。</w:t></w:r></w:p>
+    <w:p><w:r><w:t>参考文献</w:t></w:r></w:p>
+    <w:p><w:r><w:t>致谢</w:t></w:r></w:p>
+    <w:p><w:r><w:t>附录A 实验数据</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+  </w:body>
+</w:document>`
+		writeMinimalDocx(t, stuPath, map[string][]byte{
+			"[Content_Types].xml": []byte(defaultContentTypes),
+			"_rels/.rels":         []byte(defaultRootRels),
+			"word/document.xml":   []byte(stuDoc),
+		})
+
+		parsed, err := paperparse.NewParser().Parse(ctx, stuPath)
+		if err != nil {
+			t.Fatalf("Parse = %v", err)
+		}
+		report, err := GraftFrontMatter(ctx, tplPath, stuPath, "目录测试", parsed)
+		if err != nil || !report.Changed {
+			t.Fatalf("GraftFrontMatter = %+v, %v", report, err)
+		}
+		pkg, _ := ooxmlpkg.Open(stuPath)
+		raw, _ := pkg.Get("word/document.xml")
+		xmlStr := string(raw)
+		for _, want := range []string{`<w:pStyle w:val="TOC1"/>`, `<w:pStyle w:val="TOC2"/>`, "1 绪论", "1.1 研究背景", "参考文献", "致谢", "附录A 实验数据"} {
+			if !strings.Contains(xmlStr, want) {
+				t.Errorf("expected cached TOC item %q in grafted output: %s", want, xmlStr)
+			}
+		}
+	})
+
+	t.Run("excludes unnumbered backmatter when template TOC omits them", func(t *testing.T) {
+		ctx := context.Background()
+		tplPath := filepath.Join(t.TempDir(), "tpl_numbered_only_toc.docx")
+		stuPath := filepath.Join(t.TempDir(), "stu_missing_toc2.docx")
+
+		tplDoc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>目      录</w:t></w:r></w:p>
+    <w:p><w:r><w:t>1 绪论..................1</w:t></w:r></w:p>
+    <w:p><w:r><w:t>2 方法..................3</w:t></w:r></w:p>
+    <w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>
+    <w:p><w:r><w:t>范例正文。</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+  </w:body>
+</w:document>`
+		writeMinimalDocx(t, tplPath, map[string][]byte{
+			"[Content_Types].xml": []byte(defaultContentTypes),
+			"_rels/.rels":         []byte(defaultRootRels),
+			"word/document.xml":   []byte(tplDoc),
+		})
+
+		stuDoc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>摘要：这是测试摘要。</w:t></w:r></w:p>
+    <w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>
+    <w:p><w:r><w:t>参考文献</w:t></w:r></w:p>
+    <w:p><w:r><w:t>致谢</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+  </w:body>
+</w:document>`
+		writeMinimalDocx(t, stuPath, map[string][]byte{
+			"[Content_Types].xml": []byte(defaultContentTypes),
+			"_rels/.rels":         []byte(defaultRootRels),
+			"word/document.xml":   []byte(stuDoc),
+		})
+
+		parsed, err := paperparse.NewParser().Parse(ctx, stuPath)
+		if err != nil {
+			t.Fatalf("Parse = %v", err)
+		}
+		if _, err := GraftFrontMatter(ctx, tplPath, stuPath, "目录测试2", parsed); err != nil {
+			t.Fatalf("GraftFrontMatter = %v", err)
+		}
+		pkg, _ := ooxmlpkg.Open(stuPath)
+		raw, _ := pkg.Get("word/document.xml")
+		xmlStr := string(raw)
+		tocPart := strings.Split(xmlStr, `<w:fldChar w:fldCharType="end"/>`)[0]
+		if !strings.Contains(tocPart, "1 绪论") {
+			t.Fatalf("expected numbered heading in TOC cache: %s", tocPart)
+		}
+		if strings.Contains(tocPart, "致谢") || strings.Contains(tocPart, "参考文献") {
+			t.Fatalf("did not expect unnumbered backmatter in TOC when template omitted them: %s", tocPart)
+		}
+	})
+}
+
 // ── 夹具构造辅助 ──
 
 func writeMinimalDocx(t *testing.T, path string, files map[string][]byte) {

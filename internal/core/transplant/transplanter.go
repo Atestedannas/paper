@@ -252,8 +252,19 @@ func (t *Transplanter) Generate(ctx context.Context, input GenerateInput) error 
 		}
 	}
 
+	var allowedUnnumberedTOC map[string]bool
+	templateTOCPkgPath := strings.TrimSpace(input.CompiledTemplate.SkeletonSource)
+	if templateTOCPkgPath == "" {
+		templateTOCPkgPath = input.CompiledTemplate.SkeletonPath
+	}
+	if strings.TrimSpace(templateTOCPkgPath) != "" {
+		if tplPkg, tplErr := ooxmlpkg.Open(templateTOCPkgPath); tplErr == nil {
+			allowedUnnumberedTOC = ExtractTemplateTOCUnnumberedFromPackage(tplPkg)
+		}
+	}
+
 	allowContentRewrite := input.RepairContract == nil || !input.RepairContract.Blocks("visible_content_rewrite")
-	replacements := buildReplacements(bindingsForRender, input.Mapping.HasTOC, input.CompiledTemplate.MappingContract, input.CompiledTemplate.StyleProfiles, allowContentRewrite)
+	replacements := buildReplacementsWithTemplateTOC(bindingsForRender, input.Mapping.HasTOC, input.CompiledTemplate.MappingContract, allowedUnnumberedTOC, input.CompiledTemplate.StyleProfiles, allowContentRewrite)
 	coverFields := input.Mapping.CoverFields
 	for _, target := range patchTargets(input.CompiledTemplate.PatchTargets) {
 		log.Printf("component=transplant stage=patch target=%q", target)
@@ -890,10 +901,7 @@ func isCQRWSTDetectionPart(name string) bool {
 func containsCQRWSTMarker(content string) bool {
 	return strings.Contains(content, "重庆人文科技学院") ||
 		strings.Contains(content, "本科毕业论文") ||
-		strings.Contains(content, "本科毕业设计") ||
-		strings.Contains(content, "閲嶅簡浜烘枃绉戞妧瀛﹂櫌") ||
-		strings.Contains(content, "鏈姣曚笟璁烘枃") ||
-		strings.Contains(content, "鏈姣曚笟璁捐")
+		strings.Contains(content, "本科毕业设计")
 }
 
 func validateInput(input GenerateInput) error {
@@ -926,6 +934,11 @@ func patchTargets(targets []string) []string {
 
 func buildReplacements(bindings []blockmap.Binding, hasTOC bool, contract templatecompile.MappingContract, profiles []templatecompile.StyleProfile, allowContentRewrite ...bool) replacementSet {
 	canRewrite := len(allowContentRewrite) == 0 || allowContentRewrite[0]
+	return buildReplacementsWithTemplateTOC(bindings, hasTOC, contract, nil, profiles, canRewrite)
+}
+
+func buildReplacementsWithTemplateTOC(bindings []blockmap.Binding, hasTOC bool, contract templatecompile.MappingContract, allowedUnnumberedTOC map[string]bool, profiles []templatecompile.StyleProfile, allowContentRewrite ...bool) replacementSet {
+	canRewrite := len(allowContentRewrite) == 0 || allowContentRewrite[0]
 	grouped := make(map[string][]blockmap.Binding)
 	for _, binding := range bindings {
 		grouped[binding.BlockID] = append(grouped[binding.BlockID], binding)
@@ -942,11 +955,11 @@ func buildReplacements(bindings []blockmap.Binding, hasTOC bool, contract templa
 		if token := strings.TrimSpace(contract.BlockBindings[blockID]); token != "" {
 			replacements.inline[token] = replacement
 			if blockID == "content_blocks" {
-				replacements.paragraph[token] = renderBindings(blockBindings, hasTOC, canRewrite, profiles...)
+				replacements.paragraph[token] = renderBindingsWithTemplateTOC(blockBindings, hasTOC, canRewrite, allowedUnnumberedTOC, profiles...)
 			}
 		}
 		if blockID == "content_blocks" {
-			paragraphs := renderBindings(blockBindings, hasTOC, canRewrite, profiles...)
+			paragraphs := renderBindingsWithTemplateTOC(blockBindings, hasTOC, canRewrite, allowedUnnumberedTOC, profiles...)
 			replacements.paragraph["{{"+blockID+"}}"] = paragraphs
 			replacements.fallbackParagraphs = paragraphs
 		}
@@ -969,6 +982,10 @@ func bindingPayloads(bindings []blockmap.Binding) []string {
 }
 
 func renderBindings(bindings []blockmap.Binding, hasTOC bool, allowContentRewrite bool, profiles ...templatecompile.StyleProfile) string {
+	return renderBindingsWithTemplateTOC(bindings, hasTOC, allowContentRewrite, nil, profiles...)
+}
+
+func renderBindingsWithTemplateTOC(bindings []blockmap.Binding, hasTOC bool, allowContentRewrite bool, allowedUnnumberedTOC map[string]bool, profiles ...templatecompile.StyleProfile) string {
 	metadata := make(map[string]blockmap.Binding, len(bindings))
 	metadataByIndex := make([]blockmap.Binding, len(bindings))
 	copy(metadataByIndex, bindings)
@@ -977,7 +994,7 @@ func renderBindings(bindings []blockmap.Binding, hasTOC bool, allowContentRewrit
 			metadata[strings.TrimSpace(binding.Payload)] = binding
 		}
 	}
-	return renderParagraphsWithLosslessSupport(bindingPayloads(bindings), metadata, metadataByIndex, hasTOC, allowContentRewrite, profiles...)
+	return renderParagraphsWithLosslessAndTOC(bindingPayloads(bindings), metadata, metadataByIndex, hasTOC, allowContentRewrite, allowedUnnumberedTOC, profiles...)
 }
 
 func mergeBindingsSourceResources(sourcePath string, dstPkg *ooxmlpkg.DocxPackage, bindings []blockmap.Binding) ([]blockmap.Binding, error) {
@@ -1031,6 +1048,10 @@ func renderParagraphsWithMetadata(payloads []string, metadata map[string]blockma
 }
 
 func renderParagraphsWithLosslessSupport(payloads []string, metadata map[string]blockmap.Binding, orderedBindings []blockmap.Binding, forceTOC bool, allowContentRewrite bool, profiles ...templatecompile.StyleProfile) string {
+	return renderParagraphsWithLosslessAndTOC(payloads, metadata, orderedBindings, forceTOC, allowContentRewrite, nil, profiles...)
+}
+
+func renderParagraphsWithLosslessAndTOC(payloads []string, metadata map[string]blockmap.Binding, orderedBindings []blockmap.Binding, forceTOC bool, allowContentRewrite bool, allowedUnnumberedTOC map[string]bool, profiles ...templatecompile.StyleProfile) string {
 	// 当绑定包含需要无损迁入的原生 OOXML 块时，跳过会破坏 XML 顺序的合并分支，按逐块通道处理
 	hasLosslessNative := false
 	for _, b := range orderedBindings {
@@ -1087,9 +1108,9 @@ func renderParagraphsWithLosslessSupport(payloads []string, metadata map[string]
 			continue
 		}
 		normalized := strings.TrimSpace(payload)
-		if hadSourceTOC && !generatedTOCWritten && numberedHeadingPattern.MatchString(normalized) {
+		if hadSourceTOC && !generatedTOCWritten && (numberedHeadingPattern.MatchString(normalized) || MatchAllowedUnnumberedTOCHeading(normalized, allowedUnnumberedTOC)) {
 			builder.WriteString(pageBreakParagraph())
-			builder.WriteString(renderGeneratedTOC(payloads, profiles...))
+			builder.WriteString(renderGeneratedTOCWithPolicy(payloads, allowedUnnumberedTOC, profiles...))
 			builder.WriteString(pageBreakParagraph())
 			generatedTOCWritten = true
 		}
@@ -1105,8 +1126,10 @@ func renderParagraphsWithLosslessSupport(payloads []string, metadata map[string]
 			}
 			builder.WriteString(renderTableCaption(normalized, true, profiles...))
 			if tableIndex := nextNonEmptyPayloadIndex(payloads, index+1); tableIndex >= 0 {
-				if rendered, ok := renderLongTableChunks(strings.TrimSpace(payloads[tableIndex]), normalized, profiles...); ok {
-					builder.WriteString(rendered)
+				// 取消按固定行数硬拆长表：改为直接输出完整单表并依赖 Word 原生 <w:tblHeader/> 跨页重复表头
+				rawTable := strings.TrimSpace(payloads[tableIndex])
+				if isTableXML(rawTable) {
+					builder.WriteString(renderCleanTableFromOOXML(rawTable))
 					index = tableIndex
 				}
 			}
@@ -1205,7 +1228,11 @@ func removeSourceTOCPayloads(payloads []string) ([]string, bool) {
 }
 
 func renderGeneratedTOC(payloads []string, profiles ...templatecompile.StyleProfile) string {
-	entries := generatedTOCEntries(payloads)
+	return renderGeneratedTOCWithPolicy(payloads, nil, profiles...)
+}
+
+func renderGeneratedTOCWithPolicy(payloads []string, allowedUnnumbered map[string]bool, profiles ...templatecompile.StyleProfile) string {
+	entries := generatedTOCEntriesForTemplate(payloads, allowedUnnumbered)
 	if len(entries) == 0 {
 		return ""
 	}
@@ -1296,15 +1323,25 @@ func renderLinePayloads(payloads []string, style paragraphStyle) string {
 }
 
 func generatedTOCEntries(payloads []string) []string {
+	return generatedTOCEntriesForTemplate(payloads, nil)
+}
+
+func generatedTOCEntriesForTemplate(payloads []string, allowedUnnumbered map[string]bool) []string {
 	entries := make([]string, 0, 16)
 	seen := make(map[string]bool)
 	for _, payload := range payloads {
 		normalized := strings.TrimSpace(payload)
-		if normalized == "" || !isNumberedHeadingText(normalized) {
+		if normalized == "" {
 			continue
 		}
-		normalized = normalizeNumberedHeadingText(normalized)
-		if seen[normalized] {
+		if isNumberedHeadingText(normalized) {
+			normalized = normalizeNumberedHeadingText(normalized)
+		} else if MatchAllowedUnnumberedTOCHeading(normalized, allowedUnnumbered) {
+			normalized = NormalizeUnnumberedTOCHeadingDisplay(normalized)
+		} else {
+			continue
+		}
+		if normalized == "" || seen[normalized] {
 			continue
 		}
 		seen[normalized] = true
@@ -1775,7 +1812,7 @@ func renderStructuredTable(rows [][]structuredTableCell, sourceWidths []int) str
 		builder.WriteString(`</w:tr>`)
 	}
 	builder.WriteString(`</w:tbl>`)
-	return builder.String()
+	return applyThreeLineTableBorders(builder.String())
 }
 
 func structuredColumnCount(rows [][]structuredTableCell) int {
@@ -2015,11 +2052,23 @@ func normalizeDenseTableReadability(tableXML string) string {
 }
 
 func applyThreeLineTableBorders(tableXML string) string {
+	topSize, headerSize, bottomSize := 12, 8, 12
+	if transplantProfile != nil {
+		if transplantProfile.RulePack.TableTopBorderEighthPt > 0 {
+			topSize = transplantProfile.RulePack.TableTopBorderEighthPt
+		}
+		if transplantProfile.RulePack.TableHeaderBorderEighthPt > 0 {
+			headerSize = transplantProfile.RulePack.TableHeaderBorderEighthPt
+		}
+		if transplantProfile.RulePack.TableBottomBorderEighthPt > 0 {
+			bottomSize = transplantProfile.RulePack.TableBottomBorderEighthPt
+		}
+	}
 	tableXML = tableCellBordersPattern.ReplaceAllString(tableXML, "")
 	updated, _ := ooxmlpatch.ApplyThreeLineTableBorders(tableXML, ooxmlpatch.TableBordersSpec{
-		TopSize:    12,
-		HeaderSize: 4,
-		BottomSize: 12,
+		TopSize:    topSize,
+		HeaderSize: headerSize,
+		BottomSize: bottomSize,
 	})
 	return updated
 }
@@ -2095,7 +2144,7 @@ func renderCleanTable(rows [][]string) string {
 		builder.WriteString(`</w:tr>`)
 	}
 	builder.WriteString(`</w:tbl>`)
-	return builder.String()
+	return applyThreeLineTableBorders(builder.String())
 }
 
 func maxColumns(rows [][]string) int {
@@ -3457,6 +3506,19 @@ func isPairedWPAnchorElement(fragment string) bool {
 	return next == '>' || next == ' ' || next == '\t' || next == '\r' || next == '\n'
 }
 
+func shouldPreserveFloatingAnchor(anchor, paragraph string) bool {
+	if strings.Contains(anchor, `behindDoc="1"`) || strings.Contains(anchor, `behindDoc="true"`) {
+		return true
+	}
+	hasTextWrap := strings.Contains(anchor, "<wp:wrapSquare") ||
+		strings.Contains(anchor, "<wp:wrapTight") ||
+		strings.Contains(anchor, "<wp:wrapThrough")
+	if hasTextWrap && strings.TrimSpace(xmlText(paragraph)) != "" {
+		return true
+	}
+	return false
+}
+
 func convertPureImageAnchorsToInline(paragraph string) string {
 	if !strings.Contains(paragraph, "<wp:anchor") {
 		return paragraph
@@ -3469,7 +3531,7 @@ func convertPureImageAnchorsToInline(paragraph string) string {
 	for index := len(spans) - 1; index >= 0; index-- {
 		span := spans[index]
 		anchor := updated[span.start:span.end]
-		if !isPairedWPAnchorElement(anchor) || containsTextBoxMarkup(anchor) {
+		if !isPairedWPAnchorElement(anchor) || containsTextBoxMarkup(anchor) || shouldPreserveFloatingAnchor(anchor, paragraph) {
 			continue
 		}
 		openEnd := xmlOpenTagEnd(anchor)
@@ -3488,7 +3550,7 @@ func normalizeImageParagraphs(content string) string {
 			return paragraph
 		}
 		updated := convertPureImageAnchorsToInline(paragraph)
-		if containsTextBoxMarkup(updated) {
+		if containsTextBoxMarkup(updated) || strings.Contains(updated, "<wp:anchor") {
 			return updated
 		}
 		if !paragraphContainsNonTextObject(updated) {
@@ -4266,7 +4328,7 @@ func cqrwstHeaderDocumentType(fields map[string]string, templateHeader string) s
 }
 
 func coverYear(fields map[string]string) string {
-	date := strings.TrimSpace(firstNonEmpty(fields["完成日期"], fields["日期"], fields["瀹屾垚鏃ユ湡"], fields["鏃ユ湡"], defaultCoverDate()))
+	date := strings.TrimSpace(firstNonEmpty(fields["完成日期"], fields["日期"], defaultCoverDate()))
 	for _, r := range date {
 		if r < '0' || r > '9' {
 			date = strings.ReplaceAll(date, string(r), " ")

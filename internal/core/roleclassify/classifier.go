@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/paper-format-checker/backend/internal/core/documentrole"
@@ -38,6 +40,30 @@ func ClassifyStructured(ctx context.Context, client Client, nodes []paperast.Nod
 	return ClassifyStructuredWithEvidence(ctx, client, nodes, nil)
 }
 
+func roleArbitrationBudget() int {
+	if raw := strings.TrimSpace(os.Getenv("PAPER_ROLE_ARBITRATION_BUDGET")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return 48
+}
+
+func selectUniformArbitrationRequests(all []evidence.Request, budget int) []evidence.Request {
+	if budget <= 0 || len(all) <= budget {
+		return all
+	}
+	if budget == 1 {
+		return []evidence.Request{all[0]}
+	}
+	selected := make([]evidence.Request, 0, budget)
+	for i := 0; i < budget; i++ {
+		idx := i * (len(all) - 1) / (budget - 1)
+		selected = append(selected, all[idx])
+	}
+	return selected
+}
+
 // ClassifyStructuredWithEvidence uses pre-format PDF coordinates as a
 // structural cue while keeping font/size observations out of role decisions.
 // Valid assignments are returned even when other subjects fail validation.
@@ -45,20 +71,22 @@ func ClassifyStructuredWithEvidence(ctx context.Context, client Client, nodes []
 	if ctx == nil || client == nil {
 		return nil, fmt.Errorf("role classifier context or client is nil")
 	}
-	requests := make([]evidence.Request, 0, 24)
+	allRequests := make([]evidence.Request, 0, 48)
 	for i, node := range nodes {
-		if len(requests) == 24 { // a hard request budget per document stage
-			break
-		}
 		if !needsSemanticArbitration(node) {
 			continue
 		}
 		if request, ok := evidence.RoleRequestWithEvidence(nodes, i, "student-paper", pdfEvidenceByNode[node.NodeID]); ok {
-			requests = append(requests, request)
+			allRequests = append(allRequests, request)
 		}
 	}
-	if len(requests) == 0 {
+	if len(allRequests) == 0 {
 		return nil, nil
+	}
+	budget := roleArbitrationBudget()
+	requests := selectUniformArbitrationRequests(allRequests, budget)
+	if len(allRequests) > len(requests) {
+		log.Printf("[roleclassify] semantic arbitration candidates=%d exceeds budget=%d; uniformly sampled across document", len(allRequests), budget)
 	}
 	assignments := make([]Assignment, 0, len(requests))
 	var failures []string

@@ -1521,7 +1521,7 @@ func applyTableRulesToDocumentXML(documentXML string, profile *templateprofile.P
 	}
 	count := 0
 	updated := templateProfileTablePattern.ReplaceAllStringFunc(documentXML, func(table string) string {
-		next := applyThreeLineBorders(table)
+		next := applyThreeLineBorders(table, profile)
 		if next != table {
 			count++
 		}
@@ -1530,12 +1530,24 @@ func applyTableRulesToDocumentXML(documentXML string, profile *templateprofile.P
 	return updated, count
 }
 
-func applyThreeLineBorders(table string) string {
-	updated, _ := ooxmlpatch.ApplyThreeLineTableBorders(table, ooxmlpatch.TableBordersSpec{
-		TopSize:    12,
-		HeaderSize: 8,
-		BottomSize: 12,
-	})
+func applyThreeLineBorders(table string, profile *templateprofile.Profile) string {
+	spec := ooxmlpatch.TableBordersSpec{
+		TopSize:    tableThreeLineTopSize,
+		HeaderSize: tableThreeLineHeaderSize,
+		BottomSize: tableThreeLineBottomSize,
+	}
+	if profile != nil {
+		if profile.RulePack.TableTopBorderEighthPt > 0 {
+			spec.TopSize = profile.RulePack.TableTopBorderEighthPt
+		}
+		if profile.RulePack.TableHeaderBorderEighthPt > 0 {
+			spec.HeaderSize = profile.RulePack.TableHeaderBorderEighthPt
+		}
+		if profile.RulePack.TableBottomBorderEighthPt > 0 {
+			spec.BottomSize = profile.RulePack.TableBottomBorderEighthPt
+		}
+	}
+	updated, _ := ooxmlpatch.ApplyThreeLineTableBorders(table, spec)
 	return updated
 }
 

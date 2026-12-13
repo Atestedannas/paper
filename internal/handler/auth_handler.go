@@ -692,7 +692,12 @@ func wechatLoginStateMatches(c *gin.Context, state string) bool {
 // ChangePassword 修改密码
 func (h *AuthHandler) ChangePassword(c *gin.Context) {
 	// 从上下文获取用户ID
-	userID, _ := c.Get("user_id")
+	rawUserID, exists := c.Get("user_id")
+	uid, ok := rawUserID.(uuid.UUID)
+	if !exists || !ok || uid == uuid.Nil {
+		utils.Unauthorized(c, "user not authenticated")
+		return
+	}
 
 	// 解析请求数据
 	var req struct {
@@ -712,8 +717,14 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 	}
 
 	// 修改密码
-	if err := h.userService.ChangePassword(userID.(uuid.UUID), req.OldPassword, req.NewPassword); err != nil {
+	if err := h.userService.ChangePassword(uid, req.OldPassword, req.NewPassword); err != nil {
 		utils.BadRequest(c, err.Error())
+		return
+	}
+
+	// 改密成功后强制撤销该用户已有 AccessToken 与 RefreshToken，踢出旧会话
+	if err := h.revokeAllUserSessions(c, uid, "password changed"); err != nil {
+		utils.InternalServerError(c, "failed to revoke existing sessions")
 		return
 	}
 
@@ -785,16 +796,28 @@ func (h *AuthHandler) ResetPasswordByCode(c *gin.Context) {
 	delete(passwordResetTokens, req.ResetToken)
 	passwordResetMu.Unlock()
 
+	var targetUser model.User
+	if err := h.db.Where("email = ?", entry.Email).First(&targetUser).Error; err != nil {
+		utils.InternalServerError(c, "failed to locate account")
+		return
+	}
+
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), 12)
 	if err != nil {
 		utils.InternalServerError(c, "failed to hash password")
 		return
 	}
-	if err := h.db.Model(&model.User{}).Where("email = ?", entry.Email).Updates(map[string]interface{}{
+	if err := h.db.Model(&model.User{}).Where("id = ?", targetUser.ID).Updates(map[string]interface{}{
 		"password_hash": string(hash),
 		"updated_at":    time.Now(),
 	}).Error; err != nil {
 		utils.InternalServerError(c, "failed to reset password")
+		return
+	}
+
+	// 重置密码后同样强制撤销所有已有会话令牌
+	if err := h.revokeAllUserSessions(c, targetUser.ID, "password reset"); err != nil {
+		utils.InternalServerError(c, "failed to revoke existing sessions")
 		return
 	}
 
@@ -906,26 +929,41 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 // Logout 退出登录
 func (h *AuthHandler) Logout(c *gin.Context) {
 	// 从上下文获取用户ID
-	userID, exists := c.Get("user_id")
-	if !exists {
+	rawUserID, exists := c.Get("user_id")
+	uid, ok := rawUserID.(uuid.UUID)
+	if !exists || !ok || uid == uuid.Nil {
 		utils.Unauthorized(c, "user not authenticated")
 		return
 	}
 
-	expiresAt := time.Now().Add(h.config.JWT.AccessTokenExpiry)
-	if err := h.tokenBlacklistService.RevokeUserAccessTokens(userID.(uuid.UUID), expiresAt, "user logout"); err != nil {
-		utils.InternalServerError(c, "failed to revoke access tokens")
-		return
-	}
-
-	// 撤销用户的所有刷新令牌
-	if err := h.refreshTokenService.RevokeUserRefreshTokens(userID.(uuid.UUID), "user logout"); err != nil {
-		utils.InternalServerError(c, "failed to revoke refresh tokens")
+	if err := h.revokeAllUserSessions(c, uid, "user logout"); err != nil {
+		utils.InternalServerError(c, err.Error())
 		return
 	}
 
 	// 返回响应
 	utils.Success(c, gin.H{"message": "logged out successfully"})
+}
+
+func (h *AuthHandler) revokeAllUserSessions(c *gin.Context, userID uuid.UUID, reason string) error {
+	accessExpiry := time.Hour
+	if h.config != nil && h.config.JWT.AccessTokenExpiry > 0 {
+		accessExpiry = h.config.JWT.AccessTokenExpiry
+	}
+	if h.tokenBlacklistService != nil {
+		if err := h.tokenBlacklistService.RevokeUserAccessTokens(userID, time.Now().Add(accessExpiry), reason); err != nil {
+			return fmt.Errorf("failed to revoke access tokens: %w", err)
+		}
+	}
+	if h.refreshTokenService != nil {
+		if err := h.refreshTokenService.RevokeUserRefreshTokens(userID, reason); err != nil {
+			return fmt.Errorf("failed to revoke refresh tokens: %w", err)
+		}
+	}
+	if c != nil {
+		c.SetCookie("refresh_token", "", -1, "/", "", false, true)
+	}
+	return nil
 }
 
 func (h *AuthHandler) parseAccessToken(tokenString string) (*middleware.JWTClaims, error) {

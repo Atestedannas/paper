@@ -1176,6 +1176,14 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		}
 		fileprocessor.FormatLogPrintf(ctx, "stable-node FormatPlan 幂等复检：通过；再次应用修改=0")
 
+		circledChanges, circledErr := templateapply.ApplyInlineCircledNoteSuperscripts(ctx, outputPath, roleAssignments)
+		if circledErr != nil {
+			return nil, fmt.Errorf("apply circled note superscripts: %w", circledErr)
+		}
+		if circledChanges > 0 {
+			fileprocessor.FormatLogPrintf(ctx, "正文带圈注释序号上标规范化：处理段落=%d", circledChanges)
+		}
+
 		beforePolishAST, polishASTErr := paperast.Extract(outputPath)
 		if polishRewrites, polishErr := templateapply.PolishInPlaceParagraphsPreservingCount(ctx, outputPath, profile); polishErr != nil {
 			return nil, fmt.Errorf("polish in-place structure preserving count: %w", polishErr)

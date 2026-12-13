@@ -18,7 +18,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// AdminHandler 绠＄悊鍛樺鐞嗗櫒
+// AdminHandler 管理员处理器
 type AdminHandler struct {
 	userService   service.UserService
 	orderService  service.OrderService
@@ -26,7 +26,7 @@ type AdminHandler struct {
 	config        *config.Config
 }
 
-// NewAdminHandler 鍒涘缓绠＄悊鍛樺鐞嗗櫒瀹炰緥
+// NewAdminHandler 创建管理员处理器实例
 func NewAdminHandler(config *config.Config) *AdminHandler {
 	return &AdminHandler{
 		userService:   service.NewUserService(),
@@ -36,7 +36,7 @@ func NewAdminHandler(config *config.Config) *AdminHandler {
 	}
 }
 
-// GetDashboard 鑾峰彇绠＄悊鍛樻帶鍒跺彴鏁版嵁
+// GetDashboard 获取管理员控制台数据
 func (h *AdminHandler) GetDashboard(c *gin.Context) {
 	now := time.Now()
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
@@ -123,18 +123,18 @@ func (h *AdminHandler) GetSystemStats(c *gin.Context) {
 	})
 }
 
-// GetUsers 鑾峰彇鐢ㄦ埛鍒楄〃
+// GetUsers 获取用户列表
 func (h *AdminHandler) GetUsers(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "10"))
 
 	users, total, err := h.userService.GetAllUsers(page, pageSize)
 	if err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "鑾峰彇鐢ㄦ埛鍒楄〃澶辫触", err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取用户列表失败", err.Error())
 		return
 	}
 
-	utils.SuccessResponse(c, "鑾峰彇鎴愬姛", gin.H{
+	utils.SuccessResponse(c, "获取成功", gin.H{
 		"users":       users,
 		"total":       total,
 		"page":        page,
@@ -143,11 +143,11 @@ func (h *AdminHandler) GetUsers(c *gin.Context) {
 	})
 }
 
-// UpdateUserRole 鏇存柊鐢ㄦ埛瑙掕壊
+// UpdateUserRole 更新用户角色
 func (h *AdminHandler) UpdateUserRole(c *gin.Context) {
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		utils.ErrorResponse(c, http.StatusBadRequest, "鏃犳晥鐨勭敤鎴稩D", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "无效的用户ID", err.Error())
 		return
 	}
 
@@ -155,23 +155,23 @@ func (h *AdminHandler) UpdateUserRole(c *gin.Context) {
 		Role string `json:"role" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		utils.ErrorResponse(c, http.StatusBadRequest, "璇锋眰鍙傛暟閿欒", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "请求参数错误", err.Error())
 		return
 	}
 
 	if err := h.userService.UpdateUserRole(userID, req.Role); err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "鏇存柊鐢ㄦ埛瑙掕壊澶辫触", err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "更新用户角色失败", err.Error())
 		return
 	}
 
-	utils.SuccessResponse(c, "鏇存柊鎴愬姛", nil)
+	utils.SuccessResponse(c, "更新成功", nil)
 }
 
-// UpdateUserStatus 鏇存柊鐢ㄦ埛鐘舵€?
+// UpdateUserStatus 更新用户状态
 func (h *AdminHandler) UpdateUserStatus(c *gin.Context) {
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		utils.ErrorResponse(c, http.StatusBadRequest, "鏃犳晥鐨勭敤鎴稩D", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "无效的用户ID", err.Error())
 		return
 	}
 
@@ -179,7 +179,7 @@ func (h *AdminHandler) UpdateUserStatus(c *gin.Context) {
 		Status string `json:"status" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		utils.ErrorResponse(c, http.StatusBadRequest, "璇锋眰鍙傛暟閿欒", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "请求参数错误", err.Error())
 		return
 	}
 
@@ -188,26 +188,26 @@ func (h *AdminHandler) UpdateUserStatus(c *gin.Context) {
 		return
 	}
 
-	utils.SuccessResponse(c, "鏇存柊鎴愬姛", nil)
+	utils.SuccessResponse(c, "更新成功", nil)
 }
 
-// DeleteUser 鍒犻櫎鐢ㄦ埛
+// DeleteUser 删除用户
 func (h *AdminHandler) DeleteUser(c *gin.Context) {
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		utils.ErrorResponse(c, http.StatusBadRequest, "鏃犳晥鐨勭敤鎴稩D", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "无效的用户ID", err.Error())
 		return
 	}
 
 	if err := h.userService.DeleteUser(userID); err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "鍒犻櫎鐢ㄦ埛澶辫触", err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "删除用户失败", err.Error())
 		return
 	}
 
-	utils.SuccessResponse(c, "鍒犻櫎鎴愬姛", nil)
+	utils.SuccessResponse(c, "删除成功", nil)
 }
 
-// GetPapers 鑾峰彇璁烘枃鍒楄〃
+// GetPapers 获取论文列表
 func (h *AdminHandler) GetPapers(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "10"))
@@ -341,7 +341,7 @@ func (h *AdminHandler) GetPapers(c *gin.Context) {
 	})
 }
 
-// GetOrders 鑾峰彇璁㈠崟鍒楄〃
+// GetOrders 获取订单列表
 func (h *AdminHandler) GetOrders(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "10"))
@@ -352,11 +352,11 @@ func (h *AdminHandler) GetOrders(c *gin.Context) {
 	database.DB.Model(&model.Order{}).Count(&total)
 	offset := (page - 1) * pageSize
 	if err := database.DB.Offset(offset).Limit(pageSize).Order("created_at DESC").Find(&orders).Error; err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "鑾峰彇璁㈠崟鍒楄〃澶辫触", err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取订单列表失败", err.Error())
 		return
 	}
 
-	utils.SuccessResponse(c, "鑾峰彇鎴愬姛", gin.H{
+	utils.SuccessResponse(c, "获取成功", gin.H{
 		"orders":      orders,
 		"total":       total,
 		"page":        page,
@@ -365,32 +365,32 @@ func (h *AdminHandler) GetOrders(c *gin.Context) {
 	})
 }
 
-// SetUserAsSuperAdmin 灏嗘寚瀹氶偖绠辩殑鐢ㄦ埛璁剧疆涓鸿秴绾х鐞嗗憳
+// SetUserAsSuperAdmin 将指定邮箱的用户设置为超级管理员
 func (h *AdminHandler) SetUserAsSuperAdmin(c *gin.Context) {
 	var req struct {
 		Email string `json:"email" binding:"required,email"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		utils.ErrorResponse(c, http.StatusBadRequest, "鏃犳晥鐨勯偖绠卞湴鍧€", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "无效的邮箱地址", err.Error())
 		return
 	}
 
-	// 鏌ユ壘鐢ㄦ埛
+	// 查找用户
 	var user model.User
 	if err := database.DB.Where("email = ?", req.Email).First(&user).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "用户不存在", err.Error())
 		return
 	}
 
-	// 鏌ユ壘瓒呯骇绠＄悊鍛樿鑹?
+	// 查找超级管理员角色
 	var superAdminRole model.Role
 	if err := database.DB.Where("code = ?", "super_admin").First(&superAdminRole).Error; err != nil {
-		utils.ErrorResponse(c, http.StatusNotFound, "瓒呯骇绠＄悊鍛樿鑹蹭笉瀛樺湪", err.Error())
+		utils.ErrorResponse(c, http.StatusNotFound, "超级管理员角色不存在", err.Error())
 		return
 	}
 
-	// 妫€鏌ョ敤鎴锋槸鍚﹀凡缁忔槸瓒呯骇绠＄悊鍛?
+	// 检查用户是否已经是超级管理员
 	var userRole model.UserRole
 	if err := database.DB.Where("user_id = ? AND role_id = ?", user.ID, superAdminRole.ID).First(&userRole).Error; err == nil {
 		utils.SuccessResponse(c, "用户已经是超级管理员", gin.H{
@@ -402,17 +402,17 @@ func (h *AdminHandler) SetUserAsSuperAdmin(c *gin.Context) {
 		return
 	}
 
-	// 鍒嗛厤瓒呯骇绠＄悊鍛樿鑹?
+	// 分配超级管理员角色
 	userRole = model.UserRole{
 		UserID: user.ID,
 		RoleID: superAdminRole.ID,
 	}
 	if err := database.DB.Create(&userRole).Error; err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "鍒嗛厤瑙掕壊澶辫触", err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "分配角色失败", err.Error())
 		return
 	}
 
-	utils.SuccessResponse(c, "璁剧疆鎴愬姛", gin.H{
+	utils.SuccessResponse(c, "设置成功", gin.H{
 		"user_id":   user.ID,
 		"email":     user.Email,
 		"role_id":   superAdminRole.ID,
@@ -538,11 +538,11 @@ func (h *AdminHandler) CreateUser(c *gin.Context) {
 	})
 }
 
-// UpdateUser 鏇存柊鐢ㄦ埛淇℃伅
+// UpdateUser 更新用户信息
 func (h *AdminHandler) UpdateUser(c *gin.Context) {
 	userID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		utils.ErrorResponse(c, http.StatusBadRequest, "鏃犳晥鐨勭敤鎴稩D", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "无效的用户ID", err.Error())
 		return
 	}
 
@@ -556,7 +556,7 @@ func (h *AdminHandler) UpdateUser(c *gin.Context) {
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		utils.ErrorResponse(c, http.StatusBadRequest, "璇锋眰鍙傛暟閿欒", err.Error())
+		utils.ErrorResponse(c, http.StatusBadRequest, "请求参数错误", err.Error())
 		return
 	}
 

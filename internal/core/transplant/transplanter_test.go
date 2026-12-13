@@ -1317,14 +1317,17 @@ func TestGenerateSplitsVeryLongTableWithAutomaticContinuationCaption(t *testing.
 	}
 
 	document := readDocxEntry(t, outputPath, "word/document.xml")
-	if strings.Count(document, "<w:tbl>") != 2 {
-		t.Fatalf("very long table should be split into two tables: %s", document)
+	if strings.Count(document, "<w:tbl>") != 1 {
+		t.Fatalf("very long table should stay unified instead of hard row-count split: %s", document)
 	}
-	if !strings.Contains(document, "续表4-1 单因素分析") {
-		t.Fatalf("generated continuation caption missing: %s", document)
+	if strings.Contains(document, "续表4-1 单因素分析") {
+		t.Fatalf("did not expect artificial row-count continuation caption split: %s", document)
 	}
-	if strings.Count(document, "<w:tblHeader/>") != 2 {
-		t.Fatalf("every table chunk should repeat the header row: %s", document)
+	if !strings.Contains(document, "<w:tblHeader/>") {
+		t.Fatalf("unified long table should repeat header natively on page breaks: %s", document)
+	}
+	if strings.Count(document, "<w:tr>") != 25 {
+		t.Fatalf("expected all 25 rows preserved, got %d: %s", strings.Count(document, "<w:tr>"), document)
 	}
 }
 
@@ -1437,7 +1440,7 @@ func TestGenerateAppliesThreeLineTableBordersAndRepeatingHeader(t *testing.T) {
 	for _, want := range []string{
 		`<w:top w:val="single" w:sz="12" w:space="0" w:color="000000"/>`,
 		`<w:bottom w:val="single" w:sz="12" w:space="0" w:color="000000"/>`,
-		`<w:insideH w:val="single" w:sz="4" w:space="0" w:color="000000"/>`,
+		`<w:insideH w:val="single" w:sz="8" w:space="0" w:color="000000"/>`,
 		`<w:left w:val="nil"/>`,
 		`<w:right w:val="nil"/>`,
 		`<w:insideV w:val="nil"/>`,

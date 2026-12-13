@@ -48,6 +48,12 @@ func ApplyMultiSectionHeaderFooterAndPageNumbering(ctx context.Context, path str
 	if sectCount == 0 {
 		return 0, nil
 	}
+	if sectCount == 1 {
+		if splitXML, splitChanged := ensureTemplateDrivenSectionsForSingleSectionDoc(docXML, profile, assignments); splitChanged {
+			docXML = splitXML
+			sectCount = len(docSectPrPattern.FindAllStringIndex(docXML, -1))
+		}
+	}
 
 	sectionKinds := classifyDocumentSections(docXML, sectCount, assignments)
 	// 当正文页脚要求“第X页 共Y页”（依赖 SECTIONPAGES 统计正文总页数）且正文之后仅剩独立参考文献/致谢小节时，
@@ -483,6 +489,226 @@ func collapseTrailingBodySectionsWithPageBreak(docXML string, kinds []sectionRol
 		out.WriteString(rest)
 	}
 	return out.String(), true
+}
+
+// ensureTemplateDrivenSectionsForSingleSectionDoc 仅在单节文档（sectCount == 1）下，
+// 严格依据用户上传模板对封面/摘要/目录/正文的页眉与页码差异需求，
+// 在对应前置语义边界自动补充 <w:sectPr><w:type w:val="nextPage"/></w:sectPr>；
+// 若模板对各部分无页眉页码差异，则不插入多余分节符。
+func ensureTemplateDrivenSectionsForSingleSectionDoc(docXML string, profile *templateprofile.Profile, assignments []roleclassify.Assignment) (string, bool) {
+	if profile == nil {
+		return docXML, false
+	}
+	frontFmt := detectFrontPageFormat(profile)
+	bodyFmt := detectBodyPageFormat(profile)
+	headerSpec := buildHeaderPolicySpec(profile)
+	wantBodyHeader := headerSpec.Policy != "" || profile.Header.Exists || strings.TrimSpace(profile.RulePack.StaticHeaderText) != ""
+	if wantBodyHeader {
+		oddText := firstNonEmptyTrimmed(profile.RulePack.StaticHeaderText, headerSpec.OddText, profile.Header.Text)
+		if oddText == "" {
+			wantBodyHeader = false
+		}
+	}
+	wantBodyFooter := bodyFmt != "" || profile.RulePack.PageNumbering != "" || profile.RulePack.BodyPageWrapper != "" || profile.Footer.Exists
+
+	// 若模板本身不要求任何页眉或页码配置，保持单节不变
+	if !wantBodyHeader && !wantBodyFooter && frontFmt == "" && !profile.RulePack.TOCNoFooter {
+		return docXML, false
+	}
+
+	spans := templateProfileDocElementPattern.FindAllStringIndex(docXML, -1)
+	if len(spans) < 2 {
+		return docXML, false
+	}
+	remapped := remapRoleAssignments(docXML, assignments)
+	roleByElem := make(map[int]string, len(remapped))
+	for _, a := range remapped {
+		if a.Index >= 0 && a.Role != "" {
+			roleByElem[a.Index] = a.Role
+		}
+	}
+
+	// 追踪前置各区边界（严格只取正文开始前的最后一个元素，避免破坏正文）
+	const (
+		phaseNone  = 0
+		phaseCover = 1
+		phaseFront = 2
+		phaseTOC   = 3
+		phaseBody  = 4
+	)
+	phase := phaseNone
+	lastCoverIdx := -1
+	lastFrontIdx := -1
+	lastTOCIdx := -1
+	firstBodyIdx := -1
+
+	for idx, span := range spans {
+		elem := docXML[span[0]:span[1]]
+		if docSectPrPattern.MatchString(elem) && !strings.Contains(elem, "<w:t") && !strings.Contains(elem, "<w:tbl") {
+			// 末尾孤立节属性占位段不作为内容节点
+			continue
+		}
+		role := roleByElem[idx]
+		txt := strings.Join(strings.Fields(paragraphPlainText(elem)), "")
+
+		elemPhase := classifySingleSectionElemPhase(elem, role, txt)
+		if elemPhase == phaseBody {
+			if firstBodyIdx < 0 {
+				firstBodyIdx = idx
+			}
+			phase = phaseBody
+			break
+		}
+		switch elemPhase {
+		case phaseCover:
+			if phase <= phaseCover {
+				phase = phaseCover
+				lastCoverIdx = idx
+			}
+		case phaseFront:
+			if phase <= phaseFront {
+				phase = phaseFront
+				lastFrontIdx = idx
+			}
+		case phaseTOC:
+			if phase <= phaseTOC {
+				phase = phaseTOC
+				lastTOCIdx = idx
+			}
+		default:
+			// 无特定角色的过渡段（如封面内空白段、摘要正文未标角色段）跟随当前前置阶段延伸
+			switch phase {
+			case phaseCover:
+				lastCoverIdx = idx
+			case phaseFront:
+				lastFrontIdx = idx
+			case phaseTOC:
+				lastTOCIdx = idx
+			}
+		}
+	}
+
+	if firstBodyIdx < 0 {
+		return docXML, false
+	}
+	hasCover := lastCoverIdx >= 0 && lastCoverIdx < firstBodyIdx
+	hasFront := lastFrontIdx > lastCoverIdx && lastFrontIdx < firstBodyIdx
+	hasTOC := lastTOCIdx > lastCoverIdx && lastTOCIdx > lastFrontIdx && lastTOCIdx < firstBodyIdx
+
+	var splitIndices []int
+	// 1. 封面后分节：只要后续摘要/目录/正文按模板需要页眉或页码，且封面不应带正文页眉页码
+	if hasCover && (wantBodyHeader || wantBodyFooter || frontFmt != "") {
+		splitIndices = append(splitIndices, lastCoverIdx)
+	}
+	// 2. 摘要与目录之间分节：仅当模板要求“目录页无页脚”且同时存在摘要页与目录页
+	if hasFront && hasTOC && profile.RulePack.TOCNoFooter {
+		splitIndices = append(splitIndices, lastFrontIdx)
+	}
+	// 3. 前置区（摘要/目录）与正文之间分节：模板要求正文与前置区使用不同的页码/页眉规则时才分节
+	preBodyEndIdx := lastTOCIdx
+	if preBodyEndIdx < lastFrontIdx {
+		preBodyEndIdx = lastFrontIdx
+	}
+	needPreBodyToBodySplit := (frontFmt != "" && frontFmt != bodyFmt) ||
+		(frontFmt != "" && profile.RulePack.BodyPageStart > 0) ||
+		(!profile.RulePack.HeaderStartsAtAbstract && wantBodyHeader) ||
+		profile.RulePack.TOCNoFooter ||
+		(wantBodyFooter && frontFmt == "")
+	if (hasFront || hasTOC) && preBodyEndIdx >= 0 && preBodyEndIdx < firstBodyIdx && needPreBodyToBodySplit {
+		splitIndices = append(splitIndices, preBodyEndIdx)
+	}
+
+	if len(splitIndices) == 0 {
+		return docXML, false
+	}
+
+	// 从后往前插入 <w:sectPr><w:type w:val="nextPage"/></w:sectPr>，避免偏移错位
+	updated := docXML
+	inserted := 0
+	for i := len(splitIndices) - 1; i >= 0; i-- {
+		idx := splitIndices[i]
+		if idx < 0 || idx >= len(spans) {
+			continue
+		}
+		start, end := spans[idx][0], spans[idx][1]
+		elem := updated[start:end]
+		if docSectPrPattern.MatchString(elem) {
+			continue
+		}
+		var replacement string
+		if strings.HasPrefix(elem, "<w:tbl") {
+			replacement = elem + `<w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr></w:p>`
+		} else {
+			replacement = injectNextPageSectPrIntoParagraph(elem)
+		}
+		if replacement != elem {
+			updated = updated[:start] + replacement + updated[end:]
+			inserted++
+		}
+	}
+	if inserted == 0 {
+		return docXML, false
+	}
+	return updated, true
+}
+
+func firstNonEmptyTrimmed(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func classifySingleSectionElemPhase(elem, role, compactText string) int {
+	switch {
+	case role == "cover" || role == "cover_title" || role == "cover_field" || role == "declaration" ||
+		role == "title_cn" || role == "title_en" || strings.HasPrefix(role, "cover_"):
+		return 1
+	case role == "abstract_title" || role == "abstract_body" || role == "abstract_en_title" ||
+		role == "abstract_en_body" || role == "abstract_en" || role == "keywords_cn" || role == "keywords_en":
+		return 2
+	case role == "toc_title" || role == "toc_entry" || strings.HasPrefix(role, "toc_"):
+		return 3
+	case role == "heading_1" || role == "heading_2" || role == "heading_3" || role == "heading_4" ||
+		role == "body" || role == "body_list" || role == "references_title" || role == "references" ||
+		role == "acknowledgements_title" || role == "acknowledgements" || role == "appendix_title" || role == "appendix":
+		return 4
+	}
+	if strings.Contains(elem, "TOC \\o") || compactText == "目录" || compactText == "目次" {
+		return 3
+	}
+	if strings.Contains(compactText, "原创性声明") || strings.Contains(compactText, "授权书") ||
+		strings.Contains(compactText, "指导教师") || strings.Contains(compactText, "学号") {
+		return 1
+	}
+	if compactText == "摘要" || strings.HasPrefix(compactText, "摘要：") || strings.HasPrefix(compactText, "摘要:") ||
+		strings.EqualFold(compactText, "Abstract") || strings.HasPrefix(strings.ToLower(compactText), "abstract:") ||
+		strings.HasPrefix(compactText, "关键词") || strings.HasPrefix(strings.ToLower(compactText), "keywords") || strings.HasPrefix(strings.ToLower(compactText), "key words") {
+		return 2
+	}
+	if regexp.MustCompile(`^(?:第[一二三四五六七八九十百零]+章|[1-9]\d*(?:\.\d+)*\s*\S+)`).MatchString(compactText) {
+		return 4
+	}
+	return 0
+}
+
+func injectNextPageSectPrIntoParagraph(paraXML string) string {
+	sectTag := `<w:sectPr><w:type w:val="nextPage"/></w:sectPr>`
+	if pPrLoc := paragraphPropertiesPattern.FindStringIndex(paraXML); pPrLoc != nil {
+		pPr := paraXML[pPrLoc[0]:pPrLoc[1]]
+		if strings.Contains(pPr, "</w:pPr>") {
+			return paraXML[:pPrLoc[1]-len("</w:pPr>")] + sectTag + `</w:pPr>` + paraXML[pPrLoc[1]:]
+		}
+		if strings.HasSuffix(pPr, "/>") {
+			return paraXML[:pPrLoc[0]] + `<w:pPr>` + sectTag + `</w:pPr>` + paraXML[pPrLoc[1]:]
+		}
+	}
+	if openEnd := strings.Index(paraXML, ">"); openEnd >= 0 {
+		return paraXML[:openEnd+1] + `<w:pPr>` + sectTag + `</w:pPr>` + paraXML[openEnd+1:]
+	}
+	return paraXML
 }
 
 func detectFrontPageFormat(profile *templateprofile.Profile) string {

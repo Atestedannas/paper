@@ -4,6 +4,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/paper-format-checker/backend/internal/config"
 )
 
 func TestMainDoesNotRegisterDuplicateAlipayLoginURLRoutes(t *testing.T) {
@@ -119,10 +121,65 @@ func TestMainRequiresLoginForPreviouslyPublicServiceRoutes(t *testing.T) {
 
 	for _, route := range []string{
 		`api.PUT("/order/:id/status", middleware.AuthMiddleware(cfg, database.DB),`,
+		`api.PUT("/order/:id/status", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware(),`,
 		`apiV1.GET("/universities/:id/download-template", middleware.AuthMiddleware(cfg, database.DB),`,
+		`auth.GET("/config/system", middleware.AuthMiddleware(cfg, database.DB), configHandler.GetSystemConfig)`,
+		`auth.GET("/config/paper-check", middleware.AuthMiddleware(cfg, database.DB), configHandler.GetPaperCheckConfig)`,
 	} {
 		if !strings.Contains(text, route) {
 			t.Fatalf("service route is missing authentication: %s", route)
 		}
 	}
+
+	if strings.Contains(text, `order.PUT("/:id/status"`) {
+		t.Fatal("normal user order group must not expose PUT /:id/status")
+	}
+}
+
+func TestBuildAllowedOriginMatcher(t *testing.T) {
+	t.Run("release mode restricts origins to allowlist and rejects localhost or evil domains", func(t *testing.T) {
+		t.Setenv("CORS_ALLOWED_ORIGINS", "https://admin.liyian.top, https://app.liyian.top/")
+		t.Setenv("FRONTEND_URL", "https://liyian.top")
+		t.Setenv("SITE_URL", "")
+		matcher := buildAllowedOriginMatcher(&config.Config{
+			Server: config.ServerConfig{Env: "production"},
+			Alipay: config.AlipayConfig{RedirectURL: "https://pay.liyian.top/auth/callback/alipay"},
+		})
+		for _, okOrigin := range []string{
+			"https://admin.liyian.top",
+			"https://app.liyian.top",
+			"https://liyian.top",
+			"https://pay.liyian.top",
+		} {
+			if !matcher(okOrigin) {
+				t.Errorf("expected origin %q to be allowed", okOrigin)
+			}
+		}
+		for _, blockedOrigin := range []string{
+			"https://evil.example.com",
+			"http://localhost:5173",
+			"http://127.0.0.1:8002",
+			"",
+			"null",
+		} {
+			if matcher(blockedOrigin) {
+				t.Errorf("expected origin %q to be blocked in release mode", blockedOrigin)
+			}
+		}
+	})
+
+	t.Run("non-release mode allows localhost dev origin but blocks unknown external origins", func(t *testing.T) {
+		t.Setenv("CORS_ALLOWED_ORIGINS", "")
+		t.Setenv("FRONTEND_URL", "")
+		t.Setenv("SITE_URL", "")
+		matcher := buildAllowedOriginMatcher(&config.Config{
+			Server: config.ServerConfig{Env: "development"},
+		})
+		if !matcher("http://localhost:5173") || !matcher("http://127.0.0.1:3000") {
+			t.Fatal("expected localhost and 127.0.0.1 allowed in debug mode")
+		}
+		if matcher("https://evil.example.com") {
+			t.Fatal("expected unknown third-party origin blocked even in debug mode")
+		}
+	})
 }

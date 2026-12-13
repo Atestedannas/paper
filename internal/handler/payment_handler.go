@@ -218,6 +218,12 @@ func (h *PaymentHandler) HandleAlipayCallback(c *gin.Context) {
 
 // GetPaymentByID 根据ID获取支付记录
 func (h *PaymentHandler) GetPaymentByID(c *gin.Context) {
+	userID, ok := authenticatedUserID(c)
+	if !ok || userID == uuid.Nil {
+		utils.Unauthorized(c, "user not authenticated")
+		return
+	}
+
 	// 解析支付ID
 	paymentID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -225,14 +231,42 @@ func (h *PaymentHandler) GetPaymentByID(c *gin.Context) {
 		return
 	}
 
-	// 获取支付记录
+	// 获取支付记录并校验订单归属（仅记录所属用户或管理员可查看）
 	payment, err := h.paymentService.GetPaymentByID(paymentID)
-	if err != nil {
-		utils.NotFound(c, err.Error())
+	if err != nil || payment == nil {
+		utils.NotFound(c, "支付记录不存在")
+		return
+	}
+
+	ownerID := payment.Order.UserID
+	if ownerID == uuid.Nil && payment.OrderID != uuid.Nil && h.orderService != nil {
+		if order, orderErr := h.orderService.GetOrderByID(payment.OrderID); orderErr == nil && order != nil {
+			ownerID = order.UserID
+		}
+	}
+	if ownerID == uuid.Nil || (ownerID != userID && !isAdminRequest(c)) {
+		utils.NotFound(c, "支付记录不存在")
 		return
 	}
 
 	utils.Success(c, payment)
+}
+
+func isAdminRequest(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	for _, key := range []string{"role", "user_role"} {
+		if raw, exists := c.Get(key); exists {
+			if role, ok := raw.(string); ok {
+				r := strings.ToLower(strings.TrimSpace(role))
+				if r == "admin" || r == "super_admin" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // GetPayQrCode 获取支付二维码

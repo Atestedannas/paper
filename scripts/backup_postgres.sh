@@ -6,10 +6,13 @@ set -euo pipefail
 #   1. 手动执行：/opt/paper/scripts/backup_postgres.sh
 #   2. 定时任务（crontab -e，每天凌晨 03:15 执行）：
 #      15 3 * * * /opt/paper/scripts/backup_postgres.sh >> /var/log/paper-pg-backup.log 2>&1
-#   3. 可选环境变量（也可放在 ENV_FILE 指定的 .env 中）：
+#   3. 备份方式：在 PostgreSQL 容器内执行 pg_dump，经 stdout 重定向落盘到宿主
+#      （宿主无需安装 pg_dump；容器用户/库名默认读容器 POSTGRES_USER/POSTGRES_DB）
+#   4. 可选环境变量（也可放在 ENV_FILE 指定的 .env 中）：
+#      PG_CONTAINER=paper-postgres
 #      BACKUP_DIR=/var/backups/paper-postgres
 #      BACKUP_RETENTION_DAYS=7
-#      DB_HOST=127.0.0.1 DB_PORT=5432 DB_NAME=paper_checker DB_USER=postgres DB_PASSWORD=...
+#      DB_NAME=paper_checker DB_USER=user_SjWY7y（留空则自动读容器环境变量）
 #      或 DATABASE_URL=postgres://user:pass@127.0.0.1:5432/paper_checker?sslmode=disable
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,8 +32,25 @@ fi
 
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/paper-postgres}"
 RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-7}"
-DB_HOST="${DB_HOST:-127.0.0.1}"
-DB_PORT="${DB_PORT:-5432}"
+PG_CONTAINER="${PG_CONTAINER:-paper-postgres}"
+
+# 容器是否可用（数据库实际运行在 Docker 内）
+if ! command -v docker >/dev/null 2>&1; then
+  echo "[ERROR] docker 命令不可用，无法访问 PostgreSQL 容器" >&2
+  exit 1
+fi
+if ! docker inspect "$PG_CONTAINER" >/dev/null 2>&1; then
+  echo "[ERROR] PostgreSQL 容器不存在：${PG_CONTAINER}" >&2
+  exit 1
+fi
+if ! docker exec "$PG_CONTAINER" pg_dump --version >/dev/null 2>&1; then
+  echo "[ERROR] 容器 ${PG_CONTAINER} 内 pg_dump 不可用" >&2
+  exit 1
+fi
+
+# 库名/用户名默认从容器环境变量读取（线上 .env 不含 DB_* 配置）
+DB_NAME="${DB_NAME:-$(docker exec "$PG_CONTAINER" printenv POSTGRES_DB 2>/dev/null || true)}"
+DB_USER="${DB_USER:-$(docker exec "$PG_CONTAINER" printenv POSTGRES_USER 2>/dev/null || true)}"
 DB_NAME="${DB_NAME:-paper_checker}"
 DB_USER="${DB_USER:-postgres}"
 
@@ -45,20 +65,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if ! command -v pg_dump >/dev/null 2>&1; then
-  echo "[ERROR] pg_dump 未安装或不在 PATH 中" >&2
-  exit 1
-fi
+echo "[$(date -Is)] 开始备份 PostgreSQL(容器 ${PG_CONTAINER}, 库 ${DB_NAME}, 用户 ${DB_USER}) -> ${TARGET_FILE}"
 
-echo "[$(date -Is)] 开始备份 PostgreSQL -> ${TARGET_FILE}"
-
+# 容器内 pg_dump 输出到 stdout，由宿主重定向落盘（避开容器内路径与宿主路径不一致）
 if [[ -n "${DATABASE_URL:-}" ]]; then
-  pg_dump "$DATABASE_URL" -Fc --no-owner --no-acl -f "$TMP_FILE"
+  docker exec "$PG_CONTAINER" pg_dump "$DATABASE_URL" -Fc --no-owner --no-acl > "$TMP_FILE"
 else
-  if [[ -n "${DB_PASSWORD:-}" ]]; then
-    export PGPASSWORD="$DB_PASSWORD"
-  fi
-  pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -Fc --no-owner --no-acl -f "$TMP_FILE"
+  docker exec "$PG_CONTAINER" pg_dump -U "$DB_USER" -d "$DB_NAME" -Fc --no-owner --no-acl > "$TMP_FILE"
 fi
 
 if [[ ! -s "$TMP_FILE" ]]; then

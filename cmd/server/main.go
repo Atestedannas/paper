@@ -13,9 +13,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -68,11 +70,9 @@ func main() {
 	}
 
 	// Configure CORS
-	// 注意：AllowCredentials=true 时不能使用 AllowOrigins=["*"]，改用 AllowOriginFunc
+	// 注意：AllowCredentials=true 时仅放行白名单来源（CORS_ALLOWED_ORIGINS / 前端及 OAuth 回调域名；非 release 模式允许 localhost/127.0.0.1）
 	router.Use(cors.New(cors.Config{
-		AllowOriginFunc: func(origin string) bool {
-			return true // 开发环境允许所有来源，生产环境应限制为具体域名
-		},
+		AllowOriginFunc:  buildAllowedOriginMatcher(cfg),
 		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization"},
 		ExposeHeaders:    []string{"Content-Length"},
@@ -135,7 +135,7 @@ func main() {
 		api.POST("/payment/alipay/callback", paymentHandler.HandleAlipayCallback)
 		api.GET("/payment/channels", paymentHandler.GetEnabledChannels)
 
-		api.PUT("/order/:id/status", middleware.AuthMiddleware(cfg, database.DB), orderHandler.UpdateOrderStatus)
+		api.PUT("/order/:id/status", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware(), orderHandler.UpdateOrderStatus)
 		// Authentication routes
 		auth := api.Group("/auth")
 		{
@@ -205,9 +205,6 @@ func main() {
 			order.PUT("/:id/cancel", orderHandler.CancelOrder)
 			order.POST("/:id/sync-payment", paymentHandler.SyncOrderPayment)
 			order.GET("/statistics", orderHandler.GetOrderStatistics)
-
-			// Payment callback routes (no authentication required)
-			//order.PUT("/:id/status", orderHandler.UpdateOrderStatus)
 		}
 
 		// Payment routes
@@ -458,8 +455,8 @@ func main() {
 			auth.GET("/payment/free-checks", middleware.AuthMiddleware(cfg, database.DB), paymentCheckHandler.GetUserFreeChecks)
 
 			// System config
-			auth.GET("/config/system", configHandler.GetSystemConfig)          // Get system config
-			auth.GET("/config/paper-check", configHandler.GetPaperCheckConfig) // Get paper format check config
+			auth.GET("/config/system", middleware.AuthMiddleware(cfg, database.DB), configHandler.GetSystemConfig)          // Get system config
+			auth.GET("/config/paper-check", middleware.AuthMiddleware(cfg, database.DB), configHandler.GetPaperCheckConfig) // Get paper format check config
 		}
 
 		// Member routes
@@ -488,7 +485,6 @@ func main() {
 			order.PUT("/:id/cancel", orderHandler.CancelOrder)
 			order.POST("/:id/sync-payment", paymentHandler.SyncOrderPayment)
 			order.GET("/statistics", orderHandler.GetOrderStatistics)
-			order.PUT("/:id/status", orderHandler.UpdateOrderStatus)
 		}
 
 		// Admin order routes
@@ -892,4 +888,79 @@ func main() {
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Failed to start server: %v", err)
 	}
+}
+
+func buildAllowedOriginMatcher(cfg *config.Config) func(string) bool {
+	allowed := make(map[string]bool)
+	if rawList := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS")); rawList != "" {
+		for _, item := range strings.Split(rawList, ",") {
+			if origin := extractNormalizedOrigin(item); origin != "" {
+				allowed[origin] = true
+			}
+		}
+	}
+	for _, envKey := range []string{"FRONTEND_URL", "SITE_URL"} {
+		if origin := extractNormalizedOrigin(os.Getenv(envKey)); origin != "" {
+			allowed[origin] = true
+		}
+	}
+	if cfg != nil {
+		for _, candidate := range []string{
+			cfg.Wechat.RedirectURL,
+			cfg.Alipay.RedirectURL,
+			cfg.Alipay.QRRedirectURL,
+			cfg.Alipay.ReturnURL,
+		} {
+			if origin := extractNormalizedOrigin(candidate); origin != "" {
+				allowed[origin] = true
+			}
+		}
+	}
+
+	allowLocalDev := true
+	if cfg != nil {
+		envMode := strings.ToLower(strings.TrimSpace(cfg.Server.Env))
+		if envMode == "release" || envMode == "production" || envMode == "prod" {
+			allowLocalDev = false
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("GIN_MODE")), "release") {
+		allowLocalDev = false
+	}
+	return func(origin string) bool {
+		normalized := extractNormalizedOrigin(origin)
+		if normalized == "" {
+			return false
+		}
+		if allowed[normalized] {
+			return true
+		}
+		if allowLocalDev {
+			parsed, err := url.Parse(normalized)
+			if err == nil && parsed != nil {
+				host := strings.ToLower(parsed.Hostname())
+				if host == "localhost" || host == "127.0.0.1" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+}
+
+func extractNormalizedOrigin(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed == nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	host := strings.ToLower(strings.TrimSpace(parsed.Host))
+	if (scheme != "http" && scheme != "https") || host == "" {
+		return ""
+	}
+	return scheme + "://" + host
 }
