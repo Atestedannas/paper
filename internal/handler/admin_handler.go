@@ -2,6 +2,7 @@ package handler
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -40,6 +41,7 @@ func NewAdminHandler(config *config.Config) *AdminHandler {
 func (h *AdminHandler) GetDashboard(c *gin.Context) {
 	now := time.Now()
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	todayEnd := todayStart.AddDate(0, 0, 1)
 	yesterdayStart := todayStart.AddDate(0, 0, -1)
 	thisMonthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 	lastMonthStart := thisMonthStart.AddDate(0, -1, 0)
@@ -95,17 +97,52 @@ func (h *AdminHandler) GetDashboard(c *gin.Context) {
 		checksChange = float64(todayChecks-yesterdayChecks) / float64(yesterdayChecks) * 100
 	}
 
+	// 今日各支付渠道成功收款统计（按 payment_time 归属今日；兼容历史空时间回退 created_at）
+	type channelPaySummary struct {
+		PaymentMethod string  `gorm:"column:payment_method"`
+		TotalAmount   float64 `gorm:"column:total_amount"`
+		PayCount      int64   `gorm:"column:pay_count"`
+	}
+	var channelSummaries []channelPaySummary
+	zeroTimeFloor := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	database.DB.Model(&model.PaymentRecord{}).
+		Select("LOWER(payment_method) AS payment_method, COALESCE(SUM(payment_amount), 0) AS total_amount, COUNT(*) AS pay_count").
+		Where(
+			"payment_status = ? AND ((payment_time >= ? AND payment_time < ?) OR ((payment_time IS NULL OR payment_time < ?) AND created_at >= ? AND created_at < ?))",
+			"success", todayStart, todayEnd, zeroTimeFloor, todayStart, todayEnd,
+		).
+		Group("LOWER(payment_method)").
+		Scan(&channelSummaries)
+
+	var todayWechatAmount, todayAlipayAmount float64
+	var todayWechatCount, todayAlipayCount int64
+	for _, s := range channelSummaries {
+		rounded := math.Round(s.TotalAmount*100) / 100
+		switch strings.ToLower(strings.TrimSpace(s.PaymentMethod)) {
+		case "wechat":
+			todayWechatAmount = rounded
+			todayWechatCount = s.PayCount
+		case "alipay":
+			todayAlipayAmount = rounded
+			todayAlipayCount = s.PayCount
+		}
+	}
+
 	utils.SuccessResponse(c, "获取成功", gin.H{
-		"total_users":     totalUsers,
-		"total_papers":    totalPapers,
-		"today_checks":    todayChecks,
-		"users_increase":  usersIncrease,
-		"papers_increase": papersIncrease,
-		"checks_change":   checksChange,
-		"user_growth":     growthData,
-		"recent_users":    recentUserList,
-		"recent_papers":   recentPapers,
-		"system_status":   "正常",
+		"total_users":         totalUsers,
+		"total_papers":        totalPapers,
+		"today_checks":        todayChecks,
+		"today_wechat_amount": todayWechatAmount,
+		"today_wechat_count":  todayWechatCount,
+		"today_alipay_amount": todayAlipayAmount,
+		"today_alipay_count":  todayAlipayCount,
+		"users_increase":      usersIncrease,
+		"papers_increase":     papersIncrease,
+		"checks_change":       checksChange,
+		"user_growth":         growthData,
+		"recent_users":        recentUserList,
+		"recent_papers":       recentPapers,
+		"system_status":       "正常",
 	})
 }
 
