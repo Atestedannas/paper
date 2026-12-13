@@ -8,8 +8,28 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 )
+
+var (
+	libreOfficeSemOnce sync.Once
+	libreOfficeSem     chan struct{}
+)
+
+func getLibreOfficeSemaphore() chan struct{} {
+	libreOfficeSemOnce.Do(func() {
+		concurrency := 2
+		if raw := strings.TrimSpace(os.Getenv("PAPER_LIBREOFFICE_CONCURRENCY")); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+				concurrency = parsed
+			}
+		}
+		libreOfficeSem = make(chan struct{}, concurrency)
+	})
+	return libreOfficeSem
+}
 
 // LibreOfficeRenderer creates a PDF without saving or rewriting the input DOCX.
 // An isolated profile prevents interference with an interactive Writer session.
@@ -93,6 +113,13 @@ func (r LibreOfficeRenderer) RenderPDF(ctx context.Context, path, output string)
 		profilePath = "/" + profilePath
 	}
 	profileURL := (&url.URL{Scheme: "file", Path: profilePath}).String()
+	sem := getLibreOfficeSemaphore()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return PDFArtifact{}, ctx.Err()
+	}
 	command := exec.CommandContext(
 		ctx,
 		binary,

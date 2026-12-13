@@ -35,6 +35,13 @@ func AutoMigrate() {
 		&model.PromoCode{},
 		&model.PromoCodeGrant{},
 
+		// 计费服务定价与支付设置审计表
+		&model.ServicePricing{},
+		&model.PricingPlan{},
+		&model.PaymentSetting{},
+		&model.PaymentCertificate{},
+		&model.PaymentAuditLog{},
+
 		// 澶氬澶氬叧鑱旇〃
 		&model.UserRole{},
 		&model.UserPermission{},

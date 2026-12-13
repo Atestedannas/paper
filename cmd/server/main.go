@@ -52,6 +52,9 @@ func main() {
 	if err := database.PerformMigration(); err != nil {
 		log.Fatalf("Failed to perform database migration: %v", err)
 	}
+	if err := service.InitDefaultServices(); err != nil {
+		log.Printf("WARNING: 初始化默认计费服务配置失败: %v", err)
+	}
 
 	casbinService := service.NewCasbinService()
 	if err := casbinService.Init(); err != nil {

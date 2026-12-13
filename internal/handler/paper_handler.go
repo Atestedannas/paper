@@ -38,10 +38,31 @@ type PaperHandler struct {
 }
 
 var (
-	processingQueue = make(chan struct{}, 1) // DeepSeek 单 cookie 限制并发为 1
-	queueMu         sync.Mutex
-	queueSize       int // 当前排队等待的数量
+	processingQueueOnce sync.Once
+	processingQueue     chan struct{} // 通过 PAPER_PROCESS_CONCURRENCY 配置并发槽位数（默认 2）
+	queueMu             sync.Mutex
+	queueSize           int // 当前排队等待的数量
 )
+
+func resolvePositiveEnvInt(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return fallback
+	}
+	return v
+}
+
+func getProcessingQueue() chan struct{} {
+	processingQueueOnce.Do(func() {
+		concurrency := resolvePositiveEnvInt("PAPER_PROCESS_CONCURRENCY", 2)
+		processingQueue = make(chan struct{}, concurrency)
+	})
+	return processingQueue
+}
 
 // NewPaperHandler 创建论文处理器实例
 func NewPaperHandler(config *config.Config) *PaperHandler {
@@ -350,6 +371,8 @@ func (h *PaperHandler) bumpUploadPaperQueue() int {
 
 func (h *PaperHandler) runUploadPaperAsyncJob(uid interface{}, p *model.Paper, r UploadPaperRequest) {
 	log.Printf("[UPLOAD_FLOW] legacy async start paper=%s template_id=%d file=%s python_url=%q", p.ID, r.TemplateID, p.FilePath, service.PythonVisualServiceURL())
+	sem := getProcessingQueue()
+	sem <- struct{}{}
 	defer func() {
 		// panic 时回写状态与错误摘要，避免记录永远卡在 processing
 		if rec := recover(); rec != nil {
@@ -360,14 +383,11 @@ func (h *PaperHandler) runUploadPaperAsyncJob(uid interface{}, p *model.Paper, r
 			})
 		}
 		// 释放并发槽位并减小队列计数
-		<-processingQueue
+		<-sem
 		queueMu.Lock()
 		queueSize--
 		queueMu.Unlock()
 	}()
-
-	// 占用信号量，限制同时处理的论文数
-	processingQueue <- struct{}{}
 	log.Printf("[处理队列] paper %s 开始处理", p.ID)
 
 	// 有高校模板且 V2 快速修正成功则直接结束，不再走完整后处理

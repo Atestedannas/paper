@@ -3,6 +3,7 @@ package handler
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -83,12 +84,18 @@ func (h *AuthHandler) GetAlipayQRSession(c *gin.Context) {
 	}
 
 	h.alipayQRSessionStore.SavePending(session, alipayAuthURL)
-	utils.Success(c, gin.H{
+	resp := gin.H{
 		"auth_url":   alipayAuthURL,
 		"session_id": session.SessionID,
 		"status":     service.AlipayQRLoginPending,
 		"expires_at": session.ExpiresAt,
-	})
+	}
+	if qrDataURL, qrErr := service.GenerateQRCodeDataURL(alipayAuthURL, 220); qrErr == nil && qrDataURL != "" {
+		resp["qr_code_data_url"] = qrDataURL
+	} else if qrErr != nil {
+		log.Printf("[AlipayQRSession] local qrcode generation failed: %v", qrErr)
+	}
+	utils.Success(c, resp)
 }
 
 // GetAlipayQRSessionStatus returns the current QR login status for frontend polling.
@@ -354,10 +361,16 @@ func (h *AuthHandler) GetAlipayAuthURL(c *gin.Context) {
 	}
 
 	setAlipayLoginStateCookie(c, state)
-	utils.Success(c, gin.H{
+	resp := gin.H{
 		"auth_url": alipayAuthURL,
 		"state":    state,
-	})
+	}
+	if qrDataURL, qrErr := service.GenerateQRCodeDataURL(alipayAuthURL, 220); qrErr == nil && qrDataURL != "" {
+		resp["qr_code_data_url"] = qrDataURL
+	} else if qrErr != nil {
+		log.Printf("[GetAlipayAuthURL] local qrcode generation failed: %v", qrErr)
+	}
+	utils.Success(c, resp)
 }
 
 // RedirectAlipayLogin redirects the browser to Alipay OAuth login.
@@ -550,22 +563,36 @@ func (h *AuthHandler) GetWechatAuthURL(c *gin.Context) {
 
 	wechatAuthURL, state, err := wechatService.GenerateQRCodeURL()
 	if err != nil {
-		utils.InternalServerError(c, "failed to generate wechat auth url")
+		if errors.Is(err, service.ErrWechatConfigMissing) {
+			utils.ErrorResponse(c, http.StatusServiceUnavailable, err.Error(), "wechat_config_missing")
+			return
+		}
+		utils.InternalServerError(c, "生成微信登录链接失败")
 		return
 	}
 
 	setWechatLoginStateCookie(c, state)
-	utils.Success(c, gin.H{
+	resp := gin.H{
 		"auth_url": wechatAuthURL,
 		"state":    state,
-	})
+	}
+	if qrDataURL, qrErr := service.GenerateQRCodeDataURL(wechatAuthURL, 220); qrErr == nil && qrDataURL != "" {
+		resp["qr_code_data_url"] = qrDataURL
+	} else if qrErr != nil {
+		log.Printf("[GetWechatAuthURL] local qrcode generation failed: %v", qrErr)
+	}
+	utils.Success(c, resp)
 }
 
 // RedirectWechatLogin redirects the browser to Wechat OAuth login.
 func (h *AuthHandler) RedirectWechatLogin(c *gin.Context) {
 	wechatAuthURL, state, err := h.wechatService.GenerateQRCodeURL()
 	if err != nil {
-		utils.InternalServerError(c, "failed to generate wechat auth url")
+		if errors.Is(err, service.ErrWechatConfigMissing) {
+			utils.ErrorResponse(c, http.StatusServiceUnavailable, err.Error(), "wechat_config_missing")
+			return
+		}
+		utils.InternalServerError(c, "生成微信登录链接失败")
 		return
 	}
 	setWechatLoginStateCookie(c, state)

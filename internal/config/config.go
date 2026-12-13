@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -478,10 +479,57 @@ func LoadConfig(configPath string) (*Config, error) {
 		config.PythonServiceURL = "http://127.0.0.1:8000"
 	}
 
+	if strings.TrimSpace(config.Wechat.RedirectURL) == "" {
+		config.Wechat.RedirectURL = deriveDefaultWechatRedirectURL(config)
+	}
+
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
 	return config, nil
+}
+
+func deriveDefaultWechatRedirectURL(cfg *Config) string {
+	for _, envKey := range []string{"FRONTEND_URL", "SITE_URL"} {
+		if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
+			if origin := extractHTTPOrigin(raw); origin != "" {
+				return origin + "/auth/callback/wechat"
+			}
+			return strings.TrimRight(raw, "/") + "/auth/callback/wechat"
+		}
+	}
+	if cfg != nil {
+		if raw := strings.TrimSpace(cfg.Alipay.RedirectURL); raw != "" {
+			if strings.Contains(raw, "/auth/callback/alipay") {
+				return strings.Replace(raw, "/auth/callback/alipay", "/auth/callback/wechat", 1)
+			}
+			if strings.Contains(raw, "/auth/alipay/callback") {
+				return strings.Replace(raw, "/auth/alipay/callback", "/auth/wechat/callback", 1)
+			}
+			if origin := extractHTTPOrigin(raw); origin != "" {
+				return origin + "/auth/callback/wechat"
+			}
+		}
+		if raw := strings.TrimSpace(cfg.Alipay.QRRedirectURL); raw != "" {
+			if origin := extractHTTPOrigin(raw); origin != "" {
+				return origin + "/auth/callback/wechat"
+			}
+		}
+	}
+	return ""
+}
+
+func extractHTTPOrigin(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed == nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	host := strings.TrimSpace(parsed.Host)
+	if (scheme != "http" && scheme != "https") || host == "" {
+		return ""
+	}
+	return scheme + "://" + host
 }
 
 func (c *Config) Validate() error {

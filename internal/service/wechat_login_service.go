@@ -2,13 +2,18 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/paper-format-checker/backend/internal/config"
 )
+
+// ErrWechatConfigMissing 表示微信登录关键配置缺失（AppID 或 RedirectURL 为空）。
+var ErrWechatConfigMissing = errors.New("微信登录配置不完整")
 
 type WechatAccessToken struct {
 	AccessToken  string `json:"access_token"`
@@ -43,15 +48,23 @@ func NewWechatLoginService(config *config.Config) *WechatLoginService {
 }
 
 func (s *WechatLoginService) GenerateLoginURL(state string) (string, error) {
-	if s.config.AppID == "" {
-		return "", fmt.Errorf("wechat login is not configured: missing app id")
+	if s == nil || s.config == nil {
+		return "", fmt.Errorf("%w：微信配置未初始化", ErrWechatConfigMissing)
+	}
+	appID := strings.TrimSpace(s.config.AppID)
+	if appID == "" {
+		return "", fmt.Errorf("%w：缺少 WECHAT_APP_ID", ErrWechatConfigMissing)
+	}
+	redirectURL := strings.TrimSpace(s.config.RedirectURL)
+	if redirectURL == "" {
+		return "", fmt.Errorf("%w：缺少微信回调地址（请设置 WECHAT_REDIRECT_URL 或 FRONTEND_URL）", ErrWechatConfigMissing)
 	}
 
 	scope := "snsapi_login"
 
 	params := url.Values{}
-	params.Add("appid", s.config.AppID)
-	params.Add("redirect_uri", s.config.RedirectURL)
+	params.Add("appid", appID)
+	params.Add("redirect_uri", redirectURL)
 	params.Add("response_type", "code")
 	params.Add("scope", scope)
 	if state != "" {

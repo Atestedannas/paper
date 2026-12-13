@@ -152,6 +152,11 @@ func PerformMigration() error {
 		log.Printf("WARNING: CMS 帖子表迁移失败: %v", err)
 	}
 
+	// 8.5 确保计费与支付设置相关表存在（防止旧库缺少 service_pricings 等表导致 500）
+	if err := DB.AutoMigrate(BillingAndPaymentModels()...); err != nil {
+		log.Printf("WARNING: 计费与支付表迁移失败: %v", err)
+	}
+
 	// 9. 确保后台列表与鉴权黑名单性能索引存在（兼容首次建库顺序）
 	if err := EnsureAdminListPerformanceIndexes(DB); err != nil {
 		log.Printf("WARNING: 后台性能索引创建失败: %v", err)
@@ -294,6 +299,13 @@ func migrateDatabase() error {
 		// 下载授权幂等凭证（同一 job 只扣一次）
 		&model.DownloadGrant{},
 
+		// 计费服务定价与支付设置审计表
+		&model.ServicePricing{},
+		&model.PricingPlan{},
+		&model.PaymentSetting{},
+		&model.PaymentCertificate{},
+		&model.PaymentAuditLog{},
+
 		// 系统设置与客服留言
 		&model.SystemSetting{},
 		&model.ContactMessage{},
@@ -326,4 +338,15 @@ func migrateDatabase() error {
 		&model.PaperWorkflowJob{},
 		&model.PaperWorkflowIssue{},
 	)
+}
+
+// BillingAndPaymentModels 返回计费定价与支付设置相关的全量数据库模型，供迁移逻辑共用。
+func BillingAndPaymentModels() []interface{} {
+	return []interface{}{
+		&model.ServicePricing{},
+		&model.PricingPlan{},
+		&model.PaymentSetting{},
+		&model.PaymentCertificate{},
+		&model.PaymentAuditLog{},
+	}
 }

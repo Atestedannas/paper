@@ -350,6 +350,24 @@ type workflowJobGate struct {
 	refs int
 }
 
+var (
+	workflowSemOnce sync.Once
+	workflowSem     chan struct{}
+)
+
+func getWorkflowSemaphore() chan struct{} {
+	workflowSemOnce.Do(func() {
+		concurrency := 3
+		if raw := strings.TrimSpace(os.Getenv("PAPER_WORKFLOW_CONCURRENCY")); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+				concurrency = parsed
+			}
+		}
+		workflowSem = make(chan struct{}, concurrency)
+	})
+	return workflowSem
+}
+
 func NewPaperWorkflowService(db *gorm.DB) PaperWorkflowService {
 	return NewPaperWorkflowServiceWithOutputRoot(db, defaultWorkflowOutputRoot)
 }
@@ -654,6 +672,14 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	}
 	if err := s.ensureWorkflowTables(ctx); err != nil {
 		return nil, err
+	}
+	// 全局工作流并发上限（默认 3，可通过 PAPER_WORKFLOW_CONCURRENCY 配置）
+	sem := getWorkflowSemaphore()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 	// 解析前端传入的任务 ID 为 UUID
 	jobID, err := uuid.Parse(id)

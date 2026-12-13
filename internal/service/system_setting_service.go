@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/mail"
 	"os"
 	"strconv"
 	"strings"
@@ -500,14 +501,38 @@ func (s *systemSettingService) UpdatePaymentProviderSettings(provider string, se
 	return database.DB.Create(&newPs).Error
 }
 
+func parseSMTPFromEnv(raw string) (address, fromName string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	if parsed, err := mail.ParseAddress(trimmed); err == nil && parsed != nil {
+		return strings.TrimSpace(parsed.Address), strings.TrimSpace(parsed.Name)
+	}
+	if start := strings.LastIndex(trimmed, "<"); start >= 0 {
+		if end := strings.Index(trimmed[start:], ">"); end > 1 {
+			addr := strings.TrimSpace(trimmed[start+1 : start+end])
+			name := strings.TrimSpace(strings.Trim(trimmed[:start], `"' `))
+			if strings.Contains(addr, "@") {
+				return addr, name
+			}
+		}
+	}
+	if strings.Contains(trimmed, "@") && !strings.ContainsAny(trimmed, " \t<>") {
+		return trimmed, ""
+	}
+	return "", trimmed
+}
+
 // GetRawEmailSettings 读取邮箱 SMTP 配置（优先读库解密，缺失字段回退环境变量）。
 func (s *systemSettingService) GetRawEmailSettings() (*EmailSMTPConfig, error) {
+	fromAddr, fromName := parseSMTPFromEnv(os.Getenv("SMTP_FROM"))
 	cfg := &EmailSMTPConfig{
 		Host:     firstNonEmpty(os.Getenv("SMTP_HOST"), "smtp.qq.com"),
 		Port:     465,
-		Username: strings.TrimSpace(os.Getenv("SMTP_USER")),
-		Password: strings.TrimSpace(os.Getenv("SMTP_PASS")),
-		FromName: firstNonEmpty(os.Getenv("SMTP_FROM_NAME"), "论文格式修改系统"),
+		Username: firstNonEmpty(os.Getenv("SMTP_USER"), os.Getenv("SMTP_USERNAME"), fromAddr),
+		Password: firstNonEmpty(os.Getenv("SMTP_PASS"), os.Getenv("SMTP_PASSWORD")),
+		FromName: firstNonEmpty(os.Getenv("SMTP_FROM_NAME"), fromName, "论文格式修改系统"),
 	}
 	if p, err := strconv.Atoi(strings.TrimSpace(os.Getenv("SMTP_PORT"))); err == nil && p > 0 {
 		cfg.Port = p
