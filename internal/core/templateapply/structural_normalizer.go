@@ -159,9 +159,29 @@ func NormalizeDocumentStructureToTemplate(
 	if report.CoverGrafted && coverRangeEnd > 0 {
 		startLoop = coverRangeEnd
 	}
-	for i := startLoop; i < len(skeleton.Nodes) && i < len(contentSpans); i++ {
+	contentIdx := 0
+	for _, sp := range allSpans {
+		if sp.LocalName == "sectPr" {
+			continue
+		}
+		if sp.LocalName != "p" && sp.LocalName != "tbl" && sp.LocalName != "sdt" {
+			// 封面嫁接区间外的顶层标记（如 <w:bookmarkEnd>）必须按原位保留，防止破坏书签配对
+			if contentIdx >= startLoop {
+				outElems = append(outElems, sp.RawXML)
+			}
+			continue
+		}
+		i := contentIdx
+		contentIdx++
+		if i < startLoop {
+			continue
+		}
+		if i >= len(skeleton.Nodes) {
+			outElems = append(outElems, sp.RawXML)
+			continue
+		}
 		n := skeleton.Nodes[i]
-		raw := contentSpans[i].RawXML
+		raw := sp.RawXML
 
 		if contDrop[i] {
 			continue
@@ -1159,12 +1179,23 @@ func PolishPostValidationLayoutInPlace(
 	}
 
 	var outElems []string
-	for i, n := range skeleton.Nodes {
-		raw := contentSpans[i].RawXML
+	contentIdx := 0
+	for _, sp := range spans {
+		if sp.LocalName == "sectPr" {
+			continue
+		}
+		if sp.LocalName != "p" && sp.LocalName != "tbl" && sp.LocalName != "sdt" {
+			outElems = append(outElems, sp.RawXML)
+			continue
+		}
+		i := contentIdx
+		contentIdx++
+		n := skeleton.Nodes[i]
+		raw := sp.RawXML
 		if contDrop[i] {
 			continue
 		}
-		if n.Role == "wild_blank" {
+		if n.Role == "wild_blank" && !containsProtectedNonTextMarkup(raw) {
 			removedBlanks++
 			if sect := docSectPrPattern.FindString(raw); sect != "" {
 				attachedToPrev := false
@@ -1221,4 +1252,23 @@ func attachSectPrIntoParagraph(paraXML, sectPr string) string {
 		return paraXML[:openEnd+1] + `<w:pPr>` + sectPr + `</w:pPr>` + paraXML[openEnd+1:]
 	}
 	return paraXML
+}
+
+func containsProtectedNonTextMarkup(raw string) bool {
+	for _, marker := range []string{
+		"<w:fldChar",
+		"<w:fldSimple",
+		"<w:instrText",
+		"<w:drawing",
+		"<w:pict",
+		"<m:oMath",
+		"<w:object",
+		"<w:bookmarkStart",
+		"<w:bookmarkEnd",
+	} {
+		if strings.Contains(raw, marker) {
+			return true
+		}
+	}
+	return false
 }

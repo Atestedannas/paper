@@ -323,6 +323,11 @@ func applyBodyRequirements(profile *Profile, requirements []string) {
 				} else if state := body.PropertyEvidence[name].State; state != "conflict" && state != "conflicting_samples" && state != "mixed" && !(state == "unresolved" && body.PropertyEvidence[name].Source == "template_samples") {
 					field.SetString(want)
 					body.PropertyEvidence[name] = PropertyEvidence{State: "resolved", Value: want, Source: "explicit_requirement: " + evidence}
+					if _, isFont := fontThemePartner(name); isFont {
+						clearSupersededFontThemeEvidence(&body, name)
+					} else if name == "FirstLineChars" {
+						clearSupersededPartnerEvidence(&body, "FirstLineChars", "FirstLineTwips")
+					}
 				}
 			}
 			set := false
@@ -339,8 +344,11 @@ func applyBodyRequirements(profile *Profile, requirements []string) {
 				profile.Conflicts = append(profile.Conflicts, RuleConflict{Role: "body", Property: "bold", Requirement: fmt.Sprint(value), Sample: fmt.Sprint(body.Bold), Evidence: evidence})
 				body.Bold, body.BoldSet = false, false
 				body.BoldEvidence = "requirement_sample_conflict"
+				body.PropertyEvidence["Bold"] = PropertyEvidence{State: "conflict", Source: evidence}
+				body.ReviewRequired = true
 			} else if body.BoldEvidence != "requirement_sample_conflict" {
 				body.Bold, body.BoldSet, body.BoldEvidence = value, true, "explicit_body_requirement: "+evidence
+				body.PropertyEvidence["Bold"] = PropertyEvidence{State: "resolved", Value: strconv.FormatBool(value), Source: "explicit_requirement: " + evidence}
 			}
 		}
 	}

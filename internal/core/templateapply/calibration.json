@@ -1,0 +1,41 @@
+{
+  "version": "uncalibrated-default-v1",
+  "default_threshold": 0.85,
+  "role_groups": {
+    "cover": {
+      "calibrated": false,
+      "threshold": 0.85,
+      "sample_count": 0
+    },
+    "abstract": {
+      "calibrated": false,
+      "threshold": 0.85,
+      "sample_count": 0
+    },
+    "toc": {
+      "calibrated": false,
+      "threshold": 0.85,
+      "sample_count": 0
+    },
+    "heading": {
+      "calibrated": false,
+      "threshold": 0.85,
+      "sample_count": 0
+    },
+    "body": {
+      "calibrated": false,
+      "threshold": 0.85,
+      "sample_count": 0
+    },
+    "caption": {
+      "calibrated": false,
+      "threshold": 0.85,
+      "sample_count": 0
+    },
+    "references": {
+      "calibrated": false,
+      "threshold": 0.85,
+      "sample_count": 0
+    }
+  }
+}

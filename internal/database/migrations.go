@@ -93,6 +93,8 @@ func RunMigrations() error {
 		&Migration20261208AdminListPerformanceIndexes{},
 		// 下载授权 30 分钟有效期与下载计数列
 		&Migration20261211DownloadGrantExpiry{},
+		// 会话版本列：后登录挤掉前登录，旧 refresh token 不可续命
+		&Migration20261217AddTokenVersion{},
 	}
 
 	// 按顺序执行迁移。单个迁移失败不阻止后续，也不阻断启动：

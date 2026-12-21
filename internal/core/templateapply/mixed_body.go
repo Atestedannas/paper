@@ -76,13 +76,20 @@ func mixedBodyRule(rule templateprofile.StyleRule) templateprofile.StyleRule {
 	}
 	// An instruction for Chinese text or line spacing does not authorize
 	// changing unrelated local fonts, indentation or paragraph geometry.
-	value := reflect.ValueOf(rule)
+	value := reflect.ValueOf(&rule).Elem()
 	for _, name := range []string{
 		"FontEastAsia", "FontASCII", "FontHAnsi", "FontCS", "FontASCIITheme", "FontHAnsiTheme", "FontEastAsiaTheme", "FontCSTheme",
 		"FontSizeHalfPt", "ComplexSizeHalfPt", "Alignment", "Line", "LineRule", "BeforeTwips", "AfterTwips", "BeforeLines", "AfterLines",
 		"FirstLineChars", "FirstLineTwips", "LeftChars", "LeftTwips", "RightChars", "RightTwips", "HangingChars", "HangingTwips",
 		"KeepNext", "KeepLines", "WidowControl", "OutlineLevel",
 	} {
+		if strings.HasPrefix(rule.PropertyEvidence[name].Source, "superseded_by_") {
+			field := value.FieldByName(name)
+			if field.IsValid() && field.CanSet() {
+				field.SetZero()
+			}
+			continue
+		}
 		present := !value.FieldByName(name).IsZero()
 		if set := value.FieldByName(name + "Set"); set.IsValid() && set.Bool() {
 			present = true

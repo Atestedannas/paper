@@ -58,6 +58,7 @@ type HeaderFooterPolicySpec struct {
 	EvenText     string
 	HeaderLine   string
 	FontEastAsia string
+	FontASCII    string
 	FontSizeHalf int
 }
 
@@ -389,7 +390,12 @@ func headerXML(text string, spec HeaderFooterPolicySpec) string {
 	default:
 		border = `<w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="auto"/></w:pBdr>`
 	}
-	runProperties := fmt.Sprintf(`<w:rPr><w:rFonts w:eastAsia="%s" w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="%d"/><w:szCs w:val="%d"/></w:rPr>`, spec.FontEastAsia, spec.FontSizeHalf, spec.FontSizeHalf)
+	fontASCII := strings.TrimSpace(spec.FontASCII)
+	if fontASCII == "" {
+		fontASCII = "Times New Roman"
+	}
+	runProperties := fmt.Sprintf(`<w:rPr><w:rFonts w:eastAsia="%s" w:ascii="%s" w:hAnsi="%s"/><w:sz w:val="%d"/><w:szCs w:val="%d"/></w:rPr>`,
+		escapeText(spec.FontEastAsia), escapeText(fontASCII), escapeText(fontASCII), spec.FontSizeHalf, spec.FontSizeHalf)
 	body := `<w:r>` + runProperties + `<w:t>` + escapeText(text) + `</w:t></w:r>`
 	if strings.EqualFold(strings.TrimSpace(text), "chapter") {
 		body = `<w:r>` + runProperties + `<w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r>` +

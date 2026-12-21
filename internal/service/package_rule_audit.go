@@ -3,11 +3,57 @@ package service
 import (
 	"fmt"
 	"reflect"
+	"regexp"
+	"strconv"
 	"strings"
 
+	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
 	"github.com/paper-format-checker/backend/internal/core/paperast"
 	"github.com/paper-format-checker/backend/internal/core/templateprofile"
 )
+
+type observedSectionPageNumber struct {
+	Index    int
+	HasPgNum bool
+	Format   string
+	Start    string
+	HasStart bool
+}
+
+var (
+	auditSectPrPattern    = regexp.MustCompile(`(?s)<w:sectPr\b[^>]*/>|<w:sectPr\b[^>]*>.*?</w:sectPr>`)
+	auditPgNumTypePattern = regexp.MustCompile(`<w:pgNumType\b[^>]*/>`)
+	auditPgFmtAttrPattern = regexp.MustCompile(`\bw:fmt="([^"]+)"`)
+	auditPgStartPattern   = regexp.MustCompile(`\bw:start="([^"]+)"`)
+)
+
+func observeDocumentSectionPageNumbers(filename string) ([]observedSectionPageNumber, error) {
+	pkg, err := ooxmlpkg.Open(filename)
+	if err != nil {
+		return nil, err
+	}
+	docBytes, ok := pkg.Get("word/document.xml")
+	if !ok {
+		return nil, fmt.Errorf("missing word/document.xml")
+	}
+	sectBlocks := auditSectPrPattern.FindAllString(string(docBytes), -1)
+	sections := make([]observedSectionPageNumber, len(sectBlocks))
+	for i, sec := range sectBlocks {
+		obs := observedSectionPageNumber{Index: i}
+		if tag := auditPgNumTypePattern.FindString(sec); tag != "" {
+			obs.HasPgNum = true
+			if m := auditPgFmtAttrPattern.FindStringSubmatch(tag); len(m) == 2 {
+				obs.Format = strings.TrimSpace(m[1])
+			}
+			if m := auditPgStartPattern.FindStringSubmatch(tag); len(m) == 2 {
+				obs.Start = strings.TrimSpace(m[1])
+				obs.HasStart = obs.Start != ""
+			}
+		}
+		sections[i] = obs
+	}
+	return sections, nil
+}
 
 // verifyRunningRequirements replaces placeholder reviews only when final-file
 // observations support the particular requirement. It never converts a generic
@@ -26,8 +72,91 @@ func verifyRunningRequirements(audit *workflowRuleAudit, filename, templatePath 
 			}
 		}
 	}
+	secPages, secErr := observeDocumentSectionPageNumbers(filename)
+	frontPageIdx, bodyPageIdx := -1, -1
+	if secErr == nil && len(secPages) >= 2 {
+		romanIdx := -1
+		for _, s := range secPages {
+			if s.HasPgNum && (s.Format == "upperRoman" || s.Format == "lowerRoman") {
+				romanIdx = s.Index
+				break
+			}
+		}
+		if romanIdx >= 0 {
+			frontPageIdx = romanIdx
+		} else if len(secPages) >= 3 {
+			frontPageIdx = 1
+		}
+		searchStart := 1
+		if frontPageIdx >= 0 {
+			searchStart = frontPageIdx + 1
+		}
+		for i := searchStart; i < len(secPages); i++ {
+			if secPages[i].HasPgNum && (secPages[i].Format == "" || secPages[i].Format == "decimal") {
+				bodyPageIdx = i
+				break
+			}
+		}
+		if bodyPageIdx < 0 && secPages[len(secPages)-1].HasPgNum {
+			bodyPageIdx = len(secPages) - 1
+		}
+	}
 	for i := range audit.Entries {
 		entry := &audit.Entries[i]
+		if entry.RuleID == "rule_pack.front_page_format" || entry.RuleID == "rule_pack.body_page_format" || entry.RuleID == "rule_pack.body_page_start" {
+			switch entry.RuleID {
+			case "rule_pack.front_page_format":
+				if frontPageIdx >= 0 && secPages[frontPageIdx].HasPgNum {
+					actualFmt := secPages[frontPageIdx].Format
+					if actualFmt == "" {
+						actualFmt = "decimal"
+					}
+					entry.Actual = actualFmt
+					entry.Execution = "final_section_pgnum_observed"
+					entry.Reason = fmt.Sprintf("section:%d", frontPageIdx)
+					if actualFmt == fmt.Sprint(entry.Expected) {
+						entry.Verification = "pass"
+					} else {
+						entry.Verification = "fail"
+					}
+				}
+			case "rule_pack.body_page_format":
+				if bodyPageIdx >= 0 && secPages[bodyPageIdx].HasPgNum {
+					actualFmt := secPages[bodyPageIdx].Format
+					if actualFmt == "" {
+						actualFmt = "decimal"
+					}
+					entry.Actual = actualFmt
+					entry.Execution = "final_section_pgnum_observed"
+					entry.Reason = fmt.Sprintf("section:%d", bodyPageIdx)
+					if actualFmt == fmt.Sprint(entry.Expected) {
+						entry.Verification = "pass"
+					} else {
+						entry.Verification = "fail"
+					}
+				}
+			case "rule_pack.body_page_start":
+				if bodyPageIdx >= 0 && secPages[bodyPageIdx].HasPgNum {
+					entry.Execution = "final_section_pgnum_observed"
+					entry.Reason = fmt.Sprintf("section:%d", bodyPageIdx)
+					if !secPages[bodyPageIdx].HasStart {
+						entry.Actual = ""
+						entry.Verification = "fail"
+					} else if startVal, convErr := strconv.Atoi(secPages[bodyPageIdx].Start); convErr == nil {
+						entry.Actual = startVal
+						if fmt.Sprint(startVal) == fmt.Sprint(entry.Expected) {
+							entry.Verification = "pass"
+						} else {
+							entry.Verification = "fail"
+						}
+					} else {
+						entry.Actual = secPages[bodyPageIdx].Start
+						entry.Verification = "fail"
+					}
+				}
+			}
+			continue
+		}
 		if entry.RuleID == "flow.section_break" {
 			for index, node := range final.Nodes {
 				if node.NodeID != entry.NodeID {

@@ -103,3 +103,90 @@ func TestCaptionBindingFloatingFigureRemainsInPlaceAndUnderReview(t *testing.T) 
 		t.Errorf("InspectCaptionBindings(floating image) = %+v, want above/below mismatch pending rendered review", got)
 	}
 }
+
+func TestCaptionBindingConsecutiveAboveTablesDisambiguatesOwnedPreviousTable(t *testing.T) {
+	cap1 := `<w:p w14:paraId="CAP001"><w:r><w:t>表3.2 表汇总</w:t></w:r></w:p>`
+	tbl1 := `<w:tbl><w:tblPr/><w:tr><w:tc><w:p><w:r><w:t>t1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+	cap2 := `<w:p w14:paraId="CAP002"><w:r><w:t>表3.3 用户表</w:t></w:r></w:p>`
+	tbl2 := `<w:tbl><w:tblPr/><w:tr><w:tc><w:p><w:r><w:t>t2</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+	cap3 := `<w:p w14:paraId="CAP003"><w:r><w:t>表3.4 公告表</w:t></w:r></w:p>`
+	tbl3 := `<w:tbl><w:tblPr/><w:tr><w:tc><w:p><w:r><w:t>t3</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+	profile := &templateprofile.Profile{
+		RulePack: templateprofile.RulePack{TableCaptionPosition: "above"},
+		Styles:   map[string]templateprofile.StyleRule{"table_caption": {Alignment: "center"}},
+	}
+	assignments := []roleclassify.Assignment{
+		{NodeID: "p:CAP001", Role: "table_caption", Text: "表3.2 表汇总", Trusted: true, Index: 0},
+		{NodeID: "p:CAP002", Role: "table_caption", Text: "表3.3 用户表", Trusted: true, Index: 2},
+		{NodeID: "p:CAP003", Role: "table_caption", Text: "表3.4 公告表", Trusted: true, Index: 4},
+	}
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>` +
+		cap1 + tbl1 + cap2 + tbl2 + cap3 + tbl3 + `</w:body></w:document>`
+
+	got, _ := applyRoleFormatPlanToDocumentXML(doc, profile, assignments)
+	if strings.Count(got, `<w:keepNext/>`) != 3 {
+		t.Fatalf("expected all 3 consecutive table captions to receive <w:keepNext/>, got count=%d\n%s", strings.Count(got, `<w:keepNext/>`), got)
+	}
+	observations, err := InspectCaptionBindings(got, profile, assignments)
+	if err != nil || len(observations) != 3 {
+		t.Fatalf("InspectCaptionBindings = %d/%v, want 3/nil", len(observations), err)
+	}
+	for i, obs := range observations {
+		if obs.Actual != "above" || obs.Verification != "pass" || !obs.KeepNext {
+			t.Errorf("observation[%d] = %+v, want above/pass with keepNext=true", i, obs)
+		}
+	}
+
+	// 前一张表无表题时（<table> + <cap> + <table>），必须继续严格拦截为 ambiguous
+	ambiguousDoc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>` +
+		tbl1 + cap2 + tbl2 + `</w:body></w:document>`
+	ambAssigns := []roleclassify.Assignment{
+		{NodeID: "p:CAP002", Role: "table_caption", Text: "表3.3 用户表", Trusted: true, Index: 1},
+	}
+	ambGot, _ := applyRoleFormatPlanToDocumentXML(ambiguousDoc, profile, ambAssigns)
+	if strings.Contains(ambGot, `<w:keepNext/>`) {
+		t.Fatalf("ambiguous caption between uncaptioned tables must not get keepNext")
+	}
+	ambObs, err := InspectCaptionBindings(ambGot, profile, ambAssigns)
+	if err != nil || len(ambObs) != 1 || ambObs[0].Actual != "ambiguous" || ambObs[0].Verification != "review" {
+		t.Fatalf("expected ambiguous/review when previous table is uncaptioned, got %+v err=%v", ambObs, err)
+	}
+}
+
+func TestCaptionBindingConsecutiveBelowFiguresDisambiguatesOwnedNextImage(t *testing.T) {
+	img1 := `<w:p w14:paraId="IMG001"><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p>`
+	cap1 := `<w:p w14:paraId="FCAP01"><w:r><w:t>图4.2 公告管理后台</w:t></w:r></w:p>`
+	img2 := `<w:p w14:paraId="IMG002"><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p>`
+	cap2 := `<w:p w14:paraId="FCAP02"><w:r><w:t>图4.3 公告管理后台</w:t></w:r></w:p>`
+	profile := &templateprofile.Profile{
+		RulePack: templateprofile.RulePack{FigureCaptionPosition: "below"},
+		Styles:   map[string]templateprofile.StyleRule{"figure_caption": {Alignment: "center"}},
+	}
+
+	consecDoc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>` +
+		img1 + cap1 + img2 + cap2 + `</w:body></w:document>`
+	consecAssigns := []roleclassify.Assignment{
+		{NodeID: "p:FCAP01", Role: "figure_caption", Text: "图4.2 公告管理后台", Trusted: true, Index: 1},
+		{NodeID: "p:FCAP02", Role: "figure_caption", Text: "图4.3 公告管理后台", Trusted: true, Index: 3},
+	}
+	obs, err := InspectCaptionBindings(consecDoc, profile, consecAssigns)
+	if err != nil || len(obs) != 2 {
+		t.Fatalf("InspectCaptionBindings = %d/%v, want 2/nil", len(obs), err)
+	}
+	for i, o := range obs {
+		if o.Actual != "below" || o.Verification != "review" {
+			t.Errorf("observation[%d] = %+v, want xml_position=below and verification=review (unassessed rendered position)", i, o)
+		}
+	}
+
+	// 下一张图片无自己图题时（<img1><figCap1><img2>），必须保留 ambiguous 拦截
+	ambiguousDoc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>` +
+		img1 + cap1 + img2 + `</w:body></w:document>`
+	ambAssigns := []roleclassify.Assignment{
+		{NodeID: "p:FCAP01", Role: "figure_caption", Text: "图4.2 公告管理后台", Trusted: true, Index: 1},
+	}
+	ambObs, err := InspectCaptionBindings(ambiguousDoc, profile, ambAssigns)
+	if err != nil || len(ambObs) != 1 || ambObs[0].Actual != "ambiguous" || ambObs[0].Verification != "review" {
+		t.Fatalf("expected ambiguous/review when next image lacks caption, got %+v err=%v", ambObs, err)
+	}
+}

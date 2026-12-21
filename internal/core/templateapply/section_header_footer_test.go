@@ -172,3 +172,47 @@ func TestApplyMultiSectionHeaderFooter_SingleSectionDocFollowsTemplatePolicy(t *
 		}
 	})
 }
+
+func TestApplyMultiSectionHeaderFooterPropagatesTemplateFontASCII(t *testing.T) {
+	doc := `<w:p w14:paraId="C001"><w:pPr><w:sectPr/></w:pPr><w:r><w:t>本科毕业论文 学号 2026001</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="B001"><w:r><w:t>1 绪论</w:t></w:r></w:p><w:sectPr/>`
+	path := writeCQRWSTDocx(t, doc)
+
+	profile := &templateprofile.Profile{
+		Header: templateprofile.HeaderFooterRule{
+			Exists:         true,
+			Text:           "某大学本科生毕业论文（设计）",
+			FontEastAsia:   "楷体",
+			FontAscii:      "楷体",
+			FontSizeHalfPt: "18",
+		},
+	}
+	assignments := []roleclassify.Assignment{
+		{NodeID: "p:C001", Role: "cover_title", Confidence: 0.99, Trusted: true, Index: 0},
+		{NodeID: "p:B001", Role: "heading_1", Confidence: 0.99, Trusted: true, Index: 1},
+	}
+
+	changed, err := ApplyMultiSectionHeaderFooterAndPageNumbering(context.Background(), path, profile, assignments)
+	if err != nil || changed == 0 {
+		t.Fatalf("ApplyMultiSectionHeaderFooterAndPageNumbering = %d, %v", changed, err)
+	}
+	pkg, err := ooxmlpkg.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundHeader := false
+	for _, name := range pkg.Names() {
+		if strings.HasPrefix(name, "word/header") && strings.HasSuffix(name, ".xml") {
+			raw, _ := pkg.Get(name)
+			if strings.Contains(string(raw), "某大学本科生毕业论文（设计）") {
+				foundHeader = true
+				if !strings.Contains(string(raw), `w:eastAsia="楷体" w:ascii="楷体" w:hAnsi="楷体"`) {
+					t.Fatalf("header %s did not inherit template FontASCII=楷体:\n%s", name, string(raw))
+				}
+			}
+		}
+	}
+	if !foundHeader {
+		t.Fatal("expected generated header part not found in package")
+	}
+}

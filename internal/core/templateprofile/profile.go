@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"maps"
 	"os"
 	pathpkg "path"
 	"regexp"
@@ -2179,64 +2180,131 @@ func applyStyleOverride(profile *Profile, key string, raw map[string]interface{}
 	}
 	style := profile.Styles[key]
 	style.Label = key
+	var evidence map[string]PropertyEvidence
+	changed := false
+	ensureEvidence := func() {
+		if evidence != nil {
+			return
+		}
+		evidence = maps.Clone(style.PropertyEvidence)
+		if evidence == nil {
+			evidence = map[string]PropertyEvidence{}
+		}
+	}
+	setEv := func(name, val, fieldKey string) {
+		ensureEvidence()
+		evidence[name] = PropertyEvidence{
+			State:  "resolved",
+			Value:  val,
+			Source: "explicit_requirement: administrator_format_rules." + fieldKey,
+		}
+		changed = true
+	}
 	if value := stringRule(raw["font_name"]); value != "" {
 		style.FontEastAsia, style.FontEastAsiaTheme = value, ""
+		setEv("FontEastAsia", value, "font_name")
+		setEv("FontEastAsiaTheme", "", "font_name")
 	}
 	if value := stringRule(raw["font_name_latin"]); value != "" {
 		style.FontASCII, style.FontASCIITheme = value, ""
 		style.FontHAnsi, style.FontHAnsiTheme = value, ""
+		setEv("FontASCII", value, "font_name_latin")
+		setEv("FontASCIITheme", "", "font_name_latin")
+		setEv("FontHAnsi", value, "font_name_latin")
+		setEv("FontHAnsiTheme", "", "font_name_latin")
 	}
 	if points, ok := fontPoints(raw); ok {
-		style.FontSizeHalfPt = strconv.Itoa(int(points * 2))
+		sizeStr := strconv.Itoa(int(points * 2))
+		style.FontSizeHalfPt = sizeStr
+		setEv("FontSizeHalfPt", sizeStr, "font_size")
 	}
 	if value, exists := raw["bold"].(bool); exists {
 		style.Bold = value
 		style.BoldSet = true
+		style.BoldEvidence = "explicit_requirement: administrator_format_rules.bold"
+		setEv("Bold", strconv.FormatBool(value), "bold")
 	}
 	if value, exists := raw["italic"].(bool); exists {
 		style.Italic = value
 		style.ItalicSet = true
+		style.ItalicEvidence = "explicit_requirement: administrator_format_rules.italic"
+		setEv("Italic", strconv.FormatBool(value), "italic")
 	}
 	if value := stringRule(raw["alignment"]); value != "" {
 		if value == "justify" {
 			value = "both"
 		}
 		style.Alignment = value
+		setEv("Alignment", value, "alignment")
 	}
 	if strings.EqualFold(stringRule(raw["line_space"]), "fixed") {
 		if points, ok := numberRule(raw["line_space_value"]); ok {
-			style.Line = strconv.Itoa(int(points * 20))
+			lineStr := strconv.Itoa(int(points * 20))
+			style.Line = lineStr
 			style.LineRule = "exact"
+			setEv("Line", lineStr, "line_space")
+			setEv("LineRule", "exact", "line_space")
 		}
 	} else if multiple, ok := numberRule(raw["line_space"]); ok {
-		style.Line = strconv.Itoa(int(multiple * 240))
+		lineStr := strconv.Itoa(int(multiple * 240))
+		style.Line = lineStr
+		setEv("Line", lineStr, "line_space")
 		if value := stringRule(raw["line_rule"]); value != "" {
 			style.LineRule = value
+			setEv("LineRule", value, "line_rule")
 		}
 	}
 	if chars, twips, ok := firstLineIndentOverride(raw); ok {
 		style.FirstLineChars, style.FirstLineTwips = chars, twips
 		style.HangingChars, style.HangingTwips = "", ""
-		evidence := make(map[string]PropertyEvidence, len(style.PropertyEvidence)+4)
-		for name, value := range style.PropertyEvidence {
-			evidence[name] = value
-		}
-		for name, value := range map[string]string{"FirstLineChars": chars, "FirstLineTwips": twips, "HangingChars": "", "HangingTwips": ""} {
-			evidence[name] = PropertyEvidence{State: "resolved", Value: value, Source: "explicit_requirement: administrator_format_rules.first_line_indent"}
-		}
-		style.PropertyEvidence = evidence
+		setEv("FirstLineChars", chars, "first_line_indent")
+		setEv("FirstLineTwips", twips, "first_line_indent")
+		setEv("HangingChars", "", "first_line_indent")
+		setEv("HangingTwips", "", "first_line_indent")
 	}
+	beforeTwipsSet, afterTwipsSet := false, false
+	beforeLinesSet, afterLinesSet := false, false
 	if twips, ok := numberRule(raw["paragraph_before_twips"]); ok && twips >= 0 {
-		style.BeforeTwips = strconv.Itoa(int(twips))
+		val := strconv.Itoa(int(twips))
+		style.BeforeTwips = val
+		setEv("BeforeTwips", val, "paragraph_before_twips")
+		beforeTwipsSet = true
 	}
 	if twips, ok := numberRule(raw["paragraph_after_twips"]); ok && twips >= 0 {
-		style.AfterTwips = strconv.Itoa(int(twips))
+		val := strconv.Itoa(int(twips))
+		style.AfterTwips = val
+		setEv("AfterTwips", val, "paragraph_after_twips")
+		afterTwipsSet = true
 	}
 	if lines, ok := numberRule(raw["paragraph_before"]); ok {
-		style.BeforeLines = strconv.Itoa(int(lines * 100))
+		val := strconv.Itoa(int(lines * 100))
+		style.BeforeLines = val
+		setEv("BeforeLines", val, "paragraph_before")
+		beforeLinesSet = true
 	}
 	if lines, ok := numberRule(raw["paragraph_after"]); ok {
-		style.AfterLines = strconv.Itoa(int(lines * 100))
+		val := strconv.Itoa(int(lines * 100))
+		style.AfterLines = val
+		setEv("AfterLines", val, "paragraph_after")
+		afterLinesSet = true
+	}
+	if beforeTwipsSet && !beforeLinesSet && isBlockingPropertyEvidence(evidence["BeforeLines"]) {
+		style.BeforeLines = ""
+		setEv("BeforeLines", "", "paragraph_before_twips")
+	} else if beforeLinesSet && !beforeTwipsSet && isBlockingPropertyEvidence(evidence["BeforeTwips"]) {
+		style.BeforeTwips = ""
+		setEv("BeforeTwips", "", "paragraph_before")
+	}
+	if afterTwipsSet && !afterLinesSet && isBlockingPropertyEvidence(evidence["AfterLines"]) {
+		style.AfterLines = ""
+		setEv("AfterLines", "", "paragraph_after_twips")
+	} else if afterLinesSet && !afterTwipsSet && isBlockingPropertyEvidence(evidence["AfterTwips"]) {
+		style.AfterTwips = ""
+		setEv("AfterTwips", "", "paragraph_after")
+	}
+	if changed {
+		style.PropertyEvidence = evidence
+		refreshReviewRequiredFromEvidence(&style)
 	}
 	profile.Styles[key] = style
 }
@@ -3421,22 +3489,52 @@ func extractHeaderFooterVariantsFromParts(profile *Profile, parts templateParts,
 }
 
 func extractHeaderFooterRule(raw string) HeaderFooterRule {
-	text := extractText(raw)
+	cleaned, stripped := StripInstructionCalloutsFromXML(raw)
+	text := extractText(cleaned)
 	rule := HeaderFooterRule{
 		Exists:        true,
 		Text:          text,
-		HasPageField:  strings.Contains(raw, " PAGE "),
-		HasNumPages:   strings.Contains(raw, " NUMPAGES ") || hasChineseTotalPageText(text),
-		HasDoubleLine: strings.Contains(raw, `w:val="double"`),
-		HasUnderline:  strings.Contains(raw, "<w:u ") || strings.Contains(raw, "<w:u/>"),
+		HasPageField:  strings.Contains(cleaned, " PAGE "),
+		HasNumPages:   strings.Contains(cleaned, " NUMPAGES ") || hasChineseTotalPageText(text),
+		HasDoubleLine: strings.Contains(cleaned, `w:val="double"`),
+		HasUnderline:  strings.Contains(cleaned, "<w:u ") || strings.Contains(cleaned, "<w:u/>"),
 	}
-	if font := fontPattern.FindString(raw); font != "" {
+	if font := fontPattern.FindString(cleaned); font != "" {
 		fontAttrs := attrs(font)
 		rule.FontEastAsia = fontAttrs["w:eastAsia"]
 		rule.FontAscii = fontAttrs["w:ascii"]
 	}
-	if size := sizePattern.FindString(raw); size != "" {
+	if size := sizePattern.FindString(cleaned); size != "" {
 		rule.FontSizeHalfPt = attrs(size)["w:val"]
+	}
+	if stripped > 0 && (rule.FontSizeHalfPt == "" || rule.FontEastAsia == "" || rule.FontAscii == "") {
+		xmlBody := strings.TrimSpace(raw)
+		if strings.HasPrefix(xmlBody, "<?xml") {
+			if end := strings.Index(xmlBody, "?>"); end >= 0 {
+				xmlBody = xmlBody[end+2:]
+			}
+		}
+		_, callouts := ExtractParagraphHostAndCallouts(xmlBody)
+		for _, callout := range callouts {
+			if !IsInstructionCalloutText(callout) {
+				continue
+			}
+			parsed := ParseCalloutFormatRule(callout)
+			if rule.FontSizeHalfPt == "" && parsed.FontSizeHalfPt != "" {
+				rule.FontSizeHalfPt = parsed.FontSizeHalfPt
+			}
+			if rule.FontEastAsia == "" && parsed.FontEastAsia != "" {
+				rule.FontEastAsia = parsed.FontEastAsia
+			}
+			if rule.FontAscii == "" && parsed.FontASCII != "" {
+				rule.FontAscii = parsed.FontASCII
+			}
+		}
+		if rule.FontSizeHalfPt == "" {
+			if size := sizePattern.FindString(raw); size != "" {
+				rule.FontSizeHalfPt = attrs(size)["w:val"]
+			}
+		}
 	}
 
 	return rule

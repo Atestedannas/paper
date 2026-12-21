@@ -71,8 +71,9 @@ func isAdminRBACSelfMenuPath(path string) bool {
 
 // JWTClaims JWT声明结构体
 type JWTClaims struct {
-	UserID   uuid.UUID `json:"user_id"`
-	Username string    `json:"username"`
+	UserID       uuid.UUID `json:"user_id"`
+	Username     string    `json:"username"`
+	TokenVersion int64     `json:"token_version"`
 	jwt.RegisteredClaims
 }
 
@@ -158,6 +159,13 @@ func AuthMiddleware(config *config.Config, db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 
+		// 会话版本校验：后一次登录（或登出/改密）递增用户版本后，
+		// 之前签发的 JWT 即使签名与有效期都正常也必须失效。
+		if claims.TokenVersion != user.TokenVersion {
+			abortUnauthorized(c, "登录已失效，请在当前位置重新登录")
+			return
+		}
+
 		// 将用户信息存储到上下文
 		c.Set("user_id", claims.UserID)
 		c.Set("username", claims.Username)
@@ -169,7 +177,7 @@ func AuthMiddleware(config *config.Config, db *gorm.DB) gin.HandlerFunc {
 }
 
 // GenerateToken 生成JWT令牌
-func GenerateToken(config *config.Config, userID uuid.UUID, username string) (string, error) {
+func GenerateToken(config *config.Config, userID uuid.UUID, username string, tokenVersion int64) (string, error) {
 	// 使用配置中的access_token_expiry，如果没有则使用默认值1小时
 	expiry := config.JWT.AccessTokenExpiry
 	if expiry == 0 {
@@ -179,8 +187,9 @@ func GenerateToken(config *config.Config, userID uuid.UUID, username string) (st
 	now := time.Now()
 	// 设置JWT声明
 	claims := JWTClaims{
-		UserID:   userID,
-		Username: username,
+		UserID:       userID,
+		Username:     username,
+		TokenVersion: tokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        uuid.NewString(),
 			ExpiresAt: jwt.NewNumericDate(now.Add(expiry)),
@@ -203,7 +212,7 @@ func GenerateToken(config *config.Config, userID uuid.UUID, username string) (st
 }
 
 // GenerateRefreshToken 生成刷新令牌
-func GenerateRefreshToken(config *config.Config, userID uuid.UUID) (string, time.Time, error) {
+func GenerateRefreshToken(config *config.Config, userID uuid.UUID, tokenVersion int64) (string, time.Time, error) {
 	// 使用配置中的refresh_token_expiry，如果没有则使用默认值30天
 	expiry := config.JWT.RefreshTokenExpiry
 	if expiry == 0 {
@@ -215,7 +224,8 @@ func GenerateRefreshToken(config *config.Config, userID uuid.UUID) (string, time
 
 	// 刷新令牌有效期更长
 	claims := JWTClaims{
-		UserID: userID,
+		UserID:       userID,
+		TokenVersion: tokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        uuid.NewString(),
 			ExpiresAt: jwt.NewNumericDate(expiresAt),

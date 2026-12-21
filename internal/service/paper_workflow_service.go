@@ -36,7 +36,6 @@ import (
 	"github.com/paper-format-checker/backend/internal/core/workflow"
 	"github.com/paper-format-checker/backend/internal/database"
 	"github.com/paper-format-checker/backend/internal/model"
-	"github.com/paper-format-checker/backend/pkg/aiclassifier"
 	"github.com/paper-format-checker/backend/pkg/fileprocessor"
 	"gorm.io/gorm"
 )
@@ -1371,11 +1370,13 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		return nil, structureErr
 	}
 	fileprocessor.FormatLogPrintf(ctx, "OOXML 结构保全检查：通过；节和受保护对象均未减少。")
+	var roleValidationAST *paperast.Snapshot
 	if len(roleAssignments) > 0 {
 		finalAST, astErr := paperast.Extract(outputPath)
 		if astErr != nil {
 			return nil, fmt.Errorf("extract final AST for role validation: %w", astErr)
 		}
+		roleValidationAST = &finalAST
 		roleIssues := roleclassify.Validate(finalAST.Nodes, roleAssignments)
 		for _, issue := range roleIssues {
 			// Missing paraId after a legacy OOXML serializer is an advisory
@@ -1412,6 +1413,11 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	for _, item := range roleFormatPlan {
 		if !roleFormatPlanRequiresReview(item) {
 			continue
+		}
+		if item.Apply && (item.Flow == nil || !item.Flow.ReviewRequired) && len(item.ReviewProperties) > 0 && roleValidationAST != nil {
+			if node := auditNode(*roleValidationAST, ast, item.NodeID); node != nil && len(templateapply.EffectiveReviewProperties(profile, item, node)) == 0 {
+				continue
+			}
 		}
 		result.VerifyResult.Warnings = append(result.VerifyResult.Warnings, verify.Issue{
 			Kind: "role_review_required", Severity: "warning",
@@ -1581,6 +1587,17 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		}
 		fileprocessor.FormatLogPrintf(ctx, "目录TC源域数字修复：依据原稿正文编号修复 %d 项，避免目录重建恢复旧数字", len(tcSourceRepairs))
 	}
+	var tocTitleRepairs []paperast.TOCTitleRepair
+	if !transplantEnabled {
+		updatedRoles, titleRepairs, titleErr := repairWorkflowTOCTitles(outputPath, roleAssignments)
+		if titleErr != nil {
+			fileprocessor.FormatLogPrintf(ctx, "目录标题标点同步已跳过（已回滚并交由终验复核）：%v", titleErr)
+		} else {
+			roleAssignments = updatedRoles
+			tocTitleRepairs = titleRepairs
+			fileprocessor.FormatLogPrintf(ctx, "目录标题标点同步：依据正文标题同步 %d 项；词素、编号与链接目标不变", len(titleRepairs))
+		}
+	}
 	var coverTitlePlan []templateapply.CoverThesisTitlePlan
 	if !transplantEnabled {
 		coverTitlePlan, err = repairWorkflowCoverThesisTitles(outputPath, job.Paper.FilePath, profile)
@@ -1700,11 +1717,12 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		return nil, fmt.Errorf("extract final rule audit: %w", finalErr)
 	}
 	fileprocessor.FormatLogPrintf(ctx, "最终目录链接与标题核验：问题=%d", applyTOCIntegrityGate(&result, finalAST.Nodes))
-	audit := buildWorkflowRuleAudit(profile, rules, roleFormatPlan, ast, writtenAST, finalAST, finalSHA, visualSHA, visual)
+	audit := buildWorkflowRuleAuditWithTOCRepairs(profile, rules, roleFormatPlan, ast, writtenAST, finalAST, finalSHA, visualSHA, visual, tocTitleRepairs)
 	appendCaptionBindingAudit(&audit, outputPath, profile, roleAssignments, finalAST)
 	appendTOCNumberRepairAudit(&audit, tocNumberRepairs, finalAST.Nodes)
 	appendTOCPageTabAudit(&audit, tocTabRepairs, finalAST.Nodes)
 	appendTCNumberRepairAudit(&audit, tcSourceRepairs, finalAST.Nodes)
+	appendTOCTitleRepairAudit(&audit, tocTitleRepairs, finalAST.Nodes)
 	appendCoverThesisTitleAudit(&audit, outputPath, coverTitlePlan)
 	appendNumberedMathSplitAudit(&audit, outputPath, numberedMathSplits)
 	verifyRunningRequirements(&audit, outputPath, job.CompiledTemplate.SourceFilePath, finalAST)
@@ -2983,12 +3001,15 @@ func logWorkflowTemplateProfile(templateName, templatePath string, profile *temp
 	log.Printf("[WORKFLOW_TEMPLATE_RULES] template=%q path=%q final_rules=\n%s", templateName, templatePath, data)
 }
 
+// newDeepSeekSemanticBlockClient 按产品策略固定返回 nil：角色仲裁与规则候选编译
+// 不再使用 AI 辅助判断，只走可测量的确定性路径。DEEPSEEK_ENABLED / cookie
+// 等配置即使存在也不会重新启用；恢复前必须先通过官方 API、明确规则一致性
+// 与人工留出集 A/B 三道闸门（见 docs/adr/0005-human-annotation-heldout-split.md）。
 func newDeepSeekSemanticBlockClient() templateapply.SemanticAIClient {
-	creds := deepSeekCredentialsFromEnvOrFile()
-	if !creds.Enabled || creds.Cookie == "" {
-		return nil
+	if creds := deepSeekCredentialsFromEnvOrFile(); creds.Enabled && creds.Cookie != "" {
+		log.Printf("[DEEPSEEK_POLICY] AI-assisted judgement is disabled by policy; ignoring DEEPSEEK_ENABLED=true")
 	}
-	return aiclassifier.NewDeepSeekWebClient(creds.Cookie, creds.Bearer)
+	return nil
 }
 
 func generatedOutputPreservesSourceContent(ctx context.Context, source *paperparse.ParsedPaper, outputPath string) bool {

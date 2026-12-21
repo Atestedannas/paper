@@ -26,6 +26,28 @@ func FontSlotDefinitelyUnused(name string, runs []ResolvedRun) bool {
 	return true
 }
 
+// ComplexScriptSlotDefinitelyUnused 保守证明所有可见 Run 均未启用复杂文字（CS/RTL）字槽：
+// 只要存在 complex/unknown 作用域或包含任意未知/复杂文字字符，立即返回 false。
+func ComplexScriptSlotDefinitelyUnused(runs []ResolvedRun) bool {
+	if len(runs) == 0 {
+		return false
+	}
+	for _, run := range runs {
+		if run.FontScope != "" {
+			return false
+		}
+		for _, ch := range run.Text {
+			if unicode.IsSpace(ch) || unicode.IsControl(ch) {
+				continue
+			}
+			if _, known := fontRuneSlot(ch, run.Style.FontHint, true); !known {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Independently prove the Unicode-table route; the font-dependent TNR shortcut
 // cannot establish a hint's handling of accents or unsupported scripts.
 func hintExcludesHighANSI(run ResolvedRun) bool {

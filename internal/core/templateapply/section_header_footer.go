@@ -763,6 +763,7 @@ func buildHeaderPolicySpec(profile *templateprofile.Profile) ooxmlpatch.HeaderFo
 		EvenText:     strings.TrimSpace(profile.RulePack.EvenHeaderText),
 		HeaderLine:   line,
 		FontEastAsia: font,
+		FontASCII:    strings.TrimSpace(profile.Header.FontAscii),
 		FontSizeHalf: sizeHalf,
 	}
 }

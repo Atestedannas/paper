@@ -178,3 +178,96 @@ func TestApplyTableFormattingAppliesHeaderBoldFromProfile(t *testing.T) {
 		t.Fatalf("expected non-bold header & data rows when table_header Bold=false, got row0=%s\nrow1=%s", rowsPlain[0], rowsPlain[1])
 	}
 }
+
+func TestApplyTableFormattingRespectsTemplateLineSpacingAndIdempotence(t *testing.T) {
+	dataTbl := `<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>项目</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>说明</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>A1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>测试值</w:t></w:r></w:p></w:tc></w:tr>` +
+		`</w:tbl>`
+	path := writeCQRWSTDocx(t, dataTbl)
+
+	profile := &templateprofile.Profile{
+		RulePack: templateprofile.RulePack{TableStyle: "three-line"},
+		Styles: map[string]templateprofile.StyleRule{
+			"table_body": {
+				FontEastAsia:   "宋体",
+				FontASCII:      "Times New Roman",
+				FontSizeHalfPt: "21",
+				Alignment:      "center",
+				Line:           "400",
+				LineRule:       "exact",
+			},
+			"table_header": {
+				FontEastAsia:   "宋体",
+				FontASCII:      "Times New Roman",
+				FontSizeHalfPt: "21",
+				Alignment:      "center",
+				Bold:           true,
+				BoldSet:        true,
+			},
+		},
+	}
+
+	changes, err := ApplyTableFormatting(context.Background(), path, profile)
+	if err != nil || changes == 0 {
+		t.Fatalf("ApplyTableFormatting = %d, %v, want >0/nil", changes, err)
+	}
+	got := readCQRWSTDocumentXML(t, path)
+	if !strings.Contains(got, `w:line="400"`) || !strings.Contains(got, `w:lineRule="exact"`) {
+		t.Fatalf("expected template line=400 and lineRule=exact in table cells, got:\n%s", got)
+	}
+	if strings.Contains(got, `w:line="240"`) {
+		t.Fatalf("hardcoded line=240 should not override template line=400, got:\n%s", got)
+	}
+	again, err := ApplyTableFormatting(context.Background(), path, profile)
+	if err != nil || again != 0 {
+		t.Fatalf("second ApplyTableFormatting = %d, %v, want 0/nil", again, err)
+	}
+}
+
+func TestBindCaptionAndFigureKeepNextAcrossBlankGapsEnglishAndAboveCaption(t *testing.T) {
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		// 情况 1：图片与中文图题之间隔了 1 个纯空段
+		`<w:p><w:r><w:drawing><wp:inline><wp:extent cx="100" cy="100"/></wp:inline></w:drawing></w:r></w:p>` +
+		`<w:p/>` +
+		`<w:p><w:r><w:t>图2.1Node.js运行流程</w:t></w:r></w:p>` +
+		// 情况 2：英文图题 Figure 1:
+		`<w:p><w:r><w:drawing><wp:inline><wp:extent cx="100" cy="100"/></wp:inline></w:drawing></w:r></w:p>` +
+		`<w:p><w:r><w:t>Figure 1: Three-phase MMC topology</w:t></w:r></w:p>` +
+		// 情况 3：上方图题紧接图片
+		`<w:p><w:r><w:t>图4.4 用户表</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:drawing><wp:inline><wp:extent cx="100" cy="100"/></wp:inline></w:drawing></w:r></w:p>` +
+		`<w:p><w:r><w:t>后续正文段落。</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+
+	got, changed := ApplyTableFormattingToDocumentXML(doc, &templateprofile.Profile{})
+	if changed != 4 {
+		t.Fatalf("expected 4 keepNext bindings (image + gap + english image + above caption), got changed=%d\n%s", changed, got)
+	}
+	if !strings.Contains(got, `<w:pPr><w:keepNext/></w:pPr><w:r><w:t>图4.4 用户表</w:t>`) {
+		t.Fatalf("above figure caption missing keepNext:\n%s", got)
+	}
+	if strings.Contains(got, `<w:keepNext/></w:pPr><w:r><w:t>图2.1Node.js`) {
+		t.Fatalf("below figure caption should not have keepNext injected onto caption itself:\n%s", got)
+	}
+}
+
+func TestBindCaptionAndFigureKeepNextSupportsSubfigureChain(t *testing.T) {
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:drawing><wp:inline><wp:extent cx="100" cy="100"/></wp:inline></w:drawing></w:r></w:p>` +
+		`<w:p><w:r><w:t>(a) 子模块1</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:drawing><wp:inline><wp:extent cx="100" cy="100"/></wp:inline></w:drawing></w:r></w:p>` +
+		`<w:p><w:r><w:t>主站退出运行</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>图3-11 主站整流时的电压裕度控制</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+
+	got, changed := ApplyTableFormattingToDocumentXML(doc, &templateprofile.Profile{})
+	if changed != 4 {
+		t.Fatalf("expected 4 keepNext injections across subfigure chain (img1 + labelA + img2 + shortLabel), got changed=%d\n%s", changed, got)
+	}
+	if strings.Contains(got, `<w:keepNext/></w:pPr><w:r><w:t>图3-11`) {
+		t.Fatalf("final group figure caption must not receive keepNext:\n%s", got)
+	}
+}

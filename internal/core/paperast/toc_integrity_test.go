@@ -228,3 +228,23 @@ func TestLinkedTOCBilingualNumbersMustAgreeOnSameHeading(t *testing.T) {
 		}
 	}
 }
+
+func TestMatchingTOCTitleAllowsSpacedChineseTwoCharTitles(t *testing.T) {
+	for _, tc := range []struct {
+		link, target string
+		want         bool
+	}{
+		{"摘要", "摘 要", true},
+		{"目录", "目 录", true},
+		{"致谢", "致 谢", true},
+		{"1 绪论", "1 绪 论", true},
+		{"1 绪论", "2 绪 论", false},
+		{"摘要：", "摘 要", false},
+		{"引言与背景", "引言 与背景", false},
+		{"1.1 Methods", "1.1 Method-s", false},
+	} {
+		if got := matchingTOCTitle(tc.link, tc.target); got != tc.want {
+			t.Errorf("matchingTOCTitle(%q, %q) = %v, want %v", tc.link, tc.target, got, tc.want)
+		}
+	}
+}

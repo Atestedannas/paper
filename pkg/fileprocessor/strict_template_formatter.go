@@ -2049,8 +2049,8 @@ func copyTemplateHeaderFooterPackage(templatePath, outputPath string) error {
 	pageNumberSources := templatePageNumberSources(outputEntries, templateEntries, outputSections, templateSectionRefs)
 	// Declared template slots are authoritative. Keep student-only slots
 	// where the template supplies no rule, and preserve their package closure.
-	mixedSectionRefs, requiredRelationshipIDs, retainIDs, guardedParts :=
-		mergeSectionHeaderFooterRefsPerSlot(outputEntries, outputSections, templateSectionRefs)
+	plannedSectionRefs, requiredRelationshipIDs, retainIDs, guardedParts :=
+		mergeSectionHeaderFooterRefsPerSlotWithOrigin(outputEntries, outputSections, templateSectionRefs)
 	relationshipIDs, copiedParts, err := mergeSelectedDocumentRelationships(
 		outputEntries,
 		templateEntries,
@@ -2076,7 +2076,7 @@ func copyTemplateHeaderFooterPackage(templatePath, outputPath string) error {
 		}
 	}
 	materializeCopiedPageNumbers(outputEntries, pageNumberTargets)
-	mergeDocumentSectionHeaderFooterRefsWithPlan(outputEntries, mixedSectionRefs, relationshipIDs)
+	mergeDocumentSectionHeaderFooterRefsWithPlannedOrigins(outputEntries, plannedSectionRefs, relationshipIDs)
 	if len(copiedParts) > 0 {
 		// The package-level even/odd switch follows the template only when
 		// template header/footer parts were actually adopted. A fully
@@ -2574,6 +2574,11 @@ func headerFooterPartIsEmptyPlaceholder(entries map[string][]byte, partName stri
 	return true
 }
 
+type plannedHeaderFooterRef struct {
+	Tag          string
+	FromTemplate bool
+}
+
 // mergeSectionHeaderFooterRefsPerSlot applies each declared template slot.
 // Student-only slots remain intact when the template provides no replacement.
 func mergeSectionHeaderFooterRefsPerSlot(
@@ -2581,7 +2586,26 @@ func mergeSectionHeaderFooterRefsPerSlot(
 	sections []strictSectionDescriptor,
 	templateSectionRefs [][]string,
 ) (mixedSectionRefs [][]string, requiredIDs, retainIDs, guardedParts map[string]bool) {
-	mixedSectionRefs = make([][]string, len(sections))
+	plannedRefs, requiredIDs, retainIDs, guardedParts := mergeSectionHeaderFooterRefsPerSlotWithOrigin(entries, sections, templateSectionRefs)
+	mixedSectionRefs = make([][]string, len(plannedRefs))
+	for i, sectionRefs := range plannedRefs {
+		tags := make([]string, 0, len(sectionRefs))
+		for _, item := range sectionRefs {
+			tags = append(tags, item.Tag)
+		}
+		mixedSectionRefs[i] = tags
+	}
+	return mixedSectionRefs, requiredIDs, retainIDs, guardedParts
+}
+
+// mergeSectionHeaderFooterRefsPerSlotWithOrigin 在按槽位合并时显式记录每个 ref 的来源，
+// 防止后续重映射模板关系 ID 时误改写学生保留槽位已有（且命名空间已属于输出包）的 r:id。
+func mergeSectionHeaderFooterRefsPerSlotWithOrigin(
+	entries map[string][]byte,
+	sections []strictSectionDescriptor,
+	templateSectionRefs [][]string,
+) (plannedSectionRefs [][]plannedHeaderFooterRef, requiredIDs, retainIDs, guardedParts map[string]bool) {
+	plannedSectionRefs = make([][]plannedHeaderFooterRef, len(sections))
 	requiredIDs = map[string]bool{}
 	retainIDs = map[string]bool{}
 	guardedParts = map[string]bool{}
@@ -2593,6 +2617,7 @@ func mergeSectionHeaderFooterRefsPerSlot(
 			}
 		}
 		selection := make(map[string]string, len(studentByKey))
+		fromTemplateByKey := make(map[string]bool, len(studentByKey))
 		if index < len(templateSectionRefs) {
 			selection = make(map[string]string, len(templateSectionRefs[index])+len(studentByKey))
 			for _, templateRef := range templateSectionRefs[index] {
@@ -2601,6 +2626,7 @@ func mergeSectionHeaderFooterRefsPerSlot(
 					continue
 				}
 				selection[key] = templateRef
+				fromTemplateByKey[key] = true
 				if id := strictXMLAttributeValue(templateRef, "r:id"); id != "" {
 					requiredIDs[id] = true
 				}
@@ -2613,6 +2639,7 @@ func mergeSectionHeaderFooterRefsPerSlot(
 				continue
 			}
 			selection[key] = studentRef
+			fromTemplateByKey[key] = false
 			id := strictXMLAttributeValue(studentRef, "r:id")
 			parts := resolveDocumentHeaderFooterPartNames(entries, []string{studentRef})
 			if id != "" {
@@ -2622,9 +2649,18 @@ func mergeSectionHeaderFooterRefsPerSlot(
 				guardedParts[parts[0]] = true
 			}
 		}
-		mixedSectionRefs[index] = orderedHeaderFooterReferenceTags(selection)
+		orderedTags := orderedHeaderFooterReferenceTags(selection)
+		ordered := make([]plannedHeaderFooterRef, 0, len(orderedTags))
+		for _, tag := range orderedTags {
+			key := headerFooterReferenceKey(tag)
+			ordered = append(ordered, plannedHeaderFooterRef{
+				Tag:          tag,
+				FromTemplate: fromTemplateByKey[key],
+			})
+		}
+		plannedSectionRefs[index] = ordered
 	}
-	return mixedSectionRefs, requiredIDs, retainIDs, guardedParts
+	return plannedSectionRefs, requiredIDs, retainIDs, guardedParts
 }
 
 // verifyStudentHeaderFooterRetained asserts that the D5 retention guard held:
@@ -4505,6 +4541,21 @@ func mergeDocumentSectionHeaderFooterRefsWithPlan(
 	sectionRefs [][]string,
 	relationshipIDs map[string]string,
 ) {
+	planned := make([][]plannedHeaderFooterRef, len(sectionRefs))
+	for i, refs := range sectionRefs {
+		planned[i] = make([]plannedHeaderFooterRef, len(refs))
+		for j, ref := range refs {
+			planned[i][j] = plannedHeaderFooterRef{Tag: ref, FromTemplate: true}
+		}
+	}
+	mergeDocumentSectionHeaderFooterRefsWithPlannedOrigins(outputEntries, planned, relationshipIDs)
+}
+
+func mergeDocumentSectionHeaderFooterRefsWithPlannedOrigins(
+	outputEntries map[string][]byte,
+	sectionRefs [][]plannedHeaderFooterRef,
+	relationshipIDs map[string]string,
+) {
 	outputContent, ok := outputEntries["word/document.xml"]
 	if !ok {
 		return
@@ -4521,13 +4572,17 @@ func mergeDocumentSectionHeaderFooterRefsWithPlan(
 	for index, match := range matches {
 		updated.WriteString(outputXML[lastEnd:match[0]])
 		sectPr := outputXML[match[0]:match[1]]
-		refs := []string(nil)
+		var refs []plannedHeaderFooterRef
 		if index < len(sectionRefs) {
 			refs = sectionRefs[index]
 		}
 		mappedRefs := make([]string, 0, len(refs))
 		for _, ref := range refs {
-			mappedRefs = append(mappedRefs, remapRelationshipIDs(ref, relationshipIDs))
+			if ref.FromTemplate {
+				mappedRefs = append(mappedRefs, remapRelationshipIDs(ref.Tag, relationshipIDs))
+			} else {
+				mappedRefs = append(mappedRefs, ref.Tag)
+			}
 		}
 		replacement, inserted := insertHeaderFooterRefsIntoSectPr(
 			stripHeaderFooterReferenceTags(sectPr),

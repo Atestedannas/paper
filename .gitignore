@@ -70,3 +70,6 @@ __pycache__/
 /cmderr.txt
 /rerun_*.txt
 /accuracy-report-current.json
+
+# Local WorkBuddy agent data (never commit)
+/.workbuddy/

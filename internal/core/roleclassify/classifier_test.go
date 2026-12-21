@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/paper-format-checker/backend/internal/core/paperast"
+	"github.com/paper-format-checker/backend/internal/core/templateprofile"
 )
 
 type fakeRoleClient struct{ response string }
@@ -154,5 +155,71 @@ func TestEnforceDocumentTreeRejectsOrphanAndPostReferenceHeadings(t *testing.T) 
 	}
 	if got[5].SemanticRole != "unknown" || got[5].Evidence[len(got[5].Evidence)-1] != "tree:section_regression" {
 		t.Fatalf("post-reference heading was accepted: %#v", got[5])
+	}
+}
+
+func TestFreezeExemptsUnusedComplexScriptMixedStateOnlyWhenUnused(t *testing.T) {
+	makeBodyNode := func(id string, propEvidence map[string]templateprofile.PropertyEvidence, runs []templateprofile.ResolvedRun) paperast.Node {
+		return paperast.Node{
+			NodeID:       id,
+			NodeType:     "paragraph",
+			SourcePart:   "word/document.xml",
+			SemanticRole: "body_paragraph",
+			SectionID:    "body",
+			Confidence:   0.92,
+			Text:         "正文内容",
+			EffectiveStyle: &templateprofile.StyleRule{
+				PropertyEvidence: propEvidence,
+				RunStyles:        runs,
+			},
+		}
+	}
+
+	// 1. 仅上标引用 [1] 带有不同 w:cs，且全段无任何复杂文字时，FontCS 混排不应阻断正文
+	supNode := makeBodyNode("p:SUP1",
+		map[string]templateprofile.PropertyEvidence{
+			"FontEastAsia": {Value: "宋体", State: "resolved", Source: "direct_run"},
+			"FontCS":       {State: "mixed", Source: "direct_run"},
+		},
+		[]templateprofile.ResolvedRun{
+			{Text: "社交网络服务（SNS）", Style: templateprofile.StyleRule{FontHint: "eastAsia"}},
+			{Text: "[1]", Style: templateprofile.StyleRule{FontHint: "eastAsia", FontCS: "Times New Roman"}},
+		},
+	)
+
+	// 2. 真实复杂文字或 complex FontScope 下的 FontCS 混排必须继续保留审阅
+	arabicNode := makeBodyNode("p:ARB1",
+		map[string]templateprofile.PropertyEvidence{
+			"FontCS": {State: "mixed", Source: "direct_run"},
+		},
+		[]templateprofile.ResolvedRun{
+			{Text: "正文含阿拉伯字母 العربية", FontScope: "complex"},
+		},
+	)
+
+	// 3. 局部中英字体差异（如 FontASCII mixed）必须继续保留审阅保护
+	localFontNode := makeBodyNode("p:LOC1",
+		map[string]templateprofile.PropertyEvidence{
+			"FontASCII": {State: "mixed", Source: "direct_run"},
+		},
+		[]templateprofile.ResolvedRun{
+			{Text: "正文局部字体 English", Style: templateprofile.StyleRule{FontASCII: "Courier New"}},
+		},
+	)
+
+	got := Freeze([]paperast.Node{supNode, arabicNode, localFontNode})
+	byID := map[string]Assignment{}
+	for _, a := range got {
+		byID[a.NodeID] = a
+	}
+
+	if !byID["p:SUP1"].Trusted || byID["p:SUP1"].ReviewReason != "" {
+		t.Fatalf("p:SUP1 expected Trusted=true and empty ReviewReason, got %#v", byID["p:SUP1"])
+	}
+	if byID["p:ARB1"].Trusted || byID["p:ARB1"].ReviewReason != "mixed_body_formatting_preserve_original" {
+		t.Fatalf("p:ARB1 expected mixed_body_formatting_preserve_original, got %#v", byID["p:ARB1"])
+	}
+	if byID["p:LOC1"].Trusted || byID["p:LOC1"].ReviewReason != "mixed_body_formatting_preserve_original" {
+		t.Fatalf("p:LOC1 expected mixed_body_formatting_preserve_original, got %#v", byID["p:LOC1"])
 	}
 }

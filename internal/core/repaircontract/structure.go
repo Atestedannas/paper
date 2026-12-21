@@ -213,14 +213,17 @@ func mutableInfrastructurePart(name string, mutableParts map[string]bool) bool {
 	return name == "[Content_Types].xml" || strings.HasSuffix(name, ".rels") || mutableParts[name]
 }
 
+func isHeaderFooterPart(name string) bool {
+	base := path.Base(path.Clean(strings.TrimPrefix(name, "/")))
+	return (strings.HasPrefix(base, "header") || strings.HasPrefix(base, "footer")) && strings.HasSuffix(base, ".xml")
+}
+
 func isContentPart(name string) bool {
 	if name == "word/document.xml" || name == "word/footnotes.xml" ||
 		name == "word/endnotes.xml" || name == "word/comments.xml" {
 		return true
 	}
-	base := path.Base(name)
-	return strings.HasPrefix(base, "header") && strings.HasSuffix(base, ".xml") ||
-		strings.HasPrefix(base, "footer") && strings.HasSuffix(base, ".xml")
+	return isHeaderFooterPart(name)
 }
 
 func capturePartStructure(pkg *ooxmlpkg.DocxPackage, partName string, body []byte, relationships map[string]packageRelationship, snapshot *StructureSnapshot) error {
@@ -288,9 +291,15 @@ func capturePartStructure(pkg *ooxmlpkg.DocxPackage, partName string, body []byt
 			case "oMath":
 				snapshot.Formulas++
 			case "drawing":
-				snapshot.Drawings++
+				// 页眉/页脚为可替换基础设施部件，其中的页码文本框等装饰性绘图容器不应阻断页脚重排，
+				// 真正嵌入的图片资源仍由 ReferencedImageHashes 与 MediaHashes 在全包范围内严格守恒保护。
+				if !isHeaderFooterPart(partName) {
+					snapshot.Drawings++
+				}
 			case "pict":
-				snapshot.Pictures++
+				if !isHeaderFooterPart(partName) {
+					snapshot.Pictures++
+				}
 			case "footnoteReference":
 				snapshot.FootnoteReferences++
 			case "endnoteReference":

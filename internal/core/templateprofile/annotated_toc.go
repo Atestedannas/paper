@@ -144,7 +144,7 @@ func applyAnnotatedTOCRequirements(profile *Profile, entries map[int]annotatedTO
 	for key, entry := range selected {
 		if conflicts[key] {
 			old := profile.Styles[key]
-			rule := StyleRule{Label: key, SampleCount: old.SampleCount, Sources: old.Sources, SelectionEvidence: "conflicting_annotated_toc_hierarchies", PropertyEvidence: map[string]PropertyEvidence{}}
+			rule := StyleRule{Label: key, SampleCount: old.SampleCount, Sources: old.Sources, ReviewRequired: true, SelectionEvidence: "conflicting_annotated_toc_hierarchies", PropertyEvidence: map[string]PropertyEvidence{}}
 			for _, name := range []string{"FontEastAsia", "FontSizeHalfPt", "FirstLineChars", "FirstLineTwips"} {
 				rule.PropertyEvidence[name] = PropertyEvidence{State: "conflict", Source: "annotated_toc_hierarchy_conflict; see original paragraph sources"}
 			}

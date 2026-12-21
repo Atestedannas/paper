@@ -1,0 +1,55 @@
+{
+  "version": "humanset-example-v1",
+  "spec_version": "annotation-spec-v1",
+  "annotation_status": "example_not_counted",
+  "kappa_threshold": 0.8,
+  "documents": [
+    {
+      "doc_id": "example-dev-01",
+      "school_id": "example-school-a",
+      "template_id": "example-tmpl-a",
+      "template_version": "example-v1",
+      "split": "dev",
+      "source_docx": "docs/example-dev-01/source.docx",
+      "template_docx": "docs/example-dev-01/template.docx",
+      "source_sha256": "71dcd37ae38712b933ba6a6ef5c61194206bce2b589e0e76c74c20d1f0ac9fbd",
+      "template_sha256": "3cd83280045885e665a60da0d234c149ab21a998b3287958dc144ac7e0f26a77",
+      "annotator_a": "Alice",
+      "annotator_b": "Bob",
+      "adjudicator": "Carol",
+      "adjudicated_at": "2026-12-13",
+      "annotations": {
+        "annotator_a": "annotations/example-dev-01/annotator-a.json",
+        "annotator_b": "annotations/example-dev-01/annotator-b.json",
+        "adjudicated": "annotations/example-dev-01/adjudicated.json"
+      }
+    },
+    {
+      "doc_id": "example-heldout-01",
+      "school_id": "example-school-b",
+      "template_id": "example-tmpl-b",
+      "template_version": "example-v1",
+      "split": "heldout",
+      "source_docx": "docs/example-heldout-01/source.docx",
+      "template_docx": "docs/example-heldout-01/template.docx",
+      "source_sha256": "831c83b4300969588af56dcc92a4eb95f2db143fadcce7076fd7447218def065",
+      "template_sha256": "26568c93f26cdfa7eba76b3adbc6473e5f6e8d14e77722d9debff829e1e82421",
+      "annotator_a": "Alice",
+      "annotator_b": "Bob",
+      "adjudicator": "Carol",
+      "adjudicated_at": "2026-12-13",
+      "annotations": {
+        "annotator_a": "annotations/example-heldout-01/annotator-a.json",
+        "annotator_b": "annotations/example-heldout-01/annotator-b.json",
+        "adjudicated": "annotations/example-heldout-01/adjudicated.json"
+      }
+    }
+  ],
+  "heldout_files_sha256": {
+    "docs/example-heldout-01/source.docx": "831c83b4300969588af56dcc92a4eb95f2db143fadcce7076fd7447218def065",
+    "docs/example-heldout-01/template.docx": "26568c93f26cdfa7eba76b3adbc6473e5f6e8d14e77722d9debff829e1e82421",
+    "annotations/example-heldout-01/annotator-a.json": "a1f49f1164be217bbf8f5ea712c4eef83825343faa12417d2d31ad1ff31b6f1d",
+    "annotations/example-heldout-01/annotator-b.json": "73869c8f2ca44458fbfdaab35dad9ad3c216955fc223f415a73007ab5e348ddb",
+    "annotations/example-heldout-01/adjudicated.json": "ec6b271257d3be8b7166a1987b25a90a03ec55ed31447a75a5cbb6dcd2c97a7f"
+  }
+}

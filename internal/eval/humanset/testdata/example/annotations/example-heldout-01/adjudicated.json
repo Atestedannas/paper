@@ -1,0 +1,160 @@
+{
+  "spec_version": "annotation-spec-v1",
+  "doc_id": "example-heldout-01",
+  "annotator": "Carol",
+  "role": "adjudicator",
+  "annotated_at": "2026-12-13",
+  "nodes": [
+    {
+      "node_id": "p:20000001",
+      "role": "cover_title",
+      "apply": false,
+      "evidence_note": "封面顶部学校标题示例"
+    },
+    {
+      "node_id": "p:20000002",
+      "role": "title",
+      "apply": true,
+      "evidence_note": "封面论文题名槽位示例"
+    },
+    {
+      "node_id": "p:20000003",
+      "role": "abstract_title",
+      "apply": true,
+      "evidence_note": "独立成段中文摘要标题示例"
+    },
+    {
+      "node_id": "p:20000004",
+      "role": "abstract_body",
+      "apply": true,
+      "evidence_note": "中文摘要正文示例"
+    },
+    {
+      "node_id": "p:20000005",
+      "role": "toc_title",
+      "apply": true,
+      "evidence_note": "目录标题示例"
+    },
+    {
+      "node_id": "p:20000006",
+      "role": "heading_1",
+      "apply": true,
+      "evidence_note": "正文一级标题示例"
+    },
+    {
+      "node_id": "p:20000007",
+      "role": "body",
+      "apply": true,
+      "evidence_note": "正文自然段示例"
+    }
+  ],
+  "rules": [
+    {
+      "role": "body",
+      "property": "FontEastAsia",
+      "want": "宋体",
+      "evidence_note": "模板排版说明：正文采用小四号宋体"
+    },
+    {
+      "role": "body",
+      "property": "FontSizeHalfPt",
+      "want": "24",
+      "evidence_note": "模板排版说明：小四号对应 24 half-pt"
+    },
+    {
+      "role": "heading_1",
+      "property": "FontEastAsia",
+      "want": "黑体",
+      "evidence_note": "模板排版说明：一级标题采用三号黑体"
+    }
+  ],
+  "output": [
+    {
+      "node_id": "p:20000007",
+      "role": "body",
+      "path": "r/rPr/rFonts/@eastAsia",
+      "want": "宋体",
+      "evidence_note": "正文期望中文字体为宋体"
+    },
+    {
+      "node_id": "p:20000007",
+      "role": "body",
+      "path": "r/rPr/sz/@val",
+      "want": "24",
+      "evidence_note": "正文期望字号为 12pt（24 half-pt）"
+    }
+  ],
+  "protected_output": [
+    {
+      "node_id": "p:20000001",
+      "role": "cover_title",
+      "path": "r/rPr/sz/@val",
+      "want": "44",
+      "evidence_note": "封面学校名称字号示例保持不变"
+    }
+  ],
+  "page": [
+    {
+      "section_id": "sect-1",
+      "property": "pgSz/@w",
+      "want": "11906",
+      "evidence_note": "A4 宽度 11906 twips"
+    },
+    {
+      "section_id": "sect-1",
+      "property": "pgSz/@h",
+      "want": "16838",
+      "evidence_note": "A4 高度 16838 twips"
+    },
+    {
+      "section_id": "sect-1",
+      "property": "pgMar/@top",
+      "want": "1440",
+      "evidence_note": "上边距 1440 twips"
+    }
+  ],
+  "table": [
+    {
+      "table_id": "body:table:1",
+      "kind": "data_table",
+      "property": "semantic_kind",
+      "want": "academic_metrics",
+      "evidence_note": "正文指标统计数据表"
+    },
+    {
+      "table_id": "cover:table:1",
+      "kind": "layout_table",
+      "property": "semantic_kind",
+      "want": "cover_metadata",
+      "evidence_note": "封面布局信息表不得加表题注"
+    }
+  ],
+  "header_footer": [
+    {
+      "part": "word/header1.xml",
+      "property": "text",
+      "want": "示例高校本科毕业论文",
+      "evidence_note": "默认页眉文字要求"
+    },
+    {
+      "part": "word/footer1.xml",
+      "property": "page_num_format",
+      "want": "decimal",
+      "evidence_note": "正文页脚阿拉伯数字页码"
+    }
+  ],
+  "toc": [
+    {
+      "target_id": "toc:title",
+      "property": "text",
+      "want": "目 录",
+      "evidence_note": "目录标题原文要求"
+    },
+    {
+      "target_id": "toc:field",
+      "property": "max_levels",
+      "want": "3",
+      "evidence_note": "目录展示三级标题"
+    }
+  ]
+}

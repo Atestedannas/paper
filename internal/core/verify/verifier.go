@@ -115,6 +115,9 @@ func (v *Verifier) WithRenderGate(options renderverify.Options, goldenPath strin
 }
 
 func (v *Verifier) WithoutRenderGate() *Verifier {
+	if v == nil {
+		return nil
+	}
 	v.renderOptions = nil
 	v.goldenPath = ""
 	return v
@@ -220,14 +223,18 @@ func (v *Verifier) Verify(ctx context.Context, docxPath string) (Result, error) 
 			Target:   documentTarget,
 		})
 	}
+	var profile *templateprofile.Profile
+	if v != nil {
+		profile = v.templateProfile
+	}
 	checkFinalDeliveryOOXML(pkg, &result)
 	addFieldShadingDisplayWarning(pkg, &result)
 	addManualCaptionWarning(document, &result)
 	addCaptionNumberingIssues(document, &result)
-	addSectionHeaderFooterIssues(document, &result, v.templateProfile)
+	addSectionHeaderFooterIssues(document, &result, profile)
 	addPageNumberingIssues(pkg, document, &result)
-	addTableFormattingIssues(document, &result, v.templateProfile)
-	addImageFormulaReferenceIssues(document, &result, v.templateProfile)
+	addTableFormattingIssues(document, &result, profile)
+	addImageFormulaReferenceIssues(document, &result, profile)
 	addFieldUpdateIssues(pkg, &result)
 	v.checkClosureArtifacts(&result)
 	addOpenXMLSchemaIssues(ctx, docxPath, &result)
@@ -669,7 +676,7 @@ func addTableFormattingIssues(document string, result *Result, profiles ...*temp
 	}
 	tableStyle := templateTableStyle(profile)
 	for _, table := range verifyTablePattern.FindAllString(document, -1) {
-		if isCoverLayoutTable(table) {
+		if isCoverLayoutTable(table) || isProtectedFormulaOrCodeBoxTable(table) {
 			continue
 		}
 		if profile != nil && strings.EqualFold(strings.TrimSpace(profile.RulePack.TableStyle), "three-line") && !tableHasThreeLineBorders(table) {
@@ -701,13 +708,51 @@ func templateTableStyle(profile *templateprofile.Profile) *templateprofile.Style
 
 func isCoverLayoutTable(table string) bool {
 	text := verifyXMLText(table)
+	for _, strong := range []string{"题目", "指导教师评语", "评阅教师评语", "答辩委员会", "答辩情况", "课题论证", "开题报告"} {
+		if strings.Contains(text, strong) || strings.Contains(table, ">"+strong+"<") {
+			return true
+		}
+	}
 	matches := 0
-	for _, marker := range []string{"题目", "学院", "专业", "班级", "学号", "姓名", "指导教师"} {
+	for _, marker := range []string{"学院", "院系", "系别", "专业", "班级", "学号", "姓名", "作者", "指导教师", "导师", "签名", "评阅教师", "Title", "College", "Major", "Author", "Student ID"} {
 		if strings.Contains(text, marker) || strings.Contains(table, ">"+marker+"<") {
 			matches++
 		}
 	}
-	return matches >= 2 || strings.Contains(text, "题目") || strings.Contains(table, ">题目<")
+	return matches >= 2
+}
+
+func isProtectedFormulaOrCodeBoxTable(table string) bool {
+	if strings.Contains(table, "<m:oMath") || strings.Contains(table, "<m:oMathPara") {
+		return true
+	}
+	rows := verifyTableRowPattern.FindAllString(table, -1)
+	if len(rows) == 0 {
+		return false
+	}
+	colsInFirst := len(verifyTableCellPattern.FindAllString(rows[0], -1))
+	if colsInFirst != 1 {
+		return false
+	}
+	if len(rows) == 1 {
+		return true
+	}
+	lower := strings.ToLower(table)
+	for _, codeFont := range []string{"consolas", "courier", "menlo", "monaco", "fira code"} {
+		if strings.Contains(lower, codeFont) {
+			return true
+		}
+	}
+	plain := verifyXMLText(table)
+	if (strings.Contains(plain, "{") && strings.Contains(plain, "}")) ||
+		strings.Contains(plain, "function ") ||
+		strings.Contains(plain, "public class") ||
+		strings.Contains(plain, "def ") ||
+		strings.Contains(plain, "<div") ||
+		strings.Contains(plain, "<?php") {
+		return true
+	}
+	return strings.Contains(table, `w:val="dotted"`)
 }
 
 func tableHasThreeLineBorders(table string) bool {
@@ -751,30 +796,73 @@ func tableHasRepeatingHeader(table string) bool {
 	return firstRow != "" && strings.Contains(firstRow, "<w:tblHeader")
 }
 
+func verifyIsUseCaseOrLongTextTable(rows []string) bool {
+	if len(rows) < 2 {
+		return false
+	}
+	for i := 1; i < len(rows); i++ {
+		if strings.Contains(rows[i], "<w:vMerge") {
+			return true
+		}
+		for _, cell := range verifyTableCellPattern.FindAllString(rows[i], -1) {
+			txt := strings.TrimSpace(verifyXMLText(cell))
+			if len([]rune(txt)) >= 36 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func tableCellsFollowStyle(table string, styles ...*templateprofile.StyleRule) bool {
 	if len(styles) == 0 || styles[0] == nil {
 		return true
 	}
 	style := styles[0]
-	cells := verifyTableCellPattern.FindAllString(table, -1)
-	if len(cells) == 0 {
-		return true
+	rows := verifyTableRowPattern.FindAllString(table, -1)
+	if len(rows) == 0 {
+		cells := verifyTableCellPattern.FindAllString(table, -1)
+		if len(cells) == 0 {
+			return true
+		}
+		rows = []string{table}
 	}
-	for _, cell := range cells {
-		if style.Alignment != "" && !strings.Contains(cell, `<w:jc w:val="`+style.Alignment+`"`) {
-			return false
-		}
-		if style.Line != "" && (!strings.Contains(cell, `<w:spacing`) || !strings.Contains(cell, `w:line="`+style.Line+`"`)) {
-			return false
-		}
-		if style.FontASCII != "" && !strings.Contains(cell, `w:ascii="`+style.FontASCII+`"`) && !strings.Contains(cell, `w:hAnsi="`+style.FontASCII+`"`) {
-			return false
-		}
-		if style.FontEastAsia != "" && !strings.Contains(cell, `w:eastAsia="`+style.FontEastAsia+`"`) {
-			return false
-		}
-		if style.FontSizeHalfPt != "" && !strings.Contains(cell, `<w:sz w:val="`+style.FontSizeHalfPt+`"`) {
-			return false
+	multiRow := len(rows) > 1
+	isUseCase := verifyIsUseCaseOrLongTextTable(rows)
+	for rowIdx, row := range rows {
+		isHeaderRow := rowIdx == 0 && multiRow
+		for _, cell := range verifyTableCellPattern.FindAllString(row, -1) {
+			cellText := strings.TrimSpace(verifyXMLText(cell))
+			if cellText == "" {
+				continue
+			}
+			multiParaInCell := len(verifyParagraphPattern.FindAllString(cell, -1)) > 1
+			cellTextLen := len([]rune(cellText))
+			preserveLeftForProse := !isHeaderRow && (cellTextLen >= 36 || (isUseCase && (multiParaInCell || cellTextLen >= 16)))
+
+			if style.Alignment != "" {
+				if preserveLeftForProse && style.Alignment == "center" {
+					if !strings.Contains(cell, `<w:jc w:val="left"`) && !strings.Contains(cell, `<w:jc w:val="center"`) {
+						return false
+					}
+				} else if !strings.Contains(cell, `<w:jc w:val="`+style.Alignment+`"`) {
+					return false
+				}
+			}
+			if style.Line != "" && (!strings.Contains(cell, `<w:spacing`) || !strings.Contains(cell, `w:line="`+style.Line+`"`)) {
+				return false
+			}
+			if style.FontASCII != "" && templateprofile.FontSlotApplies("FontASCII", cellText) &&
+				!strings.Contains(cell, `w:ascii="`+style.FontASCII+`"`) && !strings.Contains(cell, `w:hAnsi="`+style.FontASCII+`"`) {
+				return false
+			}
+			if style.FontEastAsia != "" && templateprofile.FontSlotApplies("FontEastAsia", cellText) &&
+				!strings.Contains(cell, `w:eastAsia="`+style.FontEastAsia+`"`) {
+				return false
+			}
+			if style.FontSizeHalfPt != "" && !strings.Contains(cell, `<w:sz w:val="`+style.FontSizeHalfPt+`"`) {
+				return false
+			}
 		}
 	}
 	return true
@@ -787,6 +875,63 @@ func attributeValue(element string, name string) string {
 		}
 	}
 	return ""
+}
+
+var (
+	verifyFigureCaptionPattern  = regexp.MustCompile(`(?i)^\s*(?:图\s*\d+(?:[-.．]\d+)?(?:\s|[^\d]|$)|(?:figure|fig\.?)\s*\d+(?:[-.．]\d+)?(?:\s|[:：.]|$))`)
+	verifySubfigPrefixLabelPat  = regexp.MustCompile(`(?i)^[\(（]?[a-z][\)）\.]`)
+	verifyChapterPrefixGuardPat = regexp.MustCompile(`^(?:第\s*[0-9一二三四五六七八九十百]+\s*章|\d+(?:\.\d+)*\s*\S+)`)
+)
+
+func verifyIsFigureCaptionText(text string) bool {
+	return verifyFigureCaptionPattern.MatchString(strings.TrimSpace(text))
+}
+
+func verifyIsSubfigureLabelText(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || strings.ContainsAny(trimmed, "。！？；") || len([]rune(trimmed)) > 80 {
+		return false
+	}
+	if verifySubfigPrefixLabelPat.MatchString(trimmed) {
+		return true
+	}
+	return len([]rune(trimmed)) <= 16 && !verifyChapterPrefixGuardPat.MatchString(trimmed) && !verifyIsFigureCaptionText(trimmed) && !strings.HasPrefix(trimmed, "表")
+}
+
+func verifyImageBoundToFollowingCaptionChain(paragraphs []string, imgIdx int) bool {
+	if imgIdx < 0 || imgIdx >= len(paragraphs) || !strings.Contains(paragraphs[imgIdx], "<w:keepNext") {
+		return false
+	}
+	for j := imgIdx + 1; j < len(paragraphs) && j <= imgIdx+12; j++ {
+		p := paragraphs[j]
+		t := strings.TrimSpace(verifyXMLText(p))
+		hasImg := strings.Contains(p, "<w:drawing") || strings.Contains(p, "<w:pict")
+		if t == "" && !hasImg {
+			if !strings.Contains(p, "<w:keepNext") {
+				return false
+			}
+			continue
+		}
+		if verifyIsFigureCaptionText(t) {
+			return true
+		}
+		if ((hasImg && len([]rune(t)) <= 4) || verifyIsSubfigureLabelText(t)) && strings.Contains(p, "<w:keepNext") {
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+func prevContentOrCaptionParagraph(paragraphs []string, start int) (string, string) {
+	for i := start; i >= 0; i-- {
+		p := paragraphs[i]
+		text := strings.TrimSpace(verifyXMLText(p))
+		if text != "" || strings.Contains(p, "<w:drawing") || strings.Contains(p, "<w:pict") {
+			return p, text
+		}
+	}
+	return "", ""
 }
 
 func addImageFormulaReferenceIssues(document string, result *Result, profiles ...*templateprofile.Profile) {
@@ -825,7 +970,16 @@ func addImageFormulaReferenceIssues(document string, result *Result, profiles ..
 			if strings.Contains(paragraph, "<wpg:wgp") {
 				continue
 			}
-			if nextCaption == "" || !strings.HasPrefix(strings.TrimSpace(nextCaption), "图") || !strings.Contains(paragraph, "<w:keepNext") {
+			nextIsFigCap := verifyIsFigureCaptionText(nextCaption)
+			hasEmbeddedImage := strings.Contains(paragraph, "<a:blip") || strings.Contains(paragraph, "<v:imagedata")
+			if !nextIsFigCap && !hasEmbeddedImage {
+				continue
+			}
+			prevPara, prevText := prevContentOrCaptionParagraph(paragraphs, index-1)
+			sameParaCaption := verifyIsFigureCaptionText(text)
+			boundToAboveCaption := !nextIsFigCap && verifyIsFigureCaptionText(prevText) && strings.Contains(prevPara, "<w:keepNext")
+			boundToBelowOrChain := (nextIsFigCap && strings.Contains(paragraph, "<w:keepNext")) || verifyImageBoundToFollowingCaptionChain(paragraphs, index)
+			if !sameParaCaption && !boundToAboveCaption && !boundToBelowOrChain {
 				appendRepairableIssueOnce(result, "image_keep_with_caption_missing", "image paragraph should be kept with the following figure caption so they do not split across pages.", documentTarget)
 			}
 			if nextCaption != "" && strings.HasPrefix(strings.TrimSpace(nextCaption), "图") {
@@ -847,7 +1001,7 @@ func addImageFormulaReferenceIssues(document string, result *Result, profiles ..
 		if !hasEquationObject && looksLikeNumberedFormulaTable(table) {
 			appendRepairableIssueOnce(result, "formula_not_equation_editor", "numbered formula is plain text rather than an Office Math equation object.", documentTarget)
 		}
-		if !hasEquationObject {
+		if !hasEquationObject || !isEquationLayoutTable(table) {
 			continue
 		}
 		if formulaNumberPattern.MatchString(verifyXMLText(table)) && !strings.Contains(table, "SEQ") {
@@ -857,6 +1011,32 @@ func addImageFormulaReferenceIssues(document string, result *Result, profiles ..
 			appendRepairableIssueOnce(result, "formula_layout_mismatch", "formula layout should center the formula and right-align the formula number, usually with a borderless equation table.", documentTarget)
 		}
 	}
+}
+
+// isEquationLayoutTable 区分真正的公式排版表（典型为 1 行 2~3 列或每行均 2~3 列且含独立公式编号单元格）
+// 与普通包含行内数学符号的多行多列数据表，防止参数表内含 <m:oMath> 被误报 formula_layout_mismatch。
+func isEquationLayoutTable(table string) bool {
+	rows := verifyTableRowPattern.FindAllString(table, -1)
+	if len(rows) == 0 {
+		return false
+	}
+	if len(rows) == 1 {
+		cols := len(verifyTableCellPattern.FindAllString(rows[0], -1))
+		return cols >= 2 && cols <= 3
+	}
+	hasFormulaNumberCell := false
+	for _, row := range rows {
+		cells := verifyTableCellPattern.FindAllString(row, -1)
+		if len(cells) < 2 || len(cells) > 3 {
+			return false
+		}
+		for _, cell := range cells {
+			if !strings.Contains(cell, "<m:oMath") && formulaNumberPattern.MatchString(strings.TrimSpace(verifyXMLText(cell))) {
+				hasFormulaNumberCell = true
+			}
+		}
+	}
+	return hasFormulaNumberCell
 }
 
 func looksLikeNumberedFormulaTable(table string) bool {

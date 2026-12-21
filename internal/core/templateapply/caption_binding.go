@@ -175,7 +175,25 @@ func InspectCaptionBindings(raw string, profile *templateprofile.Profile, assign
 	if reservationRoot != nil {
 		reservationBody = figureChild(reservationRoot, splitMathWordNS, "body")
 	}
-	for _, assignment := range remapRoleAssignments(raw, assignments) {
+	remapped := remapRoleAssignments(raw, assignments)
+	trustedTableCaptionElemIdx := map[int]bool{}
+	trustedFigureCaptionElemIdx := map[int]bool{}
+	for _, assignment := range remapped {
+		if !assignment.Trusted || assignment.ReviewReason != "" {
+			continue
+		}
+		elemIdx, ok := byIndex[assignment.Index]
+		if !ok || elements[elemIdx].kind != "p" || elements[elemIdx].protected {
+			continue
+		}
+		switch assignment.Role {
+		case "table_caption":
+			trustedTableCaptionElemIdx[elemIdx] = true
+		case "figure_caption":
+			trustedFigureCaptionElemIdx[elemIdx] = true
+		}
+	}
+	for _, assignment := range remapped {
 		expected := ""
 		if assignment.Role == "table_caption" {
 			expected = profile.RulePack.TableCaptionPosition
@@ -223,6 +241,16 @@ func InspectCaptionBindings(raw string, profile *templateprofile.Profile, assign
 			}
 			matches := assignment.Role == "table_caption" && object.kind == "tbl" && object.tables == 1 || assignment.Role == "figure_caption" && object.kind == "p" && object.drawings == 1 && object.anchors+object.inline == 1
 			if !matches {
+				continue
+			}
+			// 连续“表题+表”清单 [cap1][tbl1][cap2][tbl2] 中，若上方 tbl1 已被紧邻其上的可信表题 cap1 占有，
+			// 则 tbl1 不再参与当前表题 cap2 的向上歧义竞争（仍保留无上方表题的 <table>+<cap>+<table> 歧义拦截）。
+			if assignment.Role == "table_caption" && expected == "above" && offset == -1 && neighbor-1 >= 0 && trustedTableCaptionElemIdx[neighbor-1] && strings.TrimSpace(raw[elements[neighbor-1].end:object.start]) == "" {
+				continue
+			}
+			// 连续“图+图题”序列 [img1][figCap1][img2][figCap2] 中，若下方 img2 已被紧邻其下的可信图题 figCap2 占有，
+			// 则 img2 不再参与当前图题 figCap1 的向下歧义竞争（仍保留无下方图题的 <img>+<figCap>+<img> 歧义拦截）。
+			if assignment.Role == "figure_caption" && expected == "below" && offset == 1 && neighbor+1 < len(elements) && trustedFigureCaptionElemIdx[neighbor+1] && strings.TrimSpace(raw[object.end:elements[neighbor+1].start]) == "" {
 				continue
 			}
 			if observation.Actual != "" {

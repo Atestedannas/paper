@@ -148,7 +148,7 @@ func TestWorkflowComplianceRealSample(t *testing.T) {
 	t.Setenv("PYTHON_SERVICE_URL", "")
 	db := openPaperWorkflowServiceTestDB(t)
 	if err := db.Exec(`CREATE TABLE format_templates (
-		id text PRIMARY KEY, template_id text, name text, university_id integer,
+		id text PRIMARY KEY, template_id text, name text, university_id integer, owner_user_id text,
 		document_type text, subject text, file_path text, source text, version text,
 		is_public integer, is_active integer, format_rules text,
 		parsed_from_paper_id text, parse_confidence real, usage_count integer,
@@ -157,11 +157,12 @@ func TestWorkflowComplianceRealSample(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := uuid.New()
-	if err := db.Create(&model.FormatTemplate{ID: id, TemplateID: "repository-engineering-sample", Name: filepath.Base(template), FilePath: template, GoldenTemplatePath: template, Version: "repository-sample", IsActive: true, IsPublic: false, FormatRules: "{}"}).Error; err != nil {
+	owner := uuid.New()
+	if err := db.Create(&model.FormatTemplate{ID: id, TemplateID: "repository-engineering-sample", Name: filepath.Base(template), OwnerUserID: &owner, FilePath: template, GoldenTemplatePath: template, Version: "repository-sample", IsActive: true, IsPublic: false, FormatRules: "{}"}).Error; err != nil {
 		t.Fatal(err)
 	}
 	svc := NewPaperWorkflowServiceWithOutputRoot(db, output)
-	created, err := svc.CreatePaperJob(context.Background(), CreatePaperJobInput{UserID: uuid.New(), FormatTemplateID: id, FilePath: input, FileName: filepath.Base(input), FileType: "docx"})
+	created, err := svc.CreatePaperJob(context.Background(), CreatePaperJobInput{UserID: owner, FormatTemplateID: id, FilePath: input, FileName: filepath.Base(input), FileType: "docx"})
 	if err != nil {
 		t.Fatal(err)
 	}

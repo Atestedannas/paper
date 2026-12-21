@@ -204,6 +204,97 @@ func TestValidateStructurePreservedAllowsAdditionalSections(t *testing.T) {
 	}
 }
 
+func TestValidateStructurePreservedAllowsReplacingFooterPageFrameDrawings(t *testing.T) {
+	const documentBody = `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+ xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+ xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+ <w:body>
+  <w:p><w:r><w:drawing><a:blip r:embed="rIdImg1"/></w:drawing></w:r></w:p>
+  <w:p><w:r><w:drawing><a:blip r:embed="rIdImg2"/></w:drawing></w:r></w:p>
+  <w:sectPr/>
+ </w:body>
+</w:document>`
+	const documentBodyLostDrawing = `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+ xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+ xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+ <w:body>
+  <w:p><w:r><w:drawing><a:blip r:embed="rIdImg1"/></w:drawing></w:r></w:p>
+  <w:sectPr/>
+ </w:body>
+</w:document>`
+	const docRelsBefore = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+ <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+ <Relationship Id="rIdImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image2.png"/>
+ <Relationship Id="rIdF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+ <Relationship Id="rIdF2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer2.xml"/>
+</Relationships>`
+	const docRelsAfter = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+ <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+ <Relationship Id="rIdImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image2.png"/>
+ <Relationship Id="rIdF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+</Relationships>`
+	const pageFrameFooter = `<?xml version="1.0" encoding="UTF-8"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+ xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+ xmlns:v="urn:schemas-microsoft-com:vml">
+ <w:p><w:r><w:drawing><wps:wsp><wps:txbx><w:txbxContent><w:p><w:fldSimple w:instr=" PAGE "/></w:p></w:txbxContent></wps:txbx></wps:wsp></w:drawing></w:r>
+ <w:r><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:fldSimple w:instr=" PAGE "/></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>
+</w:ftr>`
+	const nativePageFooter = `<?xml version="1.0" encoding="UTF-8"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+ <w:p><w:fldSimple w:instr=" PAGE "/></w:p>
+</w:ftr>`
+
+	beforePath := writeStructurePackage(t, map[string]string{
+		"word/document.xml":            documentBody,
+		"word/_rels/document.xml.rels": docRelsBefore,
+		"word/footer1.xml":             pageFrameFooter,
+		"word/footer2.xml":             pageFrameFooter,
+		"word/media/image1.png":        "img-1-bytes",
+		"word/media/image2.png":        "img-2-bytes",
+	})
+	afterCleanFooterPath := writeStructurePackage(t, map[string]string{
+		"word/document.xml":            documentBody,
+		"word/_rels/document.xml.rels": docRelsAfter,
+		"word/footer1.xml":             nativePageFooter,
+		"word/media/image1.png":        "img-1-bytes",
+		"word/media/image2.png":        "img-2-bytes",
+	})
+	afterLostBodyDrawingPath := writeStructurePackage(t, map[string]string{
+		"word/document.xml":            documentBodyLostDrawing,
+		"word/_rels/document.xml.rels": docRelsAfter,
+		"word/footer1.xml":             nativePageFooter,
+		"word/media/image1.png":        "img-1-bytes",
+		"word/media/image2.png":        "img-2-bytes",
+	})
+
+	before, err := CaptureStructure(beforePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Drawings != 2 || before.Pictures != 0 {
+		t.Fatalf("expected only document drawings counted (2 drawings, 0 pictures), got drawings=%d pictures=%d", before.Drawings, before.Pictures)
+	}
+	afterClean, err := CaptureStructure(afterCleanFooterPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issues := ValidateStructurePreserved(before, afterClean); len(issues) != 0 {
+		t.Fatalf("replacing footer page-number frames must pass structure preservation, got %#v", issues)
+	}
+	afterLost, err := CaptureStructure(afterLostBodyDrawingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issues := ValidateStructurePreserved(before, afterLost); !hasStructureIssue(issues, "structure_drawings") {
+		t.Fatalf("losing document.xml drawing must still trigger structure_drawings, got %#v", issues)
+	}
+}
+
 func TestRealStructurePreserved(t *testing.T) {
 	sourcePath := os.Getenv("PAPER_REAL_SOURCE_DOCX")
 	candidatePath := os.Getenv("PAPER_REAL_CANDIDATE_DOCX")

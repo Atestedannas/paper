@@ -491,24 +491,21 @@ func buildTOCEntryStyleXML(profile *templateprofile.Profile, level int, tabPos i
 	}
 
 	if profile != nil {
-		roleKey := fmt.Sprintf("toc_%d", level)
-		rule, ok := profile.Styles[roleKey]
-		if !ok {
-			rule, ok = profile.Styles["toc_1"]
-		}
-		if !ok {
-			rule, ok = profile.Styles["body"]
-		}
-		if ok {
+		hasExplicitCS := false
+		applyTOCStyleRule := func(raw templateprofile.StyleRule, allowIndent bool) {
+			rule, _ := templateprofile.ExecutableStyle(raw)
 			if rule.FontEastAsia != "" {
 				eastAsia = rule.FontEastAsia
 			}
 			if rule.FontASCII != "" {
 				ascii = rule.FontASCII
-				csFont = rule.FontASCII
+				if !hasExplicitCS {
+					csFont = rule.FontASCII
+				}
 			}
 			if rule.FontCS != "" {
 				csFont = rule.FontCS
+				hasExplicitCS = true
 			}
 			if rule.FontSizeHalfPt != "" {
 				sz = rule.FontSizeHalfPt
@@ -527,22 +524,30 @@ func buildTOCEntryStyleXML(profile *templateprofile.Profile, level int, tabPos i
 			if rule.BoldSet {
 				bold = rule.Bold
 			}
-			if v, err := strconv.Atoi(rule.LeftChars); err == nil && v >= 0 {
-				leftChars = v
-				if v == 0 {
-					explicitZeroIndent = true
+			if allowIndent {
+				if v, err := strconv.Atoi(rule.LeftChars); err == nil && v >= 0 {
+					leftChars = v
+					explicitZeroIndent = v == 0
 				}
 			}
 		}
-		// 角色计划与核验器对一级条目使用 toc_entry / toc_1；若期望明确含 leftChars="0" 则显式写出
+
+		// 基础层（字体/字号/行距/对齐/加粗）：高阶条目缺少 toc_{level} 时绝不能被 toc_1 的 LeftChars="0" 覆盖掉缩进。
+		for _, baseKey := range []string{"toc_1", "toc_entry", "body"} {
+			if rule, ok := profile.Styles[baseKey]; ok {
+				applyTOCStyleRule(rule, level == 1)
+				break
+			}
+		}
+
+		// 同级精确层：依次叠加 toc_{level} 与 toc_entry_{level}（level==1 时叠加 toc_entry）。
+		exactKeys := []string{fmt.Sprintf("toc_%d", level), fmt.Sprintf("toc_entry_%d", level)}
 		if level == 1 {
-			if te, hasTE := profile.Styles["toc_entry"]; hasTE {
-				if te.FontCS != "" {
-					csFont = te.FontCS
-				}
-				if te.LeftChars == "0" {
-					explicitZeroIndent = true
-				}
+			exactKeys = append(exactKeys, "toc_entry")
+		}
+		for _, key := range exactKeys {
+			if rule, ok := profile.Styles[key]; ok {
+				applyTOCStyleRule(rule, true)
 			}
 		}
 	}

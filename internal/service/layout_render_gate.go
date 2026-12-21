@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
+	"github.com/paper-format-checker/backend/internal/core/pdfpreflight"
 	"github.com/paper-format-checker/backend/internal/core/renderverify"
 	"github.com/paper-format-checker/backend/internal/core/repaircontract"
 	"github.com/paper-format-checker/backend/internal/core/roleclassify"
@@ -86,7 +87,8 @@ func runOnlineRenderLayoutGate(
 		}
 	}
 
-	attachLayoutAuditReport(result, report)
+	sourceSHA, _ := pdfpreflight.FileSHA256(docxPath)
+	attachLayoutAuditReportWithSHA(result, report, sourceSHA)
 	for _, d := range report.Defects {
 		result.VerifyResult.RepairableIssues = append(result.VerifyResult.RepairableIssues, verify.Issue{
 			Kind:     d.Kind,
@@ -238,17 +240,25 @@ func repairOnlineLayoutDefects(
 }
 
 func attachLayoutAuditReport(result *workflow.RunResult, report renderverify.LayoutAuditReport) {
+	attachLayoutAuditReportWithSHA(result, report, "")
+}
+
+func attachLayoutAuditReportWithSHA(result *workflow.RunResult, report renderverify.LayoutAuditReport, sourceSHA string) {
 	if result == nil {
 		return
 	}
 	if result.VerifyResult.RenderResult == nil {
 		result.VerifyResult.RenderResult = &renderverify.Result{
-			Enabled:     true,
-			PageCount:   report.PageCount,
-			Passed:      report.Passed,
-			LayoutAudit: &report,
+			Enabled:      true,
+			SourceSHA256: sourceSHA,
+			PageCount:    report.PageCount,
+			Passed:       report.Passed,
+			LayoutAudit:  &report,
 		}
 		return
+	}
+	if sourceSHA != "" && result.VerifyResult.RenderResult.SourceSHA256 == "" {
+		result.VerifyResult.RenderResult.SourceSHA256 = sourceSHA
 	}
 	result.VerifyResult.RenderResult.LayoutAudit = &report
 	if !report.Passed {

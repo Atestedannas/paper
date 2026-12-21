@@ -30,3 +30,31 @@ func TestFontSlotDefinitelyUnusedRequiresCertainScriptAbsence(t *testing.T) {
 		})
 	}
 }
+
+func TestComplexScriptSlotDefinitelyUnused(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		runs []ResolvedRun
+		want bool
+	}{
+		{name: "empty runs"},
+		{
+			name: "chinese english and superscript citation unused CS",
+			runs: []ResolvedRun{
+				{Text: "随着互联网发展，社交网络服务（SNS）", Style: StyleRule{FontHint: "eastAsia"}},
+				{Text: "[1]", Style: StyleRule{FontHint: "eastAsia", FontCS: "Times New Roman"}},
+			},
+			want: true,
+		},
+		{name: "complex font scope", runs: []ResolvedRun{{Text: "123", FontScope: "complex"}}},
+		{name: "unknown font scope", runs: []ResolvedRun{{Text: "中文", FontScope: "unknown"}}},
+		{name: "arabic script", runs: []ResolvedRun{{Text: "العربية"}}},
+		{name: "hebrew script", runs: []ResolvedRun{{Text: "שלום"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ComplexScriptSlotDefinitelyUnused(tc.runs); got != tc.want {
+				t.Errorf("ComplexScriptSlotDefinitelyUnused(%+v) = %t, want %t", tc.runs, got, tc.want)
+			}
+		})
+	}
+}

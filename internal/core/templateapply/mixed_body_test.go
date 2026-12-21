@@ -115,3 +115,40 @@ func TestMixedBodyHandlesUnresolvedStyleAndHyperlinkTabSafely(t *testing.T) {
 		t.Errorf("sample-only template should not authorize unresolved body repair: %+v", plan[0])
 	}
 }
+
+func TestMixedBodyRuleDoesNotDuplicateSupersededPartnerReview(t *testing.T) {
+	rule := templateprofile.StyleRule{
+		Label:          "body",
+		FontEastAsia:   "宋体",
+		FontSizeHalfPt: "24",
+		FirstLineChars: "200",
+		FirstLineTwips: "480",
+		PropertyEvidence: map[string]templateprofile.PropertyEvidence{
+			"FontEastAsia":   {State: "resolved", Value: "宋体", Source: "explicit_requirement:正文小四宋体"},
+			"FontSizeHalfPt": {State: "resolved", Value: "24", Source: "explicit_requirement:正文小四宋体"},
+			"FirstLineChars": {State: "resolved", Value: "200", Source: "direct_paragraph"},
+			"FirstLineTwips": {State: "observed", Value: "480", Source: "superseded_by_FirstLineChars"},
+		},
+	}
+
+	mixed := mixedBodyRule(rule)
+	if mixed.FirstLineTwips != "" {
+		t.Fatalf("expected superseded FirstLineTwips cleared, got %q", mixed.FirstLineTwips)
+	}
+	exec, blocked := templateprofile.ExecutableStyle(mixed)
+	if exec.FirstLineChars != "" || exec.FirstLineTwips != "" {
+		t.Fatalf("expected both FirstLineChars and FirstLineTwips cleared in executable style, got %q / %q", exec.FirstLineChars, exec.FirstLineTwips)
+	}
+	hasChars, hasTwips := false, false
+	for _, b := range blocked {
+		if b == "FirstLineChars" {
+			hasChars = true
+		}
+		if b == "FirstLineTwips" {
+			hasTwips = true
+		}
+	}
+	if !hasChars || hasTwips {
+		t.Fatalf("blocked = %v, want FirstLineChars blocked without duplicate FirstLineTwips", blocked)
+	}
+}

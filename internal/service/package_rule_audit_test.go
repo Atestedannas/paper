@@ -131,3 +131,59 @@ func TestVerifyRunningRequirementsResolvesSynthesizedSectionBreak(t *testing.T) 
 		t.Fatalf("verified section break still forced review: %#v", audit)
 	}
 }
+
+func TestVerifyRunningRequirementsAuditsSectionPageNumbers(t *testing.T) {
+	// 1. 封面无页码、摘要 upperRoman start=1、正文 decimal start=1 -> 全部 pass
+	okFile := filepath.Join(t.TempDir(), "ok_pages.docx")
+	writeWorkflowDocxPackage(t, okFile, map[string]string{
+		"word/document.xml": `<w:document><w:body>` +
+			`<w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr><w:r><w:t>封面</w:t></w:r></w:p>` +
+			`<w:p><w:pPr><w:sectPr><w:pgNumType w:fmt="upperRoman" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>摘要</w:t></w:r></w:p>` +
+			`<w:p><w:r><w:t>正文</w:t></w:r></w:p>` +
+			`<w:sectPr><w:pgNumType w:fmt="decimal" w:start="1"/></w:sectPr>` +
+			`</w:body></w:document>`,
+	})
+	okAudit := workflowRuleAudit{
+		VisualStatus: "unavailable",
+		Entries: []workflowRuleTrace{
+			{RuleID: "rule_pack.front_page_format", Expected: "upperRoman", Verification: "review"},
+			{RuleID: "rule_pack.body_page_format", Expected: "decimal", Verification: "review"},
+			{RuleID: "rule_pack.body_page_start", Expected: 1, Verification: "review"},
+		},
+	}
+	verifyRunningRequirements(&okAudit, okFile, okFile, paperast.Snapshot{})
+	for _, entry := range okAudit.Entries {
+		if entry.Verification != "pass" {
+			t.Fatalf("%s verification = %q, want pass: %#v", entry.RuleID, entry.Verification, entry)
+		}
+	}
+	if okAudit.NeedsReview {
+		t.Fatalf("expected NeedsReview=false when all page number rules pass, got %#v", okAudit)
+	}
+
+	// 2. 前置错用 decimal 且正文起始页=2 -> 均必须标 fail 且触发 NeedsReview
+	badFile := filepath.Join(t.TempDir(), "bad_pages.docx")
+	writeWorkflowDocxPackage(t, badFile, map[string]string{
+		"word/document.xml": `<w:document><w:body>` +
+			`<w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr><w:r><w:t>封面</w:t></w:r></w:p>` +
+			`<w:p><w:pPr><w:sectPr><w:pgNumType w:fmt="decimal" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>摘要</w:t></w:r></w:p>` +
+			`<w:p><w:r><w:t>正文</w:t></w:r></w:p>` +
+			`<w:sectPr><w:pgNumType w:fmt="decimal" w:start="2"/></w:sectPr>` +
+			`</w:body></w:document>`,
+	})
+	badAudit := workflowRuleAudit{
+		VisualStatus: "unavailable",
+		Entries: []workflowRuleTrace{
+			{RuleID: "rule_pack.front_page_format", Expected: "upperRoman", Verification: "review"},
+			{RuleID: "rule_pack.body_page_format", Expected: "decimal", Verification: "review"},
+			{RuleID: "rule_pack.body_page_start", Expected: 1, Verification: "review"},
+		},
+	}
+	verifyRunningRequirements(&badAudit, badFile, badFile, paperast.Snapshot{})
+	if badAudit.Entries[0].Verification != "fail" || badAudit.Entries[1].Verification != "pass" || badAudit.Entries[2].Verification != "fail" {
+		t.Fatalf("unexpected verifications for bad pages: %#v", badAudit.Entries)
+	}
+	if !badAudit.NeedsReview {
+		t.Fatalf("expected NeedsReview=true when page numbering fails")
+	}
+}

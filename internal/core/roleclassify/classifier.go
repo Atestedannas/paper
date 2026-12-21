@@ -13,6 +13,7 @@ import (
 	"github.com/paper-format-checker/backend/internal/core/documentrole"
 	"github.com/paper-format-checker/backend/internal/core/evidence"
 	"github.com/paper-format-checker/backend/internal/core/paperast"
+	"github.com/paper-format-checker/backend/internal/core/templateprofile"
 )
 
 type Client interface{ ChatCompletion(string) (string, error) }
@@ -258,8 +259,12 @@ func Freeze(nodes []paperast.Node) []Assignment {
 			if node.EffectiveStyle.BoldEvidence == "mixed_run_emphasis" || node.EffectiveStyle.ItalicEvidence == "mixed_run_emphasis" {
 				reviewReason = "mixed_body_emphasis_preserve_original"
 			}
-			for _, property := range node.EffectiveStyle.PropertyEvidence {
+			for name, property := range node.EffectiveStyle.PropertyEvidence {
 				if property.State == "mixed" {
+					if (name == "FontCS" || name == "FontCSTheme" || name == "ComplexSizeHalfPt") &&
+						templateprofile.ComplexScriptSlotDefinitelyUnused(node.EffectiveStyle.RunStyles) {
+						continue
+					}
 					reviewReason = "mixed_body_formatting_preserve_original"
 				}
 				if property.Source == "invalid_or_missing_style" {

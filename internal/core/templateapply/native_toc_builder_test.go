@@ -71,3 +71,49 @@ func TestRebuildManualTOCToNativeFieldProducesValidInspectableTargets(t *testing
 		}
 	}
 }
+
+func TestBuildTOCEntryStyleXMLPreservesLevel3IndentWithoutTOC3(t *testing.T) {
+	prof := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"toc_1": {
+				FontEastAsia:   "宋体",
+				FontASCII:      "Times New Roman",
+				FontCS:         "Times New Roman",
+				FontSizeHalfPt: "24",
+				Line:           "400",
+				LineRule:       "exact",
+				LeftChars:      "0",
+			},
+			"toc_2": {
+				LeftChars: "200",
+			},
+			"toc_entry_3": {
+				FontEastAsia:   "宋体",
+				FontASCII:      "Times New Roman",
+				FontSizeHalfPt: "24",
+				Line:           "400",
+				LineRule:       "exact",
+				LeftChars:      "400",
+			},
+		},
+	}
+
+	pPrLevel3, _ := buildTOCEntryStyleXML(prof, 3, 8306)
+	if !strings.Contains(pPrLevel3, `w:leftChars="400"`) {
+		t.Fatalf("buildTOCEntryStyleXML(level=3 without toc_3) = %s, want w:leftChars=\"400\" (not overwritten by toc_1)", pPrLevel3)
+	}
+	if strings.Contains(pPrLevel3, `w:leftChars="0"`) {
+		t.Fatalf("buildTOCEntryStyleXML(level=3) unexpectedly got leftChars=0: %s", pPrLevel3)
+	}
+
+	// 即使连 toc_entry_3 也缺失，仅从 toc_1 继承字体等时仍必须保留 level=3 默认缩进 400
+	profNoLevel3 := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"toc_1": prof.Styles["toc_1"],
+		},
+	}
+	pPrFallback, _ := buildTOCEntryStyleXML(profNoLevel3, 3, 8306)
+	if !strings.Contains(pPrFallback, `w:leftChars="400"`) {
+		t.Fatalf("buildTOCEntryStyleXML(level=3 fallback to toc_1) = %s, want default w:leftChars=\"400\"", pPrFallback)
+	}
+}

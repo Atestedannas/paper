@@ -2,6 +2,7 @@ package templateprofile
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 )
@@ -46,6 +47,7 @@ func CrossCheckExplicitRulesAgainstSamples(profile *Profile, bindings []CalloutR
 		if rule.Label == "" {
 			rule.Label = role
 		}
+		rule.PropertyEvidence = maps.Clone(rule.PropertyEvidence)
 		if rule.PropertyEvidence == nil {
 			rule.PropertyEvidence = map[string]PropertyEvidence{}
 		}
@@ -67,6 +69,7 @@ func CrossCheckExplicitRulesAgainstSamples(profile *Profile, bindings []CalloutR
 			}
 		}
 		if changed {
+			refreshReviewRequiredFromEvidence(&rule)
 			profile.Styles[role] = rule
 		}
 	}
@@ -96,11 +99,13 @@ func CrossCheckExplicitRulesAgainstSamples(profile *Profile, bindings []CalloutR
 		if err != nil || szVal < 32 {
 			continue
 		}
+		rule.PropertyEvidence = maps.Clone(rule.PropertyEvidence)
 		if rule.PropertyEvidence == nil {
 			rule.PropertyEvidence = map[string]PropertyEvidence{}
 		}
 		appendConflict(role, "FontSizeHalfPt", safeSize, rule.FontSizeHalfPt, "outlier_large_font_guard")
 		applyCheckedExplicitProperty(&rule, "FontSizeHalfPt", safeSize, "outlier_large_font_guard:"+rule.FontSizeHalfPt)
+		refreshReviewRequiredFromEvidence(&rule)
 		profile.Styles[role] = rule
 	}
 }
@@ -236,11 +241,14 @@ func applyCheckedExplicitProperty(rule *StyleRule, prop, val, src string) {
 	case "FontEastAsia":
 		rule.FontEastAsia = val
 		setEv(prop, val)
+		clearSupersededFontThemeEvidence(rule, "FontEastAsia")
 	case "FontASCII":
 		rule.FontASCII = val
 		rule.FontHAnsi = val
 		setEv("FontASCII", val)
 		setEv("FontHAnsi", val)
+		clearSupersededFontThemeEvidence(rule, "FontASCII")
+		clearSupersededFontThemeEvidence(rule, "FontHAnsi")
 	case "FontSizeHalfPt":
 		rule.FontSizeHalfPt = val
 		rule.ComplexSizeHalfPt = val
@@ -258,17 +266,23 @@ func applyCheckedExplicitProperty(rule *StyleRule, prop, val, src string) {
 	case "FirstLineChars":
 		rule.FirstLineChars = val
 		setEv(prop, val)
+		clearSupersededPartnerEvidence(rule, "FirstLineChars", "FirstLineTwips")
 	case "LeftChars":
 		rule.LeftChars = val
 		setEv(prop, val)
+		clearSupersededPartnerEvidence(rule, "LeftChars", "LeftTwips")
 		if !strings.HasPrefix(rule.PropertyEvidence["FirstLineChars"].Source, "user_reviewed_requirement:") {
 			rule.FirstLineChars = ""
-			rule.FirstLineTwips = ""
 			setEv("FirstLineChars", "")
+		}
+		if !strings.HasPrefix(rule.PropertyEvidence["FirstLineTwips"].Source, "user_reviewed_requirement:") {
+			rule.FirstLineTwips = ""
+			setEv("FirstLineTwips", "")
 		}
 	case "HangingChars":
 		rule.HangingChars = val
 		setEv(prop, val)
+		clearSupersededPartnerEvidence(rule, "HangingChars", "HangingTwips")
 	case "Line":
 		rule.Line = val
 		setEv(prop, val)
@@ -281,6 +295,8 @@ func applyCheckedExplicitProperty(rule *StyleRule, prop, val, src string) {
 		if val == "0" {
 			rule.BeforeTwips = "0"
 			setEv("BeforeTwips", "0")
+		} else {
+			clearSupersededPartnerEvidence(rule, "BeforeLines", "BeforeTwips")
 		}
 	case "AfterLines":
 		rule.AfterLines = val
@@ -288,6 +304,8 @@ func applyCheckedExplicitProperty(rule *StyleRule, prop, val, src string) {
 		if val == "0" {
 			rule.AfterTwips = "0"
 			setEv("AfterTwips", "0")
+		} else {
+			clearSupersededPartnerEvidence(rule, "AfterLines", "AfterTwips")
 		}
 	}
 }

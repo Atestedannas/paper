@@ -17,6 +17,9 @@ type User struct {
 	Status       string    `gorm:"size:20;default:active" json:"status"` // active, inactive, deleted
 	Role         string    `gorm:"size:20;default:user" json:"role"`     // user, admin
 
+	// TokenVersion 会话版本。每次登录/登出/改密递增；JWT 中的版本与此不一致即视为旧会话。
+	TokenVersion int64 `gorm:"not null;default:0" json:"-"`
+
 	// 新用户试用额度
 	FreeChecks int  `gorm:"default:2" json:"free_checks"`      // 剩余免费检查次数
 	IsFreeUser bool `gorm:"default:false" json:"is_free_user"` // 管理员指定的免费用户，跳过所有付费检查

@@ -159,3 +159,22 @@ func TestApplyHeadingNumberingDefinitionsMergesHeadingStylesWithoutDroppingTempl
 		}
 	}
 }
+
+func TestBuildHeaderXMLRespectsFontASCIIWithTimesNewRomanDefault(t *testing.T) {
+	explicit := BuildHeaderXML("河北师范大学本科生毕业论文（设计）", HeaderFooterPolicySpec{
+		FontEastAsia: "楷体",
+		FontASCII:    "楷体",
+		FontSizeHalf: 18,
+	})
+	if !strings.Contains(explicit, `w:eastAsia="楷体" w:ascii="楷体" w:hAnsi="楷体"`) {
+		t.Fatalf("expected explicit FontASCII=楷体 on ascii/hAnsi, got:\n%s", explicit)
+	}
+
+	defaulted := BuildHeaderXML("测试页眉", HeaderFooterPolicySpec{
+		FontEastAsia: "宋体",
+		FontSizeHalf: 18,
+	})
+	if !strings.Contains(defaulted, `w:eastAsia="宋体" w:ascii="Times New Roman" w:hAnsi="Times New Roman"`) {
+		t.Fatalf("expected default Times New Roman on ascii/hAnsi, got:\n%s", defaulted)
+	}
+}

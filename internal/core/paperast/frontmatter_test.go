@@ -82,3 +82,34 @@ func TestPublicDeclarationFrontMatter(t *testing.T) {
 		}
 	}
 }
+
+func TestDeclarationCreditStatementAndSignWords(t *testing.T) {
+	p := func(text string) string {
+		return `<w:p><w:r><w:t>` + text + `</w:t></w:r></w:p>`
+	}
+	doc := `<w:document><w:body>` +
+		p("学生毕业设计（论文）原创性声明") +
+		p("本人以信誉声明：所呈交的毕业设计（论文）是在导师的指导下进行的设计（研究）工作及取得的成果。") +
+		p("毕业设计（论文）作者（签字）：") +
+		p("作者签字： 导师签字：") +
+		p("年 月 日") +
+		p("摘 要") +
+		`</w:body></w:document>`
+	got := ExtractDocumentXML(doc)
+	want := []string{
+		"originality_declaration_title",
+		"originality_declaration",
+		"declaration_signature",
+		"declaration_signature_dual",
+		"declaration_date",
+		"abstract_title",
+	}
+	if len(got.Nodes) != len(want) {
+		t.Fatalf("len(nodes) = %d, want %d", len(got.Nodes), len(want))
+	}
+	for i, w := range want {
+		if got.Nodes[i].SemanticRole != w {
+			t.Errorf("node[%d] %q role = %q, want %q", i, got.Nodes[i].Text, got.Nodes[i].SemanticRole, w)
+		}
+	}
+}

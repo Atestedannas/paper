@@ -51,6 +51,11 @@ type RolePlanValidationIssue struct {
 }
 
 func BuildRoleFormatPlan(profile *templateprofile.Profile, assignments []roleclassify.Assignment) []FormatPlanItem {
+	return BuildRoleFormatPlanWithCalibration(profile, assignments, DefaultCalibrationTable())
+}
+
+// BuildRoleFormatPlanWithCalibration 基于指定的分组校准阈值表生成段落修复计划。
+func BuildRoleFormatPlanWithCalibration(profile *templateprofile.Profile, assignments []roleclassify.Assignment, calibration CalibrationTable) []FormatPlanItem {
 	plan := make([]FormatPlanItem, 0, len(assignments))
 	firstBodyHeadingSeen := false
 	for assignmentIndex, assignment := range assignments {
@@ -75,7 +80,8 @@ func BuildRoleFormatPlan(profile *templateprofile.Profile, assignments []rolecla
 			plan = append(plan, item)
 			continue
 		}
-		if (!item.PreserveRunSemantics && !assignment.Trusted && assignment.Confidence < 0.85) || assignment.Role == documentrole.Unknown || !documentrole.Valid(assignment.Role) {
+		threshold := ConfidenceThresholdWithTable(calibration, assignment.Role)
+		if (!item.PreserveRunSemantics && !assignment.Trusted && assignment.Confidence < threshold) || assignment.Role == documentrole.Unknown || !documentrole.Valid(assignment.Role) {
 			item.Reason = "unknown_or_low_confidence_preserve_original"
 			plan = append(plan, item)
 			continue

@@ -176,12 +176,48 @@ func matchingTOCTitle(link, target string) bool {
 		if link == title {
 			return true
 		}
+		if c1, c2 := compactChineseTwoCharTitle(link), compactChineseTwoCharTitle(title); c1 != "" && c1 == c2 {
+			return true
+		}
 		// Automatic numbering is absent from ordinary w:t on the heading.
 		// Only allow a prefix on one side; differing explicit numbers are stale.
 		linkNumber, targetNumber := tocTitleNumber.FindString(link), tocTitleNumber.FindString(title)
-		if (linkNumber == "") != (targetNumber == "") && strings.TrimPrefix(link, linkNumber) == strings.TrimPrefix(title, targetNumber) {
-			return true
+		linkRest, targetRest := strings.TrimPrefix(link, linkNumber), strings.TrimPrefix(title, targetNumber)
+		if (linkNumber == "") != (targetNumber == "") {
+			if linkRest == targetRest {
+				return true
+			}
+			if c1, c2 := compactChineseTwoCharTitle(linkRest), compactChineseTwoCharTitle(targetRest); c1 != "" && c1 == c2 {
+				return true
+			}
+		} else if strings.TrimSpace(linkNumber) == strings.TrimSpace(targetNumber) {
+			if c1, c2 := compactChineseTwoCharTitle(linkRest), compactChineseTwoCharTitle(targetRest); c1 != "" && c1 == c2 {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// compactChineseTwoCharTitle 仅针对标准双字中文标题（去空白后恰好为 2 个汉字且无任何标点或附加字符）
+// 归一化模板“两字间加空格”的排版空格差异（如“摘要”↔“摘 要”、“目录”↔“目 录”、“致谢”↔“致 谢”），
+// 绝不放宽任意多字标题、标点或编号差异。
+func compactChineseTwoCharTitle(s string) string {
+	var runes []rune
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		if !unicode.Is(unicode.Han, r) {
+			return ""
+		}
+		runes = append(runes, r)
+		if len(runes) > 2 {
+			return ""
+		}
+	}
+	if len(runes) == 2 {
+		return string(runes)
+	}
+	return ""
 }

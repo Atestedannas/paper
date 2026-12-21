@@ -152,7 +152,7 @@ func TestGenerateRefreshTokenUniqueJTIAndConcurrency(t *testing.T) {
 	// 同秒连续串行调用
 	serialTokens := make([]string, 0, 100)
 	for i := 0; i < 100; i++ {
-		tok, _, err := GenerateRefreshToken(cfg, userID)
+		tok, _, err := GenerateRefreshToken(cfg, userID, 0)
 		if err != nil {
 			t.Fatalf("GenerateRefreshToken serial #%d err = %v", i, err)
 		}
@@ -171,7 +171,7 @@ func TestGenerateRefreshTokenUniqueJTIAndConcurrency(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < perWorker; i++ {
-				tok, _, err := GenerateRefreshToken(cfg, userID)
+				tok, _, err := GenerateRefreshToken(cfg, userID, 0)
 				if err != nil {
 					errs <- err
 					return
@@ -236,7 +236,7 @@ func TestGenerateTokenUniqueJTIAndConcurrency(t *testing.T) {
 
 	serialTokens := make([]string, 0, 100)
 	for i := 0; i < 100; i++ {
-		tok, err := GenerateToken(cfg, userID, "same-second-user")
+		tok, err := GenerateToken(cfg, userID, "same-second-user", 0)
 		if err != nil {
 			t.Fatalf("GenerateToken serial #%d err = %v", i, err)
 		}
@@ -254,7 +254,7 @@ func TestGenerateTokenUniqueJTIAndConcurrency(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < perWorker; i++ {
-				tok, err := GenerateToken(cfg, userID, "same-second-user")
+				tok, err := GenerateToken(cfg, userID, "same-second-user", 0)
 				if err != nil {
 					errs <- err
 					return

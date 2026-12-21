@@ -139,6 +139,7 @@ func ApplyReviewedRequirements(profile *Profile, pack *ReviewedRulePack) error {
 				applyReviewedProperty(&base, property, rule.Properties[property], rule.ID, applied.ReferenceSHA256)
 			}
 			base.SelectionEvidence += ";user_reviewed_requirement:" + rule.ID
+			refreshReviewRequiredFromEvidence(&base)
 			next.Styles[rule.RuleKey] = base
 		}
 	}

@@ -238,30 +238,40 @@ func countChinese(text string) int {
 }
 
 // extractTextFromRTF 从RTF文件提取纯文本
+var (
+	// 先匹配 \uN（含负数 16 位有符号码位）及其紧随的 ANSI 替代字符（? 或 \'xx）
+	rtfUnicodeEscapeRe = regexp.MustCompile(`\\u(-?\d+)(?:\s?(?:\\'[0-9a-fA-F]{2})+|\s?\?|\s?)`)
+	rtfLineBreakRe     = regexp.MustCompile(`\\(?:par|line)\b\s?`)
+	rtfControlRe       = regexp.MustCompile(`\\\*[^\\{}]+|\\'[0-9a-fA-F]{2}|\\[a-z]+[-\d]*\s?|\{|\}`)
+)
+
 func (h *PaperHandler) extractTextFromRTF(filePath string) (string, error) {
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return "", err
 	}
 	text := string(data)
-	// 移除RTF控制字和组
-	re := regexp.MustCompile(`\\\*[^\\{}]+|\\[a-z]+[-\d]*\s?|\{|\}`)
-	text = re.ReplaceAllString(text, " ")
-	// 处理 \uN 转义（Unicode字符）
-	uniRe := regexp.MustCompile(`\\u(\d+)\??`)
-	text = uniRe.ReplaceAllStringFunc(text, func(m string) string {
-		matches := uniRe.FindStringSubmatch(m)
+	// 先解码 \uN Unicode 转义，避免后续控制字清洗将其与数字整体抹掉
+	text = rtfUnicodeEscapeRe.ReplaceAllStringFunc(text, func(m string) string {
+		matches := rtfUnicodeEscapeRe.FindStringSubmatch(m)
 		if len(matches) < 2 {
 			return ""
 		}
-		if n, err := strconv.Atoi(matches[1]); err == nil {
-			if n < 0 {
-				n += 65536
-			}
-			return string(rune(n))
+		n, err := strconv.Atoi(matches[1])
+		if err != nil {
+			return ""
 		}
-		return ""
+		if n < 0 {
+			n += 65536
+		}
+		if n < 0 || n > 0x10FFFF {
+			return ""
+		}
+		return string(rune(n))
 	})
+	text = rtfLineBreakRe.ReplaceAllString(text, "\n")
+	// 最后移除RTF控制字、十六进制字节转义和组
+	text = rtfControlRe.ReplaceAllString(text, " ")
 	return h.cleanExtractedText(text), nil
 }
 

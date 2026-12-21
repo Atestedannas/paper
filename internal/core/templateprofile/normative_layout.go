@@ -25,6 +25,8 @@ var normativeExplicitSize = regexp.MustCompile(`字号(?:为|：|:)?(小[一二�
 var normativeParagraphSpacing = regexp.MustCompile(`段(前|后)(?:(?:、|和|及)段(前|后)|(后))?(?:间距)?(?:均)?(?:为|：|:)?([0-9]+(?:\.[0-9]+)?)(行|磅|pt)`)
 var normativeBodyRightPage = regexp.MustCompile(`(?:^|[，,。；;])正文部分应从另页右页开始(?:[，,。；;]|$)`)
 var normativeChapterNewPage = regexp.MustCompile(`(?:^|[，,。；;])每一章应另起页(?:[，,。；;]|$)`)
+var normativeHeaderMargin = regexp.MustCompile(`(?i)页眉(?:距(?:离|边界)?)?(?:为|[:：])?([0-9]+(?:\.[0-9]+)?)(?:厘米|cm)`)
+var normativeFooterMargin = regexp.MustCompile(`(?i)页脚(?:距(?:离|边界)?)?(?:为|[:：])?([0-9]+(?:\.[0-9]+)?)(?:厘米|cm)`)
 
 // applyNormativeLayout reads the current guide, not a school-specific preset.
 // Explicit prose describes the intended layout; incidental sample properties
@@ -91,8 +93,39 @@ func applyNormativeLayout(profile *Profile, guide, sample []paragraph) {
 	}
 	guideText := ""
 	hasGeneralRequirements := false
+	headerMargins := map[string]bool{}
+	footerMargins := map[string]bool{}
+	collectRunningMargin := func(pattern *regexp.Regexp, clause string, dst map[string]bool) {
+		for _, m := range pattern.FindAllStringSubmatch(clause, -1) {
+			if len(m) != 2 {
+				continue
+			}
+			cm, err := strconv.ParseFloat(m[1], 64)
+			if err != nil || cm < 0.3 || cm > 5.0 {
+				continue
+			}
+			dst[strconv.Itoa(int(cm*567+0.5))] = true
+		}
+	}
 	for _, p := range guide {
 		guideText += p.Text + "\n"
+		for _, clause := range strings.FieldsFunc(requirementText(p.Text), func(r rune) bool { return strings.ContainsRune("，,。；;\n", r) }) {
+			if uncertainRequirementText(clause) {
+				continue
+			}
+			collectRunningMargin(normativeHeaderMargin, clause, headerMargins)
+			collectRunningMargin(normativeFooterMargin, clause, footerMargins)
+		}
+	}
+	if len(headerMargins) == 1 {
+		for twips := range headerMargins {
+			profile.PageSetup.HeaderMarginTwips = twips
+		}
+	}
+	if len(footerMargins) == 1 {
+		for twips := range footerMargins {
+			profile.PageSetup.FooterMarginTwips = twips
+		}
 	}
 	for _, p := range guide {
 		text := requirementText(p.Text)

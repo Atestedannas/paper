@@ -65,7 +65,7 @@ func ApplyChapterSectionBreaksAndBlankLines(
 	for _, sp := range allSpans {
 		if sp.LocalName == "sectPr" {
 			finalSectPr = sp.RawXML
-		} else if sp.LocalName == "p" || sp.LocalName == "tbl" {
+		} else {
 			elems = append(elems, sp)
 		}
 	}
@@ -75,6 +75,7 @@ func ApplyChapterSectionBreaksAndBlankLines(
 
 	// 判断每个顶层元素是否为独立大章/独立部分起始标题（跳过封面与自动目录 TOC 域内部条目）
 	isChapterBoundary := make([]bool, len(elems))
+	isBodyH1Boundary := make([]bool, len(elems))
 	inCover := true
 	inTOCBlock := false
 	seenChapterTitle := 0
@@ -107,6 +108,9 @@ func ApplyChapterSectionBreaksAndBlankLines(
 		}
 		if isStandaloneSectionTitle || isH1 {
 			isChapterBoundary[i] = true
+			if isH1 {
+				isBodyH1Boundary[i] = true
+			}
 			seenChapterTitle++
 		}
 	}
@@ -123,21 +127,39 @@ func ApplyChapterSectionBreaksAndBlankLines(
 		}
 	}
 
+	bodyStartBreakType := ""
+	if profile != nil {
+		if sec, ok := profile.Sections["body_start"]; ok && (sec.SectionBreakType == "oddPage" || sec.SectionBreakType == "evenPage") {
+			bodyStartBreakType = sec.SectionBreakType
+		}
+	}
+
 	cleanSectTemplate := buildCleanCoverSectPr(profile)
 	// 从正文第一个独立章开始处理（摘要前已有封面 sectPr，不再在封面内重复插分节符）
 	out := make([]string, 0, len(elems)*2)
 	changes := 0
 	passedFirstSectionTitle := false
+	seenFirstBodyH1 := false
+	inBodyStartSection := false
 
 	for i, el := range elems {
 		raw := el.RawXML
 		if isChapterBoundary[i] {
 			if profile.RulePack.DynamicChapterHeader {
 				if passedFirstSectionTitle || !hasCoverSect {
-					// 在进入本独立章节之前确保上一个非空要素已完成上一节闭合（sectPr nextPage）
-					out = ensurePreviousElementEndsSection(out, cleanSectTemplate, &changes)
+					// 在进入本独立章节之前确保上一个非空要素已完成上一节闭合（若刚经过 body_start 首章且模板要求 oddPage/evenPage 则保留该起始类型）
+					endSectTemplate := cleanSectTemplate
+					if inBodyStartSection && bodyStartBreakType != "" {
+						endSectTemplate = updateExistingSectionType(cleanSectTemplate, bodyStartBreakType)
+					}
+					out = ensurePreviousElementEndsSection(out, endSectTemplate, &changes)
 				}
+				inBodyStartSection = false
 				passedFirstSectionTitle = true
+				if isBodyH1Boundary[i] && !seenFirstBodyH1 {
+					seenFirstBodyH1 = true
+					inBodyStartSection = true
+				}
 				// 章/独立节标题自身若残留旧 <w:sectPr>（例如“目  录”原段落附带分节符），需剥离以确保标题位于新节开头而非旧节末尾
 				if strings.Contains(raw, "<w:sectPr") {
 					raw = docSectPrPattern.ReplaceAllString(raw, "")
@@ -152,7 +174,11 @@ func ApplyChapterSectionBreaksAndBlankLines(
 
 			// 章标题前标准“空一行”（在本节顶部）
 			if profile.RulePack.ChapterBlankLineBefore {
-				if len(out) == 0 || strings.Contains(out[len(out)-1], "<w:sectPr") || strings.TrimSpace(paragraphPlainText(out[len(out)-1])) != "" {
+				prevIsBlankPara := len(out) > 0 &&
+					strings.HasPrefix(out[len(out)-1], "<w:p") &&
+					!strings.Contains(out[len(out)-1], "<w:sectPr") &&
+					strings.TrimSpace(paragraphPlainText(out[len(out)-1])) == ""
+				if !prevIsBlankPara {
 					out = append(out, buildStandardBlankLineParagraph(profile))
 					changes++
 				}
@@ -161,10 +187,18 @@ func ApplyChapterSectionBreaksAndBlankLines(
 
 			// 章标题后标准“空一行”
 			if profile.RulePack.ChapterBlankLineAfter {
-				nextHasBlank := i+1 < len(elems) && elems[i+1].LocalName == "p" &&
-					strings.TrimSpace(paragraphPlainText(elems[i+1].RawXML)) == "" &&
-					!strings.Contains(elems[i+1].RawXML, "<w:drawing") &&
-					!strings.Contains(elems[i+1].RawXML, "<w:sectPr")
+				nextHasBlank := false
+				for j := i + 1; j < len(elems); j++ {
+					name := elems[j].LocalName
+					if name == "bookmarkStart" || name == "bookmarkEnd" || name == "commentRangeStart" || name == "commentRangeEnd" {
+						continue
+					}
+					nextHasBlank = name == "p" &&
+						strings.TrimSpace(paragraphPlainText(elems[j].RawXML)) == "" &&
+						!strings.Contains(elems[j].RawXML, "<w:drawing") &&
+						!strings.Contains(elems[j].RawXML, "<w:sectPr")
+					break
+				}
 				if !nextHasBlank {
 					out = append(out, buildStandardBlankLineParagraph(profile))
 					changes++
@@ -176,7 +210,7 @@ func ApplyChapterSectionBreaksAndBlankLines(
 		// 若原非标题段在正文内部意外携带旧 <w:sectPr>（比如目录后手敲空段携带旧分节符），
 		// 当我们启用 DynamicChapterHeader 重新按章分节时，剔除已无用且非封面末尾的孤立旧分节符
 		if profile.RulePack.DynamicChapterHeader && passedFirstSectionTitle && el.LocalName == "p" && strings.Contains(raw, "<w:sectPr") {
-			if strings.TrimSpace(paragraphPlainText(raw)) == "" && !strings.Contains(raw, "<w:drawing") && !strings.Contains(raw, "<w:pict") {
+			if strings.TrimSpace(paragraphPlainText(raw)) == "" && !containsProtectedNonTextMarkup(raw) {
 				changes++
 				continue
 			}
@@ -188,6 +222,13 @@ func ApplyChapterSectionBreaksAndBlankLines(
 
 	if finalSectPr == "" {
 		finalSectPr = cleanSectTemplate
+	}
+	if inBodyStartSection && bodyStartBreakType != "" {
+		nextTail := updateExistingSectionType(finalSectPr, bodyStartBreakType)
+		if nextTail != finalSectPr {
+			finalSectPr = nextTail
+			changes++
+		}
 	}
 	rebuilt := docPrefix + strings.Join(out, "") + finalSectPr + docSuffix
 	if err := pkg.Set(documentTarget, []byte(rebuilt)); err != nil {
@@ -561,17 +602,21 @@ func ApplyDynamicPerChapterHeadersAndFooters(
 	} else if profile.RulePack.HeaderLine == "none" {
 		borderXML = ""
 	}
+	underlineXML := ""
+	if profile.Header.HasUnderline {
+		underlineXML = `<w:u w:val="single"/>`
+	}
 
 	buildRightTabHeader := func(rightTitle string) string {
-		rPr := fmt.Sprintf(`<w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s"/><w:sz w:val="%s"/><w:szCs w:val="%s"/></w:rPr>`,
-			html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontEA), html.EscapeString(hdrSize), html.EscapeString(hdrSize))
+		rPr := fmt.Sprintf(`<w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s"/><w:sz w:val="%s"/><w:szCs w:val="%s"/>%s</w:rPr>`,
+			html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontEA), html.EscapeString(hdrSize), html.EscapeString(hdrSize), underlineXML)
 		return fmt.Sprintf(
 			`<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr>%s<w:tabs><w:tab w:val="right" w:pos="%d"/></w:tabs><w:jc w:val="left"/></w:pPr><w:r>%s<w:t>%s</w:t><w:tab/><w:t>%s</w:t></w:r></w:p></w:hdr>`,
 			borderXML, tabPos, rPr, html.EscapeString(leftPrefix), html.EscapeString(rightTitle))
 	}
 	buildCenterHeader := func(centerText string) string {
-		rPr := fmt.Sprintf(`<w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s"/><w:sz w:val="%s"/><w:szCs w:val="%s"/></w:rPr>`,
-			html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontEA), html.EscapeString(hdrSize), html.EscapeString(hdrSize))
+		rPr := fmt.Sprintf(`<w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s"/><w:sz w:val="%s"/><w:szCs w:val="%s"/>%s</w:rPr>`,
+			html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontASCII), html.EscapeString(hdrFontEA), html.EscapeString(hdrSize), html.EscapeString(hdrSize), underlineXML)
 		return fmt.Sprintf(
 			`<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr>%s<w:jc w:val="center"/></w:pPr><w:r>%s<w:t>%s</w:t></w:r></w:p></w:hdr>`,
 			borderXML, rPr, html.EscapeString(centerText))

@@ -63,6 +63,10 @@ type workflowAuditPlan struct {
 }
 
 func buildWorkflowRuleAudit(profile *templateprofile.Profile, rules templatecontract.RuleSet, plan []templateapply.FormatPlanItem, before, written, final paperast.Snapshot, outputSHA, visualSHA string, visual *PythonVisualReport) workflowRuleAudit {
+	return buildWorkflowRuleAuditWithTOCRepairs(profile, rules, plan, before, written, final, outputSHA, visualSHA, visual, nil)
+}
+
+func buildWorkflowRuleAuditWithTOCRepairs(profile *templateprofile.Profile, rules templatecontract.RuleSet, plan []templateapply.FormatPlanItem, before, written, final paperast.Snapshot, outputSHA, visualSHA string, visual *PythonVisualReport, tocTitleRepairs []paperast.TOCTitleRepair) workflowRuleAudit {
 	audit := workflowRuleAudit{Version: "rule-execution-v1", OutputSHA: outputSHA, VisualSHA: visualSHA, Rules: rules, Requirements: profile.Requirements, VisualStatus: "unavailable"}
 	if visual != nil {
 		audit.VisualStatus = "stale"
@@ -88,12 +92,31 @@ func buildWorkflowRuleAudit(profile *templateprofile.Profile, rules templatecont
 		}
 		old := auditNode(before, before, item.NodeID)
 		mid := auditNode(written, before, item.NodeID)
-		now := auditNode(final, before, item.NodeID)
+		now := auditNodeWithTOCRepairs(final, before, item.NodeID, tocTitleRepairs)
 		rule, hasStyle := templateapply.RoleStyleRequirementForKey(profile, item.RuleKey)
 		if hasStyle {
 			for _, property := range item.ReviewProperties {
 				if property == "runFormat" && item.ParagraphOnly {
 					audit.Entries = append(audit.Entries, workflowRuleTrace{RuleID: "style." + item.Role + ".runFormat", NodeID: item.NodeID, Source: item.Evidence, Execution: "skipped", Verification: "review", Reason: "character formatting, inline formulas and local emphasis are preserved; paragraph verification does not assess run conformity", Plan: &auditPlan})
+					continue
+				}
+				if isUnusedNonExplicitFontBlock(rule, property, now) {
+					audit.Entries = append(audit.Entries, workflowRuleTrace{
+						RuleID: "style." + item.Role + "." + property,
+						NodeID: item.NodeID,
+						Source: map[string]any{
+							"property_evidence": rule.PropertyEvidence[property],
+							"font_slot_evidence": map[string]any{
+								"method":             "FontSlotDefinitelyUnused",
+								"slot":               property,
+								"resolved_run_count": len(now.EffectiveStyle.RunStyles),
+							},
+						},
+						Execution:    "skipped",
+						Verification: "not_applicable",
+						Reason:       "final visible runs prove this unresolved font slot is unused; template uncertainty retained",
+						Plan:         &auditPlan,
+					})
 					continue
 				}
 				audit.Entries = append(audit.Entries, workflowRuleTrace{RuleID: "style." + item.Role + "." + property, NodeID: item.NodeID, Source: rule.PropertyEvidence[property], Execution: "skipped", Verification: "review", Reason: "property evidence is unresolved; unrelated properties remain executable", Plan: &auditPlan})
@@ -154,6 +177,12 @@ func buildWorkflowRuleAudit(profile *templateprofile.Profile, rules templatecont
 						slot = "FontHAnsi"
 					case "font_east_asia":
 						slot = "FontEastAsia"
+					case "font_cs":
+						if now != nil && now.EffectiveStyle != nil && templateprofile.ComplexScriptSlotDefinitelyUnused(now.EffectiveStyle.RunStyles) {
+							entry.Execution, entry.Verification = "skipped", "not_applicable"
+							entry.Reason = "final visible runs prove this font slot is unused; the requirement and observations are retained"
+							source["font_slot_evidence"] = map[string]any{"method": "ComplexScriptSlotDefinitelyUnused", "slot": "FontCS", "property_evidence": now.EffectiveStyle.PropertyEvidence["FontCS"], "resolved_run_count": len(now.EffectiveStyle.RunStyles), "observed_value": entry.Actual}
+						}
 					case "bold", "italic", "font_hint":
 						entry.Execution, entry.Verification = "skipped", "review"
 						entry.Reason = "local emphasis and font-selection hints are preserved; this requirement has not been verified"
@@ -298,6 +327,10 @@ func attachWorkflowTraceLocations(entries []workflowRuleTrace, final paperast.Sn
 
 // workflowTextPreview 生成节点文本摘要。审计条目会被存进 JSONB，
 // 整段正文会让库和响应都膨胀，这里只留前 limit 个字符。
+func isUnusedNonExplicitFontBlock(rule templateprofile.StyleRule, property string, node *paperast.Node) bool {
+	return templateapply.IsUnusedNonExplicitFontBlock(rule, property, node)
+}
+
 func workflowTextPreview(text string, limit int) string {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" || limit <= 0 {
@@ -337,6 +370,10 @@ func auditTraceOutcome(entry *workflowRuleTrace, apply bool, reason string) {
 // Match stable IDs first. A unique unchanged text is a conservative fallback
 // for legacy serializers; never fall back to a shifted paragraph index.
 func auditNode(snapshot, source paperast.Snapshot, id string) *paperast.Node {
+	return auditNodeWithTOCRepairs(snapshot, source, id, nil)
+}
+
+func auditNodeWithTOCRepairs(snapshot, source paperast.Snapshot, id string, tocTitleRepairs []paperast.TOCTitleRepair) *paperast.Node {
 	var original *paperast.Node
 	text := ""
 	for _, node := range source.Nodes {
@@ -351,13 +388,20 @@ func auditNode(snapshot, source paperast.Snapshot, id string) *paperast.Node {
 			return &snapshot.Nodes[i]
 		}
 	}
-	// A verified numeric TOC cache update changes fallback text IDs. Retain
-	// identity only through the same unique internal link and unchanged title.
+	// A verified numeric or authorized punctuation TOC cache update changes
+	// visible TOC link text or fallback text IDs. Retain identity only through
+	// the same unique internal link and either unchanged or repair-authorized title.
 	if original != nil && original.SemanticRole == "toc_entry" && original.TOCLinkText != "" && len(original.HyperlinkAnchors) == 1 {
+		allowedTitles := map[string]bool{original.TOCLinkText: true}
+		for _, r := range tocTitleRepairs {
+			if strings.EqualFold(r.NodeID, original.NodeID) && r.Anchor == original.HyperlinkAnchors[0] && r.BeforeTitle == original.TOCLinkText && r.AfterTitle != "" {
+				allowedTitles[r.AfterTitle] = true
+			}
+		}
 		var match *paperast.Node
 		for i := range snapshot.Nodes {
 			n := &snapshot.Nodes[i]
-			if n.SemanticRole == "toc_entry" && n.SourcePart == original.SourcePart && n.TOCLinkText == original.TOCLinkText && len(n.HyperlinkAnchors) == 1 && n.HyperlinkAnchors[0] == original.HyperlinkAnchors[0] {
+			if n.SemanticRole == "toc_entry" && n.SourcePart == original.SourcePart && allowedTitles[n.TOCLinkText] && len(n.HyperlinkAnchors) == 1 && n.HyperlinkAnchors[0] == original.HyperlinkAnchors[0] {
 				if match != nil {
 					return nil
 				}

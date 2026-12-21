@@ -1738,14 +1738,16 @@ func tableCellVMerge(cellXML string) (string, bool) {
 
 func renderStructuredTable(rows [][]structuredTableCell, sourceWidths []int) string {
 	columns := structuredColumnCount(rows)
-	if len(sourceWidths) > columns {
-		columns = len(sourceWidths)
-	}
 	if columns == 0 {
 		return ""
 	}
-	widths := sourceWidths
-	if len(widths) != columns {
+	var widths []int
+	if len(sourceWidths) >= columns {
+		widths = append([]int(nil), sourceWidths[:columns]...)
+		if sumInts(widths) <= 0 {
+			widths = evenWidths(columns, contentTableMaxWidth)
+		}
+	} else {
 		widths = evenWidths(columns, minInt(contentTableMaxWidth, sumInts(sourceWidths)))
 	}
 	targetWidth := sumInts(widths)

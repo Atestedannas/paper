@@ -54,8 +54,31 @@ func scopeManualTOCRepresentation(profile *Profile, paras []paragraph, native ma
 			mark("Alignment", "literal leader uses distributed alignment")
 		}
 		if padded {
-			for _, name := range []string{"FirstLineChars", "FirstLineTwips", "LeftChars", "LeftTwips", "HangingChars", "HangingTwips"} {
-				mark(name, "leading text padding contributes to indentation")
+			elem := reflect.ValueOf(&rule).Elem()
+			markedAny := false
+			for _, pair := range [][2]string{{"FirstLineChars", "FirstLineTwips"}, {"LeftChars", "LeftTwips"}, {"HangingChars", "HangingTwips"}} {
+				primaryField := elem.FieldByName(pair[0])
+				partnerField := elem.FieldByName(pair[1])
+				primaryVal := primaryField.String()
+				partnerVal := partnerField.String()
+				if primaryVal != "" {
+					mark(pair[0], "leading text padding contributes to indentation")
+					markedAny = true
+					if partnerVal != "" {
+						partnerField.SetString("")
+						rule.PropertyEvidence[pair[1]] = PropertyEvidence{
+							State:  "observed",
+							Value:  partnerVal,
+							Source: "superseded_by_" + pair[0],
+						}
+					}
+				} else if partnerVal != "" {
+					mark(pair[1], "leading text padding contributes to indentation")
+					markedAny = true
+				}
+			}
+			if !markedAny {
+				mark("LeftChars", "leading text padding contributes to indentation")
 			}
 		}
 		profile.Styles[key] = rule

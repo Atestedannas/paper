@@ -81,6 +81,7 @@ var (
 	calloutHangingPattern   = regexp.MustCompile(`悬挂缩进\s*([一二三四两1-9])\s*个?(?:字符|字|格)`)
 	calloutStepIndentPat    = regexp.MustCompile(`依次(?:向?右|左)?缩进\s*([一二三四两1-9])\s*个?(?:字符|字|格)`)
 	calloutLeftIndentPat    = regexp.MustCompile(`(?:向?右缩进|左缩进)\s*([一二三四两1-9])\s*个?(?:字符|字|格)`)
+	numberedRefEntryPattern = regexp.MustCompile(`^\[\d+\]\s*[^\[\]]+\[[JMDCNRSEBP](?:/[A-Z]+)?\]`)
 )
 
 var chineseSizeToHalfPt = []struct {
@@ -537,6 +538,9 @@ func inferExemplarHostRole(hostText string, inTable, inTOC, inRefs, inThanks, in
 	if trimmed == "" || trimmed == "……" || trimmed == "..." {
 		return ""
 	}
+	if _, hostWithoutNote, _ := splitInlineInstructionNote(trimmed); hostWithoutNote != "" {
+		trimmed = strings.TrimSpace(hostWithoutNote)
+	}
 	if inTable {
 		if looksLikeCoverInfoTableCell(trimmed) {
 			return "cover_field"
@@ -557,7 +561,7 @@ func inferExemplarHostRole(hostText string, inTable, inTOC, inRefs, inThanks, in
 		return "keywords_en"
 	case compact == "目录" || compact == "目次":
 		return "toc_title"
-	case compact == "参考文献":
+	case compact == "参考文献" || compact == "主要参考文献":
 		return "references_title"
 	case compact == "致谢" || compact == "谢辞":
 		return "acknowledgements_title"
@@ -584,7 +588,7 @@ func inferExemplarHostRole(hostText string, inTable, inTOC, inRefs, inThanks, in
 	if isExemplarCaptionText(trimmed, false) {
 		return "figure_caption"
 	}
-	if inRefs && strings.HasPrefix(trimmed, "[") {
+	if (inRefs && strings.HasPrefix(trimmed, "[")) || numberedRefEntryPattern.MatchString(trimmed) {
 		return "references"
 	}
 	if inThanks {
@@ -600,10 +604,43 @@ func inferExemplarHostRole(hostText string, inTable, inTOC, inRefs, inThanks, in
 	if lvl := inferExemplarHeadingLevel(trimmed); lvl >= 1 && lvl <= 4 && len([]rune(trimmed)) <= 48 && !strings.HasSuffix(trimmed, "。") {
 		return fmt.Sprintf("heading_%d", lvl)
 	}
-	if len([]rune(trimmed)) >= 20 {
+	if len([]rune(compact)) <= 32 && !strings.HasSuffix(compact, "。") && isFrontCoverFieldText(compact, trimmed) {
+		return "cover_field"
+	}
+	if isDeclarationFrontmatterText(compact) {
+		return ""
+	}
+	if len([]rune(compact)) >= 20 {
 		return "body"
 	}
 	return ""
+}
+
+func isFrontCoverFieldText(compact, trimmed string) bool {
+	if looksLikeCoverInfoTableCell(trimmed) {
+		return true
+	}
+	for _, prefix := range []string{
+		"完成日期：", "完成日期:", "提交日期：", "提交日期:", "答辩日期：", "答辩日期:",
+		"学生姓名：", "学生姓名:", "指导教师：", "指导教师:", "年级：", "年级:",
+		"学号：", "学号:", "学院：", "学院:", "专业：", "专业:",
+	} {
+		if strings.HasPrefix(compact, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDeclarationFrontmatterText(compact string) bool {
+	for _, kw := range []string{
+		"原创性声明", "本人所提交的学位论文", "本人郑重声明", "本人以信誉声明", "授权学校",
+	} {
+		if strings.Contains(compact, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // collectOuterParagraphRawXMLs 提取所有非文本框内部的原始 <w:p> XML，其段落索引与 collectParagraphs 完全对齐。
@@ -703,7 +740,11 @@ func ExtractCalloutAndCommentRoleBindings(documentXML, commentsXML string, scope
 			}
 		}
 		if !rawParas[i].inTable {
-			compact := strings.Join(strings.Fields(host), "")
+			effectiveHost := strings.TrimSpace(host)
+			if _, hostWithoutNote, _ := splitInlineInstructionNote(effectiveHost); hostWithoutNote != "" {
+				effectiveHost = strings.TrimSpace(hostWithoutNote)
+			}
+			compact := strings.Join(strings.Fields(effectiveHost), "")
 			lower := strings.ToLower(compact)
 			switch {
 			case compact == "摘要" || compact == "中文摘要":
@@ -712,14 +753,17 @@ func ExtractCalloutAndCommentRoleBindings(documentXML, commentsXML string, scope
 				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, enteredPostCover = false, true, false, false, false, true
 			case compact == "目录" || compact == "目次":
 				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, enteredPostCover = false, false, true, false, false, true
-			case compact == "参考文献":
+			case compact == "参考文献" || compact == "主要参考文献":
 				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, enteredPostCover = false, false, false, true, false, true
 			case compact == "致谢" || compact == "谢辞":
 				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, enteredPostCover = false, false, false, false, true, true
-			case inferExemplarHeadingLevel(host) == 1 && !strings.Contains(host, "……"):
+			case inferExemplarHeadingLevel(effectiveHost) == 1 && !strings.Contains(effectiveHost, "……"):
 				inAbsCN, inAbsEN, inTOC, inRefs, inThanks, enteredPostCover = false, false, false, false, false, true
 			}
-			role := inferExemplarHostRole(host, false, inTOC, inRefs, inThanks, inAbsCN, inAbsEN)
+			role := inferExemplarHostRole(effectiveHost, false, inTOC, inRefs, inThanks, inAbsCN, inAbsEN)
+			if !enteredPostCover && role == "body" {
+				role = ""
+			}
 			if strings.HasPrefix(compact, "关键词") || strings.HasPrefix(lower, "keywords") {
 				inAbsCN, inAbsEN = false, false
 			}

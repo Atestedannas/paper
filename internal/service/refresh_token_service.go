@@ -26,10 +26,11 @@ func NewRefreshTokenService(db *gorm.DB) *RefreshTokenService {
 	return &RefreshTokenService{db: db}
 }
 
-func (s *RefreshTokenService) CreateRefreshToken(token string, userID uuid.UUID, expiresAt time.Time) (*model.RefreshToken, error) {
+func (s *RefreshTokenService) CreateRefreshToken(token string, userID uuid.UUID, tokenVersion int64, expiresAt time.Time) (*model.RefreshToken, error) {
 	refreshToken := &model.RefreshToken{
 		Token:           token,
 		UserID:          userID,
+		TokenVersion:    tokenVersion,
 		RefreshCount:    0,
 		ExpiresAt:       expiresAt,
 		LastRefreshedAt: time.Now(),
@@ -76,10 +77,13 @@ func (s *RefreshTokenService) ValidateRefreshToken(token string, maxRefreshCount
 	return refreshToken, nil
 }
 
-func (s *RefreshTokenService) RefreshToken(oldToken string, newToken string, newExpiresAt time.Time, maxRefreshCount int) (*model.RefreshToken, error) {
+func (s *RefreshTokenService) RefreshToken(oldToken string, newToken string, newExpiresAt time.Time, tokenVersion int64, maxRefreshCount int) (*model.RefreshToken, error) {
 	oldRefreshToken, err := s.ValidateRefreshToken(oldToken, maxRefreshCount)
 	if err != nil {
 		return nil, err
+	}
+	if oldRefreshToken.TokenVersion != tokenVersion {
+		return nil, ErrRefreshTokenRevoked
 	}
 
 	tx := s.db.Begin()
@@ -98,6 +102,7 @@ func (s *RefreshTokenService) RefreshToken(oldToken string, newToken string, new
 	newRefreshToken := &model.RefreshToken{
 		Token:           newToken,
 		UserID:          oldRefreshToken.UserID,
+		TokenVersion:    tokenVersion,
 		RefreshCount:    oldRefreshToken.RefreshCount + 1,
 		ExpiresAt:       newExpiresAt,
 		LastRefreshedAt: time.Now(),

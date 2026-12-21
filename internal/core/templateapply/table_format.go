@@ -45,7 +45,7 @@ var (
 	tblAttrWPattern        = regexp.MustCompile(`\bw:w="(\d+)"`)
 	tblAttrTypePattern     = regexp.MustCompile(`\bw:type="([^"]+)"`)
 	tblCaptionCheckPattern = regexp.MustCompile(`^\s*表\s*\d+(?:[-.．]\d+)?\b`)
-	figCaptionCheckPattern = regexp.MustCompile(`^\s*图\s*\d+(?:[-.．]\d+)?\b`)
+	figCaptionCheckPattern = regexp.MustCompile(`(?i)^\s*(?:图\s*\d+(?:[-.．]\d+)?(?:\s|[^\d]|$)|(?:figure|fig\.?)\s*\d+(?:[-.．]\d+)?(?:\s|[:：.]|$))`)
 )
 
 // ApplyTableFormatting 按模板动态提取规范格式化文档中的表格与图表防断页关系：
@@ -111,9 +111,10 @@ func ApplyTableFormattingToDocumentXML(documentXML string, profile *templateprof
 		return next
 	})
 
-	// 绑定表题(在表上)与图(在图题上)的 keepNext 属性并格式化表题与紧邻表后段落段前空行
-	boundXML, boundCount := bindCaptionAndFigureKeepNext(updated, profile)
-	return boundXML, count + boundCount
+	// 将正文纯位图浮动锚点安全归一化为嵌入式，再绑定图表与题注防断页属性
+	inlinedXML, anchorCount := normalizeBodyFloatingBitmapAnchors(updated)
+	boundXML, boundCount := bindCaptionAndFigureKeepNext(inlinedXML, profile)
+	return boundXML, count + anchorCount + boundCount
 }
 
 func resolveTemplateTableBordersSpec(rp templateprofile.RulePack) ooxmlpatch.TableBordersSpec {
@@ -159,13 +160,18 @@ func isProtectedCoverOrFormulaTable(tableXML string) bool {
 		return true
 	}
 	text := paragraphPlainText(tableXML)
+	for _, strong := range []string{"题目", "指导教师评语", "评阅教师评语", "答辩委员会", "答辩情况", "课题论证", "开题报告"} {
+		if strings.Contains(text, strong) || strings.Contains(tableXML, ">"+strong+"<") {
+			return true
+		}
+	}
 	matches := 0
-	for _, marker := range []string{"题目", "学院", "院系", "系别", "专业", "班级", "学号", "姓名", "作者", "指导教师", "导师", "Title", "College", "Major", "Author", "Student ID"} {
+	for _, marker := range []string{"学院", "院系", "系别", "专业", "班级", "学号", "姓名", "作者", "指导教师", "导师", "签名", "评阅教师", "Title", "College", "Major", "Author", "Student ID"} {
 		if strings.Contains(text, marker) || strings.Contains(tableXML, ">"+marker+"<") {
 			matches++
 		}
 	}
-	return matches >= 2 || strings.Contains(text, "题目") || strings.Contains(tableXML, ">题目<")
+	return matches >= 2
 }
 
 // isCodeBoxTable 识别计算机/软件类论文常见的 1x1 代码框或单列带底纹算法框，避免将其刷成无竖线居中三线表。
@@ -227,11 +233,12 @@ func resolveTableHeaderParagraphStyle(profile *templateprofile.Profile, baseStyl
 	if !ok {
 		return paragraphStyle{}, false
 	}
+	executable, _ := templateprofile.ExecutableStyle(rule)
 	merged := paragraphStyle{}
 	if hasBase {
 		merged = baseStyle
 	}
-	if style, valid := paragraphStyleFromTemplateProfile(rule); valid {
+	if style, valid := paragraphStyleFromTemplateProfile(executable); valid {
 		if style.eastAsiaFont != "" {
 			merged.eastAsiaFont = style.eastAsiaFont
 		}
@@ -246,12 +253,16 @@ func resolveTableHeaderParagraphStyle(profile *templateprofile.Profile, baseStyl
 		if style.alignment != "" {
 			merged.alignment = style.alignment
 		}
+		if style.line != "" {
+			merged.line = style.line
+			merged.lineRule = style.lineRule
+		}
 	}
-	if rule.BoldSet {
-		merged.bold = rule.Bold
+	if executable.BoldSet {
+		merged.bold = executable.Bold
 		merged.boldSet = true
 	}
-	if merged.eastAsiaFont == "" && merged.asciiFont == "" && merged.fontSize == "" && merged.alignment == "" && !merged.boldSet {
+	if merged.eastAsiaFont == "" && merged.asciiFont == "" && merged.fontSize == "" && merged.alignment == "" && merged.line == "" && !merged.boldSet {
 		return paragraphStyle{}, false
 	}
 	return merged, true
@@ -652,8 +663,12 @@ func normalizeSingleCellWithSpec(
 			pStyle.afterTwips = &zero
 			pStyle.beforeLines = &zero
 			pStyle.afterLines = &zero
-			pStyle.line = "240"
-			pStyle.lineRule = "auto"
+			if pStyle.line == "" {
+				pStyle.line = "240"
+				pStyle.lineRule = "auto"
+			} else if pStyle.lineRule == "" {
+				pStyle.lineRule = "auto"
+			}
 			pStyle.italicSet = false
 			if isHeaderRow {
 				if !hasHeaderStyle || !headerStyle.boldSet {
@@ -724,7 +739,8 @@ func syncTableParagraphMarkRPr(paraXML string, style paragraphStyle) string {
 // bindCaptionAndFigureKeepNext 自动为紧邻表格上方的表题段补齐五号居中与 <w:keepNext/>、为紧邻图题上方的单图段补齐 <w:keepNext/>、
 // 并为紧随业务表之后的首个正文段补齐段前 1 行空距，确保图表与前后正文空 1 行。
 func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.Profile) (string, int) {
-	locs := templateProfileDocElementPattern.FindAllStringIndex(documentXML, -1)
+	elemPattern := regexp.MustCompile(`(?s)<w:p\b[^>]*/>|<w:p(?:\s[^>]*)?>.*?</w:p>|<w:tbl(?:\s[^>]*)?>.*?</w:tbl>`)
+	locs := elemPattern.FindAllStringIndex(documentXML, -1)
 	if len(locs) < 2 {
 		return documentXML, 0
 	}
@@ -764,6 +780,37 @@ func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.P
 	capStyle.keepNextSet = true
 
 	editsByIdx := map[int]string{}
+	markKeepNext := func(idx int) {
+		base := documentXML[locs[idx][0]:locs[idx][1]]
+		if edited, ok := editsByIdx[idx]; ok {
+			base = edited
+		}
+		if patched, changed := ensureParagraphKeepNextXML(base); changed {
+			editsByIdx[idx] = patched
+		}
+	}
+	isStandaloneImagePara := func(elem, plainText string) bool {
+		return strings.HasPrefix(elem, "<w:p") &&
+			!strings.Contains(elem, "<w:sectPr") &&
+			(strings.Contains(elem, "<w:drawing") || strings.Contains(elem, "<w:pict")) &&
+			len([]rune(plainText)) <= 4
+	}
+	nextContentElemIndex := func(start, maxBlankGap int) (int, string, bool) {
+		blanks := 0
+		for j := start; j < len(locs); j++ {
+			cand := documentXML[locs[j][0]:locs[j][1]]
+			if isPureBlankImageGapPara(cand) {
+				blanks++
+				if blanks > maxBlankGap {
+					return -1, "", false
+				}
+				continue
+			}
+			return j, cand, true
+		}
+		return -1, "", false
+	}
+
 	for i := 0; i+1 < len(locs); i++ {
 		cur := documentXML[locs[i][0]:locs[i][1]]
 		nxt := documentXML[locs[i+1][0]:locs[i+1][1]]
@@ -782,26 +829,60 @@ func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.P
 		}
 		curTxt := strings.TrimSpace(paragraphPlainText(cur))
 		// 情况 A：当前段为表题（表X.X ...），紧邻下一个块为表格 <w:tbl>
-		isTableCapBeforeTbl := strings.HasPrefix(nxt, "<w:tbl") && tblCaptionCheckPattern.MatchString(curTxt) && len([]rune(curTxt)) <= 60
-		// 情况 B：当前段为单图段落（含 drawing/pict 且几乎无正文文字），紧邻下一段为图题（图X.X ...）
-		nxtTxt := ""
-		if strings.HasPrefix(nxt, "<w:p") {
-			nxtTxt = strings.TrimSpace(paragraphPlainText(nxt))
-		}
-		isImageBeforeFigCap := strings.HasPrefix(nxt, "<w:p") &&
-			(strings.Contains(cur, "<w:drawing") || strings.Contains(cur, "<w:pict")) &&
-			len([]rune(curTxt)) <= 4 &&
-			figCaptionCheckPattern.MatchString(nxtTxt) && len([]rune(nxtTxt)) <= 60
-
-		if isTableCapBeforeTbl {
+		if strings.HasPrefix(nxt, "<w:tbl") && tblCaptionCheckPattern.MatchString(curTxt) && len([]rune(curTxt)) <= 60 {
 			patched := applyParagraphStyle(cur, capStyle)
 			if patched != cur {
 				editsByIdx[i] = patched
 			}
-		} else if isImageBeforeFigCap {
-			patched, changed := ensureParagraphKeepNextXML(cur)
-			if changed {
-				editsByIdx[i] = patched
+			continue
+		}
+		// 情况 B：当前段为单图段落（含 drawing/pict 且几乎无正文文字），向前扫描最多 12 个元素（可跨连续纯空段、
+		// 兄弟子图与短子图标签）直至命中下方中/英文总图题时，将整条防断页链（图片及中间子图标签/空段）均注入 keepNext
+		if isStandaloneImagePara(cur, curTxt) {
+			blankStreak := 0
+			for j := i + 1; j < len(locs) && j <= i+12; j++ {
+				cand := documentXML[locs[j][0]:locs[j][1]]
+				if strings.HasPrefix(cand, "<w:tbl") || strings.Contains(cand, "<w:sectPr") || !strings.HasPrefix(cand, "<w:p") {
+					break
+				}
+				if isPureBlankImageGapPara(cand) {
+					blankStreak++
+					if blankStreak > 6 {
+						break
+					}
+					continue
+				}
+				blankStreak = 0
+				jTxt := strings.TrimSpace(paragraphPlainText(cand))
+				if figCaptionCheckPattern.MatchString(jTxt) && len([]rune(jTxt)) <= 120 {
+					for k := i; k < j; k++ {
+						markKeepNext(k)
+					}
+					break
+				}
+				if isStandaloneImagePara(cand, jTxt) || isSubfigureLabelText(jTxt) {
+					continue
+				}
+				break
+			}
+			continue
+		}
+		// 情况 C：当前段为上方图题，跳过最多 3 个纯空段找到独立图片段（且该图片之后并非另有下方图题）时，给上方图题及中间空段注入 keepNext
+		if figCaptionCheckPattern.MatchString(curTxt) && len([]rune(curTxt)) <= 120 {
+			if j, cand, ok := nextContentElemIndex(i+1, 3); ok {
+				jTxt := strings.TrimSpace(paragraphPlainText(cand))
+				if isStandaloneImagePara(cand, jTxt) {
+					hasBelowCap := false
+					if j2, cand2, ok2 := nextContentElemIndex(j+1, 6); ok2 && j2 > j && strings.HasPrefix(cand2, "<w:p") && !strings.Contains(cand2, "<w:sectPr") {
+						j2Txt := strings.TrimSpace(paragraphPlainText(cand2))
+						hasBelowCap = figCaptionCheckPattern.MatchString(j2Txt) && len([]rune(j2Txt)) <= 120
+					}
+					if !hasBelowCap {
+						for k := i; k < j; k++ {
+							markKeepNext(k)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -828,6 +909,30 @@ func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.P
 	return out.String(), len(editsByIdx)
 }
 
+var (
+	subfigPrefixLabelPattern  = regexp.MustCompile(`(?i)^[\(（]?[a-z][\)）\.]`)
+	chapterPrefixGuardPattern = regexp.MustCompile(`^(?:第\s*[0-9一二三四五六七八九十百]+\s*章|\d+(?:\.\d+)*\s*\S+)`)
+)
+
+func isSubfigureLabelText(txt string) bool {
+	trimmed := strings.TrimSpace(txt)
+	if trimmed == "" || strings.ContainsAny(trimmed, "。！？；") || len([]rune(trimmed)) > 80 {
+		return false
+	}
+	if subfigPrefixLabelPattern.MatchString(trimmed) {
+		return true
+	}
+	return len([]rune(trimmed)) <= 16 && !chapterPrefixGuardPattern.MatchString(trimmed) && !figCaptionCheckPattern.MatchString(trimmed) && !tblCaptionCheckPattern.MatchString(trimmed)
+}
+
+func isPureBlankImageGapPara(elem string) bool {
+	return strings.HasPrefix(elem, "<w:p") &&
+		!strings.Contains(elem, "<w:sectPr") &&
+		!strings.Contains(elem, "<w:drawing") &&
+		!strings.Contains(elem, "<w:pict") &&
+		strings.TrimSpace(paragraphPlainText(elem)) == ""
+}
+
 func ensureParagraphKeepNextXML(paraXML string) (string, bool) {
 	pPrLoc := paragraphPropertiesPattern.FindStringIndex(paraXML)
 	if pPrLoc != nil {
@@ -838,6 +943,12 @@ func ensureParagraphKeepNextXML(paraXML string) (string, bool) {
 		inner := elementInnerBody(pPr, "w:pPr")
 		updatedPPr := `<w:pPr>` + inner + `<w:keepNext/></w:pPr>`
 		return paraXML[:pPrLoc[0]] + updatedPPr + paraXML[pPrLoc[1]:], true
+	}
+	if strings.HasSuffix(strings.TrimSpace(paraXML), "/>") {
+		trimEnd := strings.LastIndex(paraXML, "/>")
+		if trimEnd >= 0 {
+			return paraXML[:trimEnd] + `><w:pPr><w:keepNext/></w:pPr></w:p>`, true
+		}
 	}
 	openEnd := strings.Index(paraXML, ">")
 	if openEnd < 0 {

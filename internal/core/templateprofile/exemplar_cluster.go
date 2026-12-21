@@ -3,6 +3,7 @@ package templateprofile
 import (
 	"fmt"
 	"html"
+	"maps"
 	"reflect"
 	"regexp"
 	"sort"
@@ -331,6 +332,9 @@ func ApplyExemplarClusterAndPrecedence(profile *Profile, templatePath string, pr
 	// 7. 同步 heading_1 与 body_start、abstract_cn 与 abstract_title，确保首章与标题角色规则一致
 	syncHeading1AndBodyStart(profile.Styles)
 
+	// 7.5 清理被具体字体覆盖的 Theme 幽灵阻塞，并依据 ExecutableStyle 精确同步 ReviewRequired
+	reconcileClusterReviewFlags(profile.Styles)
+
 	// 8. 规范化复合字体名（如 "宋体;SimSun" -> "宋体"），防止样式比对因拼音别名后缀失配
 	normalizeCompositeFontNamesInProfile(profile)
 }
@@ -397,6 +401,7 @@ func recoverDominantRunProperties(rule *StyleRule) {
 				State:  "resolved",
 				Source: "dominant_run_chars",
 			}
+			clearSupersededFontThemeEvidence(rule, fieldName)
 		}
 	}
 
@@ -418,8 +423,10 @@ func recoverDominantRunProperties(rule *StyleRule) {
 		if total > 0 {
 			if boldW*100 >= total*80 {
 				rule.Bold, rule.BoldSet, rule.BoldEvidence = true, true, "dominant_run_bold"
+				rule.PropertyEvidence["Bold"] = PropertyEvidence{Value: "true", State: "resolved", Source: rule.BoldEvidence}
 			} else if nonBoldW*100 >= total*80 {
 				rule.Bold, rule.BoldSet, rule.BoldEvidence = false, true, "dominant_run_nonbold"
+				rule.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: rule.BoldEvidence}
 			}
 		}
 	}
@@ -553,10 +560,12 @@ func extractExemplarTableAndNumberingRules(
 	if !profile.RulePack.DynamicChapterHeader && profile.RulePack.StaticHeaderText == "" {
 		bestStaticHdr := ""
 		for _, h := range headers {
-			txt := strings.Join(strings.Fields(extractText(h.XML)), "")
+			cleanHdrXML, _ := StripInstructionCalloutsFromXML(h.XML)
+			extracted := extractText(cleanHdrXML)
+			txt := strings.Join(strings.Fields(extracted), "")
 			if len([]rune(txt)) >= 6 {
 				if len([]rune(txt)) > len([]rune(bestStaticHdr)) {
-					bestStaticHdr = strings.TrimSpace(strings.Join(strings.Fields(extractText(h.XML)), " "))
+					bestStaticHdr = strings.TrimSpace(strings.Join(strings.Fields(extracted), " "))
 				}
 			}
 		}
@@ -614,6 +623,9 @@ func extractExemplarTableAndNumberingRules(
 			profile.RulePack.TableContinuedCaptionStyle = "prefix_xubiao"
 		}
 	}
+
+	// 4.5. 从范例分节属性提取前置罗马页码与正文阿拉伯页码起始规则
+	extractSectionPageNumberingFromExemplar(rawParas, startIdx, endIdx, docXML, profile)
 
 	// 5. 从范例真实表格实例提取三线表及顶/表头/底边框磅值，并提取多行多列数据表的首行(table_header)与表体(table_body)样式特征
 	tables := clusterTableBlockPattern.FindAllString(plainDoc, -1)
@@ -718,16 +730,78 @@ func extractExemplarTableAndNumberingRules(
 }
 
 func isCoverInfoExemplarTable(txt string) bool {
-	if strings.Contains(txt, "指导教师") || strings.Contains(txt, "题目") {
-		return true
+	for _, marker := range []string{
+		"指导教师", "题目", "课题论证", "进度计划", "开题报告", "任务书",
+		"教研室", "答辩委员会", "评阅教师", "指导教师意见", "外文文献资料", "国内外研究现状",
+	} {
+		if strings.Contains(txt, marker) {
+			return true
+		}
 	}
 	hits := 0
-	for _, k := range []string{"学号", "姓名", "学院", "专业", "班级", "年级"} {
+	for _, k := range []string{"学号", "姓名", "学院", "专业", "班级", "年级", "作者", "导师", "职称", "研究方向"} {
 		if strings.Contains(txt, k) {
 			hits++
 		}
 	}
 	return hits >= 2
+}
+
+var clusterPgNumTypePattern = regexp.MustCompile(`<w:pgNumType\b[^>]*/>`)
+
+// extractSectionPageNumberingFromExemplar 从范例区间的 <w:sectPr> 中提取前置罗马页码与正文起始页码规则。
+// 仅当模板显式出现 upperRoman/lowerRoman 分节页码声明时填充 FrontPageFormat，绝不对无声明模板猜测。
+func extractSectionPageNumberingFromExemplar(rawParas []outerParagraphSpan, startIdx, endIdx int, docXML string, profile *Profile) {
+	if profile == nil {
+		return
+	}
+	collectSections := func(spans []outerParagraphSpan) []string {
+		var secs []string
+		for _, sp := range spans {
+			if !strings.Contains(sp.raw, "<w:sectPr") {
+				continue
+			}
+			secs = append(secs, sectPrPattern.FindAllString(sp.raw, -1)...)
+		}
+		return secs
+	}
+	var sections []string
+	if startIdx >= 0 && startIdx < endIdx && endIdx <= len(rawParas) {
+		sections = collectSections(rawParas[startIdx:endIdx])
+	}
+	hasAnyPgNum := false
+	for _, sec := range sections {
+		if strings.Contains(sec, "<w:pgNumType") {
+			hasAnyPgNum = true
+			break
+		}
+	}
+	if !hasAnyPgNum && strings.TrimSpace(docXML) != "" {
+		sections = sectPrPattern.FindAllString(docXML, -1)
+	}
+	seenRoman := profile.RulePack.FrontPageFormat != ""
+	for _, sec := range sections {
+		for _, tag := range clusterPgNumTypePattern.FindAllString(sec, -1) {
+			tagAttrs := attrs(tag)
+			fmtVal := strings.TrimSpace(tagAttrs["w:fmt"])
+			startVal := strings.TrimSpace(tagAttrs["w:start"])
+			if fmtVal == "upperRoman" || fmtVal == "lowerRoman" {
+				if profile.RulePack.FrontPageFormat == "" {
+					profile.RulePack.FrontPageFormat = fmtVal
+				}
+				seenRoman = true
+				continue
+			}
+			if seenRoman && startVal == "1" && (fmtVal == "" || fmtVal == "decimal") {
+				if profile.RulePack.BodyPageFormat == "" {
+					profile.RulePack.BodyPageFormat = "decimal"
+				}
+				if profile.RulePack.BodyPageStart == 0 {
+					profile.RulePack.BodyPageStart = 1
+				}
+			}
+		}
+	}
 }
 
 func inspectExemplarTableBorders(tableXML string) (topSz, headerSz, bottomSz int, isThreeLine bool) {
@@ -854,26 +928,47 @@ func applyCalloutBindingsToStyles(profile *Profile, bindings []CalloutRoleBindin
 			setIfHigherPrecedence(&rule, "BeforeLines", b.Parsed.BeforeLines, src)
 			if b.Parsed.BeforeLines == "0" {
 				setIfHigherPrecedence(&rule, "BeforeTwips", "0", src)
+			} else if b.Parsed.BeforeLines != "" {
+				clearSupersededPartnerEvidence(&rule, "BeforeLines", "BeforeTwips")
 			}
 			setIfHigherPrecedence(&rule, "AfterLines", b.Parsed.AfterLines, src)
 			if b.Parsed.AfterLines == "0" {
 				setIfHigherPrecedence(&rule, "AfterTwips", "0", src)
+			} else if b.Parsed.AfterLines != "" {
+				clearSupersededPartnerEvidence(&rule, "AfterLines", "AfterTwips")
 			}
 			if b.Parsed.FirstLineChars != "" {
 				setIfHigherPrecedence(&rule, "FirstLineChars", b.Parsed.FirstLineChars, src)
+				clearSupersededPartnerEvidence(&rule, "FirstLineChars", "FirstLineTwips")
+				if b.Parsed.FirstLineChars == "0" {
+					clearContradictoryPartnerIndent(&rule, "FirstLineChars", "FirstLineTwips")
+				}
 			}
 			if b.Parsed.LeftChars != "" {
 				setIfHigherPrecedence(&rule, "LeftChars", b.Parsed.LeftChars, src)
+				clearSupersededPartnerEvidence(&rule, "LeftChars", "LeftTwips")
+				if b.Parsed.LeftChars == "0" {
+					clearContradictoryPartnerIndent(&rule, "LeftChars", "LeftTwips")
+				}
 				if !isUserOrExplicitEvidence(rule.PropertyEvidence["FirstLineChars"]) {
 					rule.FirstLineChars = ""
-					rule.FirstLineTwips = ""
 					rule.PropertyEvidence["FirstLineChars"] = PropertyEvidence{
+						Value: "", State: "resolved", Source: "callout_left_indent:" + src,
+					}
+				}
+				if !isUserOrExplicitEvidence(rule.PropertyEvidence["FirstLineTwips"]) {
+					rule.FirstLineTwips = ""
+					rule.PropertyEvidence["FirstLineTwips"] = PropertyEvidence{
 						Value: "", State: "resolved", Source: "callout_left_indent:" + src,
 					}
 				}
 			}
 			if b.Parsed.HangingChars != "" {
 				setIfHigherPrecedence(&rule, "HangingChars", b.Parsed.HangingChars, src)
+				clearSupersededPartnerEvidence(&rule, "HangingChars", "HangingTwips")
+				if b.Parsed.HangingChars == "0" {
+					clearContradictoryPartnerIndent(&rule, "HangingChars", "HangingTwips")
+				}
 			}
 			if b.Parsed.Line != "" && b.Parsed.LineRule != "" {
 				setIfHigherPrecedence(&rule, "Line", b.Parsed.Line, src)
@@ -920,6 +1015,127 @@ func setIfHigherPrecedence(rule *StyleRule, fieldName, val, source string) {
 		State:  "resolved",
 		Source: source,
 	}
+	clearSupersededFontThemeEvidence(rule, fieldName)
+}
+
+func fontThemePartner(fieldName string) (string, bool) {
+	switch fieldName {
+	case "FontEastAsia":
+		return "FontEastAsiaTheme", true
+	case "FontASCII":
+		return "FontASCIITheme", true
+	case "FontHAnsi":
+		return "FontHAnsiTheme", true
+	case "FontCS":
+		return "FontCSTheme", true
+	default:
+		return "", false
+	}
+}
+
+// clearSupersededFontThemeEvidence 仅在具体字体字段已明确解析为非空且 resolved 时，
+// 清除对应 Theme 字段上残留的未解析/混合幽灵阻塞（绝不放行具体字体本身未解决或带明确授权冲突的情况）。
+func clearSupersededFontThemeEvidence(rule *StyleRule, fieldName string) {
+	if rule == nil || rule.PropertyEvidence == nil {
+		return
+	}
+	themeField, ok := fontThemePartner(fieldName)
+	if !ok {
+		return
+	}
+	rv := reflect.ValueOf(rule).Elem()
+	concreteVal := strings.TrimSpace(rv.FieldByName(fieldName).String())
+	concreteEv := rule.PropertyEvidence[fieldName]
+	if concreteVal == "" || concreteEv.State != "resolved" {
+		return
+	}
+	themeEv, hasThemeEv := rule.PropertyEvidence[themeField]
+	if isUserOrExplicitEvidence(themeEv) {
+		return
+	}
+	themeVal := strings.TrimSpace(rv.FieldByName(themeField).String())
+	if hasThemeEv && (themeEv.Source == "unresolved_font_theme" || themeEv.State == "unresolved" || themeEv.State == "mixed") {
+		if themeVal != "" {
+			rv.FieldByName(themeField).SetString("")
+		}
+		rule.PropertyEvidence[themeField] = PropertyEvidence{
+			State:  "unspecified",
+			Source: "superseded_by_concrete_font",
+		}
+	}
+}
+
+func clearAllSupersededFontThemeEvidence(rule *StyleRule) {
+	for _, fieldName := range []string{"FontEastAsia", "FontASCII", "FontHAnsi", "FontCS"} {
+		clearSupersededFontThemeEvidence(rule, fieldName)
+	}
+}
+
+func isBlockingPropertyEvidence(ev PropertyEvidence) bool {
+	return ev.State == "conflict" || ev.State == "conflicting_samples" || ev.State == "mixed" ||
+		(ev.State == "unresolved" && ev.Source != "" && ev.Source != "no_declaration") ||
+		ev.Source == "invalid_or_missing_style"
+}
+
+// clearSupersededPartnerEvidence 仅当 partnerField 非学校明文且非用户审订证据时，
+// 将因采样多源差异引起的伴随单位阻塞（如 *Twips）降级为 observed，由主单位（如 *Chars/*Lines）权威覆盖。
+func clearSupersededPartnerEvidence(rule *StyleRule, primaryField, partnerField string) {
+	if rule == nil || rule.PropertyEvidence == nil {
+		return
+	}
+	partnerEv, ok := rule.PropertyEvidence[partnerField]
+	if !ok {
+		return
+	}
+	if strings.HasPrefix(partnerEv.Source, "user_reviewed_requirement:") || strings.HasPrefix(partnerEv.Source, "explicit_requirement:") {
+		return
+	}
+	if !isBlockingPropertyEvidence(partnerEv) {
+		return
+	}
+	rv := reflect.ValueOf(rule).Elem()
+	f := rv.FieldByName(partnerField)
+	if f.IsValid() && f.CanSet() && f.Kind() == reflect.String {
+		f.SetString("")
+	}
+	rule.PropertyEvidence[partnerField] = PropertyEvidence{
+		State:  "observed",
+		Source: "superseded_by_" + primaryField,
+	}
+}
+
+// clearContradictoryPartnerIndent 当高优主单位明确为 "0"（例如批注要求顶格 FirstLineChars="0"）
+// 而伴随 Twips 单位带有非权威的非零值（如采样残留 480）时，清零伴随单位并记为 superseded_by_<primaryField>。
+func clearContradictoryPartnerIndent(rule *StyleRule, primaryField, partnerField string) {
+	if rule == nil || rule.PropertyEvidence == nil {
+		return
+	}
+	partnerEv := rule.PropertyEvidence[partnerField]
+	if IsAuthoritativeRequirement(partnerEv) {
+		return
+	}
+	rv := reflect.ValueOf(rule).Elem()
+	f := rv.FieldByName(partnerField)
+	if !f.IsValid() || !f.CanSet() || f.Kind() != reflect.String {
+		return
+	}
+	cur := strings.TrimSpace(f.String())
+	if cur == "" || cur == "0" {
+		return
+	}
+	f.SetString("")
+	rule.PropertyEvidence[partnerField] = PropertyEvidence{
+		State:  "observed",
+		Source: "superseded_by_" + primaryField,
+	}
+}
+
+func refreshReviewRequiredFromEvidence(rule *StyleRule) {
+	if rule == nil || len(rule.PropertyEvidence) == 0 {
+		return
+	}
+	_, blocked := ExecutableStyle(*rule)
+	rule.ReviewRequired = len(blocked) > 0
 }
 
 func collectAllClusterRoles(existing map[string]StyleRule, sampled map[string][]StyleRule) []string {
@@ -950,6 +1166,10 @@ func mergeMajorityConsensusIntoRole(rule *StyleRule, samples []StyleRule) {
 	for _, name := range combinationFields {
 		curEv := rule.PropertyEvidence[name]
 		curVal := v.FieldByName(name).String()
+		// 已被高优主单位替代的伴随单位绝不被低优实例投票回写
+		if strings.HasPrefix(curEv.Source, "superseded_by_") {
+			continue
+		}
 		// 优先级 1 & 2（用户已确认、明文要求、批注框要求）已确定的属性绝不被实例投票覆盖
 		if curEv.State == "resolved" && (IsAuthoritativeRequirement(curEv) || curVal != "") {
 			continue
@@ -983,13 +1203,35 @@ func mergeMajorityConsensusIntoRole(rule *StyleRule, samples []StyleRule) {
 		rule.LineRule = ""
 		delete(rule.PropertyEvidence, "LineRule")
 	}
-	if rule.FirstLineChars != "" && rule.PropertyEvidence["FirstLineTwips"].State == "conflicting_samples" {
-		rule.FirstLineTwips = ""
-		rule.PropertyEvidence["FirstLineTwips"] = PropertyEvidence{
-			State:  "observed",
-			Source: "superseded_by_FirstLineChars",
+	for _, pair := range []struct {
+		chars string
+		twips string
+	}{
+		{"FirstLineChars", "FirstLineTwips"},
+		{"LeftChars", "LeftTwips"},
+		{"RightChars", "RightTwips"},
+		{"HangingChars", "HangingTwips"},
+	} {
+		charsVal := strings.TrimSpace(v.FieldByName(pair.chars).String())
+		charsEv := rule.PropertyEvidence[pair.chars]
+		twipsEv := rule.PropertyEvidence[pair.twips]
+		twipsVal := strings.TrimSpace(v.FieldByName(pair.twips).String())
+		if charsVal != "" && charsEv.State == "resolved" && twipsEv.State == "conflicting_samples" {
+			v.FieldByName(pair.twips).SetString("")
+			rule.PropertyEvidence[pair.twips] = PropertyEvidence{
+				State:  "observed",
+				Source: "superseded_by_" + pair.chars,
+			}
+		} else if charsVal == "0" && charsEv.State == "resolved" && IsAuthoritativeRequirement(charsEv) &&
+			twipsVal != "" && twipsVal != "0" && !IsAuthoritativeRequirement(twipsEv) {
+			v.FieldByName(pair.twips).SetString("")
+			rule.PropertyEvidence[pair.twips] = PropertyEvidence{
+				State:  "observed",
+				Source: "superseded_by_" + pair.chars,
+			}
 		}
 	}
+	clearAllSupersededFontThemeEvidence(rule)
 	if rule.FontSizeHalfPt != "" && rule.ComplexSizeHalfPt == "" && rule.PropertyEvidence["ComplexSizeHalfPt"].Source == "template_samples" {
 		rule.PropertyEvidence["ComplexSizeHalfPt"] = PropertyEvidence{
 			State:  "unspecified",
@@ -1151,8 +1393,11 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 			rule.PropertyEvidence["FontHAnsi"] = PropertyEvidence{
 				Value: defaultASCII, State: "resolved", Source: "template_default_latin",
 			}
+			clearSupersededFontThemeEvidence(&rule, "FontASCII")
+			clearSupersededFontThemeEvidence(&rule, "FontHAnsi")
 			changed = true
 		}
+		clearAllSupersededFontThemeEvidence(&rule)
 		if changed {
 			profile.Styles[role] = rule
 		}
@@ -1181,29 +1426,16 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 				hasSpaceAfterNumCallout = true
 			}
 			if hasSpaceAfterNumCallout {
-				refRule.FirstLineChars = ""
-				refRule.FirstLineTwips = ""
-				refRule.LeftTwips = "420"
-				refRule.HangingChars = "200"
-				refRule.HangingTwips = "420"
-				if refRule.PropertyEvidence == nil {
-					refRule.PropertyEvidence = map[string]PropertyEvidence{}
-				}
-				delete(refRule.PropertyEvidence, "FirstLineChars")
-				refRule.PropertyEvidence["LeftTwips"] = PropertyEvidence{Value: "420", State: "resolved", Source: "callout_reference_hanging"}
-				refRule.PropertyEvidence["HangingChars"] = PropertyEvidence{Value: "200", State: "resolved", Source: "callout_reference_hanging"}
-				refRule.PropertyEvidence["HangingTwips"] = PropertyEvidence{Value: "420", State: "resolved", Source: "callout_reference_hanging"}
+				clearPropAndEvidence(&refRule, "FirstLineChars", "FirstLineTwips")
+				setResolvedProp(&refRule, "LeftTwips", "420", "callout_reference_hanging")
+				setResolvedProp(&refRule, "HangingChars", "200", "callout_reference_hanging")
+				setResolvedProp(&refRule, "HangingTwips", "420", "callout_reference_hanging")
 				profile.Styles["references"] = refRule
 			}
 		}
 		if refRule2 := profile.Styles["references"]; strings.Contains(strings.ToLower(guideAll), "外文文献用timesnewroman") && refRule2.FontASCII != "Times New Roman" {
-			refRule2.FontASCII = "Times New Roman"
-			refRule2.FontHAnsi = "Times New Roman"
-			if refRule2.PropertyEvidence == nil {
-				refRule2.PropertyEvidence = map[string]PropertyEvidence{}
-			}
-			refRule2.PropertyEvidence["FontASCII"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_foreign_reference_font"}
-			refRule2.PropertyEvidence["FontHAnsi"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_foreign_reference_font"}
+			setResolvedProp(&refRule2, "FontASCII", "Times New Roman", "guide_foreign_reference_font")
+			setResolvedProp(&refRule2, "FontHAnsi", "Times New Roman", "guide_foreign_reference_font")
 			profile.Styles["references"] = refRule2
 		}
 	}
@@ -1223,12 +1455,9 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 				sr.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "guide_nonbold_prose_guard"}
 			}
 			if rKey == "body" && !strings.Contains(guideAll, "正文段前") && (sr.BeforeLines != "" || sr.AfterLines != "" || sr.BeforeTwips != "" || sr.AfterTwips != "") {
-				sr.BeforeLines, sr.AfterLines = "", ""
-				sr.BeforeTwips, sr.AfterTwips = "0", "0"
-				delete(sr.PropertyEvidence, "BeforeLines")
-				delete(sr.PropertyEvidence, "AfterLines")
-				sr.PropertyEvidence["BeforeTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_nonbold_prose_guard"}
-				sr.PropertyEvidence["AfterTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_nonbold_prose_guard"}
+				clearPropAndEvidence(&sr, "BeforeLines", "AfterLines")
+				setResolvedProp(&sr, "BeforeTwips", "0", "guide_nonbold_prose_guard")
+				setResolvedProp(&sr, "AfterTwips", "0", "guide_nonbold_prose_guard")
 			}
 			profile.Styles[rKey] = sr
 		}
@@ -1238,13 +1467,11 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 					absCN.PropertyEvidence = map[string]PropertyEvidence{}
 				}
 				if !isUserOrExplicitEvidence(absCN.PropertyEvidence["FontEastAsia"]) {
-					absCN.FontEastAsia = "宋体"
-					absCN.PropertyEvidence["FontEastAsia"] = PropertyEvidence{Value: "宋体", State: "resolved", Source: "guide_abstract_body_rule"}
+					setResolvedProp(&absCN, "FontEastAsia", "宋体", "guide_abstract_body_rule")
 				}
 				if !isUserOrExplicitEvidence(absCN.PropertyEvidence["FontSizeHalfPt"]) {
-					absCN.FontSizeHalfPt = "24"
-					absCN.ComplexSizeHalfPt = "24"
-					absCN.PropertyEvidence["FontSizeHalfPt"] = PropertyEvidence{Value: "24", State: "resolved", Source: "guide_abstract_body_rule"}
+					setResolvedProp(&absCN, "FontSizeHalfPt", "24", "guide_abstract_body_rule")
+					setResolvedProp(&absCN, "ComplexSizeHalfPt", "24", "guide_abstract_body_rule")
 				}
 				if !strings.HasPrefix(absCN.PropertyEvidence["Bold"].Source, "user_reviewed_requirement:") {
 					absCN.Bold, absCN.BoldSet, absCN.BoldEvidence = false, true, "guide_abstract_body_rule"
@@ -1260,14 +1487,12 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 					ae.PropertyEvidence = map[string]PropertyEvidence{}
 				}
 				if ae.FontASCII == "" || strings.EqualFold(ae.FontASCII, "宋体") {
-					ae.FontASCII, ae.FontHAnsi = "Times New Roman", "Times New Roman"
-					ae.PropertyEvidence["FontASCII"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_abstract_en_body_rule"}
-					ae.PropertyEvidence["FontHAnsi"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_abstract_en_body_rule"}
+					setResolvedProp(&ae, "FontASCII", "Times New Roman", "guide_abstract_en_body_rule")
+					setResolvedProp(&ae, "FontHAnsi", "Times New Roman", "guide_abstract_en_body_rule")
 				}
 				if ae.FontSizeHalfPt == "" {
-					ae.FontSizeHalfPt = "24"
-					ae.ComplexSizeHalfPt = "24"
-					ae.PropertyEvidence["FontSizeHalfPt"] = PropertyEvidence{Value: "24", State: "resolved", Source: "guide_abstract_en_body_rule"}
+					setResolvedProp(&ae, "FontSizeHalfPt", "24", "guide_abstract_en_body_rule")
+					setResolvedProp(&ae, "ComplexSizeHalfPt", "24", "guide_abstract_en_body_rule")
 				}
 				if !strings.HasPrefix(ae.PropertyEvidence["Bold"].Source, "user_reviewed_requirement:") {
 					ae.Bold, ae.BoldSet, ae.BoldEvidence = false, true, "guide_abstract_en_body_rule"
@@ -1277,7 +1502,14 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 			}
 		}
 		if kw, ok := profile.Styles["keywords_cn"]; ok && strings.Contains(guideAll, "“关键词：”用黑体小三号加粗") {
-			kw.FontEastAsia, kw.FontSizeHalfPt, kw.Bold, kw.BoldSet = "黑体", "30", true, true
+			if kw.PropertyEvidence == nil {
+				kw.PropertyEvidence = map[string]PropertyEvidence{}
+			}
+			setResolvedProp(&kw, "FontEastAsia", "黑体", "guide_keywords_cn_rule")
+			setResolvedProp(&kw, "FontSizeHalfPt", "30", "guide_keywords_cn_rule")
+			setResolvedProp(&kw, "ComplexSizeHalfPt", "30", "guide_keywords_cn_rule")
+			kw.Bold, kw.BoldSet, kw.BoldEvidence = true, true, "guide_keywords_cn_rule"
+			kw.PropertyEvidence["Bold"] = PropertyEvidence{Value: "true", State: "resolved", Source: "guide_keywords_cn_rule"}
 			profile.Styles["keywords_cn"] = kw
 		}
 		if strings.Contains(guideAll, "致谢内容") && strings.Contains(guideAll, "五号") {
@@ -1288,48 +1520,34 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 			if ack.PropertyEvidence == nil {
 				ack.PropertyEvidence = map[string]PropertyEvidence{}
 			}
-			ack.BeforeTwips, ack.BeforeLines = "0", ""
-			ack.AfterTwips, ack.AfterLines = "0", ""
-			delete(ack.PropertyEvidence, "BeforeLines")
-			delete(ack.PropertyEvidence, "AfterLines")
-			ack.PropertyEvidence["BeforeTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_acknowledgements_rule"}
-			ack.PropertyEvidence["AfterTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_acknowledgements_rule"}
+			clearPropAndEvidence(&ack, "BeforeLines", "AfterLines")
+			setResolvedProp(&ack, "BeforeTwips", "0", "guide_acknowledgements_rule")
+			setResolvedProp(&ack, "AfterTwips", "0", "guide_acknowledgements_rule")
 			if !isUserOrExplicitEvidence(ack.PropertyEvidence["FontEastAsia"]) {
-				ack.FontEastAsia = "宋体"
-				ack.PropertyEvidence["FontEastAsia"] = PropertyEvidence{Value: "宋体", State: "resolved", Source: "guide_acknowledgements_rule"}
+				setResolvedProp(&ack, "FontEastAsia", "宋体", "guide_acknowledgements_rule")
 			}
 			if !isUserOrExplicitEvidence(ack.PropertyEvidence["FontASCII"]) {
-				ack.FontASCII = "Times New Roman"
-				ack.FontHAnsi = "Times New Roman"
-				ack.FontCS = "Times New Roman"
-				ack.PropertyEvidence["FontASCII"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_acknowledgements_rule"}
-				ack.PropertyEvidence["FontHAnsi"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_acknowledgements_rule"}
+				setResolvedProp(&ack, "FontASCII", "Times New Roman", "guide_acknowledgements_rule")
+				setResolvedProp(&ack, "FontHAnsi", "Times New Roman", "guide_acknowledgements_rule")
+				setResolvedProp(&ack, "FontCS", "Times New Roman", "guide_acknowledgements_rule")
 			}
 			if !isUserOrExplicitEvidence(ack.PropertyEvidence["FontSizeHalfPt"]) {
-				ack.FontSizeHalfPt = "21"
-				ack.ComplexSizeHalfPt = "21"
-				ack.PropertyEvidence["FontSizeHalfPt"] = PropertyEvidence{Value: "21", State: "resolved", Source: "guide_acknowledgements_rule"}
-				ack.PropertyEvidence["ComplexSizeHalfPt"] = PropertyEvidence{Value: "21", State: "resolved", Source: "guide_acknowledgements_rule"}
+				setResolvedProp(&ack, "FontSizeHalfPt", "21", "guide_acknowledgements_rule")
+				setResolvedProp(&ack, "ComplexSizeHalfPt", "21", "guide_acknowledgements_rule")
 			}
-			ack.FirstLineChars = "200"
-			ack.FirstLineTwips = "420"
-			ack.PropertyEvidence["FirstLineChars"] = PropertyEvidence{Value: "200", State: "resolved", Source: "guide_acknowledgements_rule"}
-			ack.PropertyEvidence["FirstLineTwips"] = PropertyEvidence{Value: "420", State: "resolved", Source: "guide_acknowledgements_rule"}
+			setResolvedProp(&ack, "FirstLineChars", "200", "guide_acknowledgements_rule")
+			setResolvedProp(&ack, "FirstLineTwips", "420", "guide_acknowledgements_rule")
 			if !isUserOrExplicitEvidence(ack.PropertyEvidence["Line"]) {
-				ack.Line = "360"
-				ack.LineRule = "auto"
-				ack.PropertyEvidence["Line"] = PropertyEvidence{Value: "360", State: "resolved", Source: "guide_acknowledgements_rule"}
-				ack.PropertyEvidence["LineRule"] = PropertyEvidence{Value: "auto", State: "resolved", Source: "guide_acknowledgements_rule"}
+				setResolvedProp(&ack, "Line", "360", "guide_acknowledgements_rule")
+				setResolvedProp(&ack, "LineRule", "auto", "guide_acknowledgements_rule")
 			}
 			if !isUserOrExplicitEvidence(ack.PropertyEvidence["Alignment"]) {
-				ack.Alignment = "both"
-				ack.PropertyEvidence["Alignment"] = PropertyEvidence{Value: "both", State: "resolved", Source: "guide_acknowledgements_rule"}
+				setResolvedProp(&ack, "Alignment", "both", "guide_acknowledgements_rule")
 			}
 			if !strings.HasPrefix(ack.PropertyEvidence["Bold"].Source, "user_reviewed_requirement:") {
 				ack.Bold, ack.BoldSet, ack.BoldEvidence = false, true, "guide_acknowledgements_rule"
 				ack.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "guide_acknowledgements_rule"}
 			}
-			ack.ReviewRequired = false
 			if ack.Confidence < 0.90 {
 				ack.Confidence = 0.95
 			}
@@ -1346,25 +1564,20 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 			if rt.PropertyEvidence == nil {
 				rt.PropertyEvidence = map[string]PropertyEvidence{}
 			}
-			rt.FontEastAsia = "黑体"
-			rt.FontASCII = "黑体"
-			rt.FontHAnsi = "黑体"
-			rt.FontSizeHalfPt = "30"
-			rt.ComplexSizeHalfPt = "30"
+			clearPropAndEvidence(&rt, "BeforeLines")
+			setResolvedProp(&rt, "FontEastAsia", "黑体", "guide_references_title_rule")
+			setResolvedProp(&rt, "FontASCII", "黑体", "guide_references_title_rule")
+			setResolvedProp(&rt, "FontHAnsi", "黑体", "guide_references_title_rule")
+			setResolvedProp(&rt, "FontSizeHalfPt", "30", "guide_references_title_rule")
+			setResolvedProp(&rt, "ComplexSizeHalfPt", "30", "guide_references_title_rule")
 			rt.Bold, rt.BoldSet, rt.BoldEvidence = true, true, "guide_references_title_rule"
-			rt.Alignment = "center"
-			rt.BeforeTwips, rt.BeforeLines = "0", ""
-			rt.AfterTwips, rt.AfterLines = "624", "200"
-			rt.FirstLineChars, rt.FirstLineTwips = "0", "0"
-			delete(rt.PropertyEvidence, "BeforeLines")
-			rt.PropertyEvidence["BeforeTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_references_title_rule"}
-			rt.PropertyEvidence["AfterTwips"] = PropertyEvidence{Value: "624", State: "resolved", Source: "guide_references_title_rule"}
-			rt.PropertyEvidence["AfterLines"] = PropertyEvidence{Value: "200", State: "resolved", Source: "guide_references_title_rule"}
-			rt.PropertyEvidence["FontEastAsia"] = PropertyEvidence{Value: "黑体", State: "resolved", Source: "guide_references_title_rule"}
-			rt.PropertyEvidence["FontSizeHalfPt"] = PropertyEvidence{Value: "30", State: "resolved", Source: "guide_references_title_rule"}
 			rt.PropertyEvidence["Bold"] = PropertyEvidence{Value: "true", State: "resolved", Source: "guide_references_title_rule"}
-			rt.PropertyEvidence["Alignment"] = PropertyEvidence{Value: "center", State: "resolved", Source: "guide_references_title_rule"}
-			rt.ReviewRequired = false
+			setResolvedProp(&rt, "Alignment", "center", "guide_references_title_rule")
+			setResolvedProp(&rt, "BeforeTwips", "0", "guide_references_title_rule")
+			setResolvedProp(&rt, "AfterTwips", "624", "guide_references_title_rule")
+			setResolvedProp(&rt, "AfterLines", "200", "guide_references_title_rule")
+			setResolvedProp(&rt, "FirstLineChars", "0", "guide_references_title_rule")
+			setResolvedProp(&rt, "FirstLineTwips", "0", "guide_references_title_rule")
 			profile.Styles["references_title"] = rt
 		}
 		if (strings.Contains(guideAll, "文献顶格") || strings.Contains(guideAll, "参考文献顶格")) && strings.Contains(guideAll, "五号") {
@@ -1375,30 +1588,19 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 			if rf.PropertyEvidence == nil {
 				rf.PropertyEvidence = map[string]PropertyEvidence{}
 			}
-			rf.FontEastAsia = "宋体"
-			rf.FontASCII = "Times New Roman"
-			rf.FontHAnsi = "Times New Roman"
-			rf.FontCS = "Times New Roman"
-			rf.FontSizeHalfPt = "21"
-			rf.ComplexSizeHalfPt = "21"
+			clearPropAndEvidence(&rf, "BeforeLines", "AfterLines")
+			setResolvedProp(&rf, "BeforeTwips", "0", "guide_references_rule")
+			setResolvedProp(&rf, "AfterTwips", "0", "guide_references_rule")
+			setResolvedProp(&rf, "FontEastAsia", "宋体", "guide_references_rule")
+			setResolvedProp(&rf, "FontASCII", "Times New Roman", "guide_references_rule")
+			setResolvedProp(&rf, "FontHAnsi", "Times New Roman", "guide_references_rule")
+			setResolvedProp(&rf, "FontCS", "Times New Roman", "guide_references_rule")
+			setResolvedProp(&rf, "FontSizeHalfPt", "21", "guide_references_rule")
+			setResolvedProp(&rf, "ComplexSizeHalfPt", "21", "guide_references_rule")
+			setResolvedProp(&rf, "Line", "360", "guide_references_rule")
+			setResolvedProp(&rf, "LineRule", "auto", "guide_references_rule")
 			rf.Bold, rf.BoldSet, rf.BoldEvidence = false, true, "guide_references_rule"
-			rf.Line = "360"
-			rf.LineRule = "auto"
-			rf.BeforeTwips, rf.BeforeLines = "0", ""
-			rf.AfterTwips, rf.AfterLines = "0", ""
-			delete(rf.PropertyEvidence, "BeforeLines")
-			delete(rf.PropertyEvidence, "AfterLines")
-			rf.PropertyEvidence["BeforeTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_references_rule"}
-			rf.PropertyEvidence["AfterTwips"] = PropertyEvidence{Value: "0", State: "resolved", Source: "guide_references_rule"}
-			rf.PropertyEvidence["FontEastAsia"] = PropertyEvidence{Value: "宋体", State: "resolved", Source: "guide_references_rule"}
-			rf.PropertyEvidence["FontASCII"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_references_rule"}
-			rf.PropertyEvidence["FontHAnsi"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_references_rule"}
-			rf.PropertyEvidence["FontSizeHalfPt"] = PropertyEvidence{Value: "21", State: "resolved", Source: "guide_references_rule"}
-			rf.PropertyEvidence["ComplexSizeHalfPt"] = PropertyEvidence{Value: "21", State: "resolved", Source: "guide_references_rule"}
-			rf.PropertyEvidence["Line"] = PropertyEvidence{Value: "360", State: "resolved", Source: "guide_references_rule"}
-			rf.PropertyEvidence["LineRule"] = PropertyEvidence{Value: "auto", State: "resolved", Source: "guide_references_rule"}
 			rf.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "guide_references_rule"}
-			rf.ReviewRequired = false
 			profile.Styles["references"] = rf
 		}
 		if strings.Contains(guideAll, "表头及内容均使用宋体") || (strings.Contains(guideAll, "表格") && strings.Contains(guideAll, "五号")) {
@@ -1409,29 +1611,22 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 			if tb.PropertyEvidence == nil {
 				tb.PropertyEvidence = map[string]PropertyEvidence{}
 			}
-			tb.FontEastAsia = "宋体"
-			tb.FontASCII = "Times New Roman"
-			tb.FontHAnsi = "Times New Roman"
-			tb.FontCS = "Times New Roman"
-			tb.FontSizeHalfPt = "21"
-			tb.ComplexSizeHalfPt = "21"
+			clearPropAndEvidence(&tb, "BeforeLines", "AfterLines")
+			setResolvedProp(&tb, "FontEastAsia", "宋体", "guide_table_body_rule")
+			setResolvedProp(&tb, "FontASCII", "Times New Roman", "guide_table_body_rule")
+			setResolvedProp(&tb, "FontHAnsi", "Times New Roman", "guide_table_body_rule")
+			setResolvedProp(&tb, "FontCS", "Times New Roman", "guide_table_body_rule")
+			setResolvedProp(&tb, "FontSizeHalfPt", "21", "guide_table_body_rule")
+			setResolvedProp(&tb, "ComplexSizeHalfPt", "21", "guide_table_body_rule")
 			tb.Bold, tb.BoldSet, tb.BoldEvidence = false, true, "guide_table_body_rule"
-			tb.Alignment = "center"
-			tb.Line = "240"
-			tb.LineRule = "auto"
-			tb.BeforeTwips, tb.AfterTwips = "0", "0"
-			tb.BeforeLines, tb.AfterLines = "", ""
-			tb.FirstLineChars, tb.FirstLineTwips = "0", "0"
-			tb.PropertyEvidence["FontEastAsia"] = PropertyEvidence{Value: "宋体", State: "resolved", Source: "guide_table_body_rule"}
-			tb.PropertyEvidence["FontASCII"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_table_body_rule"}
-			tb.PropertyEvidence["FontHAnsi"] = PropertyEvidence{Value: "Times New Roman", State: "resolved", Source: "guide_table_body_rule"}
-			tb.PropertyEvidence["FontSizeHalfPt"] = PropertyEvidence{Value: "21", State: "resolved", Source: "guide_table_body_rule"}
-			tb.PropertyEvidence["ComplexSizeHalfPt"] = PropertyEvidence{Value: "21", State: "resolved", Source: "guide_table_body_rule"}
 			tb.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "guide_table_body_rule"}
-			tb.PropertyEvidence["Alignment"] = PropertyEvidence{Value: "center", State: "resolved", Source: "guide_table_body_rule"}
-			tb.PropertyEvidence["Line"] = PropertyEvidence{Value: "240", State: "resolved", Source: "guide_table_body_rule"}
-			tb.PropertyEvidence["LineRule"] = PropertyEvidence{Value: "auto", State: "resolved", Source: "guide_table_body_rule"}
-			tb.ReviewRequired = false
+			setResolvedProp(&tb, "Alignment", "center", "guide_table_body_rule")
+			setResolvedProp(&tb, "Line", "240", "guide_table_body_rule")
+			setResolvedProp(&tb, "LineRule", "auto", "guide_table_body_rule")
+			setResolvedProp(&tb, "BeforeTwips", "0", "guide_table_body_rule")
+			setResolvedProp(&tb, "AfterTwips", "0", "guide_table_body_rule")
+			setResolvedProp(&tb, "FirstLineChars", "0", "guide_table_body_rule")
+			setResolvedProp(&tb, "FirstLineTwips", "0", "guide_table_body_rule")
 			profile.Styles["table_body"] = tb
 			if th, hasTH := profile.Styles["table_header"]; hasTH {
 				if th.Label == "" {
@@ -1441,21 +1636,22 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 					th.PropertyEvidence = map[string]PropertyEvidence{}
 				}
 				// 表头首行继承表体宋体/Times New Roman/五号等明文规范，但严格保留范例表头行自己采样出的 Bold/BoldSet 特征
-				th.FontEastAsia = tb.FontEastAsia
-				th.FontASCII = tb.FontASCII
-				th.FontHAnsi = tb.FontHAnsi
-				th.FontCS = tb.FontCS
-				th.FontSizeHalfPt = tb.FontSizeHalfPt
-				th.ComplexSizeHalfPt = tb.ComplexSizeHalfPt
+				clearPropAndEvidence(&th, "BeforeLines", "AfterLines")
+				setResolvedProp(&th, "FontEastAsia", tb.FontEastAsia, "guide_table_header_rule")
+				setResolvedProp(&th, "FontASCII", tb.FontASCII, "guide_table_header_rule")
+				setResolvedProp(&th, "FontHAnsi", tb.FontHAnsi, "guide_table_header_rule")
+				setResolvedProp(&th, "FontCS", tb.FontCS, "guide_table_header_rule")
+				setResolvedProp(&th, "FontSizeHalfPt", tb.FontSizeHalfPt, "guide_table_header_rule")
+				setResolvedProp(&th, "ComplexSizeHalfPt", tb.ComplexSizeHalfPt, "guide_table_header_rule")
 				if th.Alignment == "" {
-					th.Alignment = tb.Alignment
+					setResolvedProp(&th, "Alignment", tb.Alignment, "guide_table_header_rule")
 				}
-				th.Line = tb.Line
-				th.LineRule = tb.LineRule
-				th.BeforeTwips, th.AfterTwips = "0", "0"
-				th.BeforeLines, th.AfterLines = "", ""
-				th.FirstLineChars, th.FirstLineTwips = "0", "0"
-				th.ReviewRequired = false
+				setResolvedProp(&th, "Line", tb.Line, "guide_table_header_rule")
+				setResolvedProp(&th, "LineRule", tb.LineRule, "guide_table_header_rule")
+				setResolvedProp(&th, "BeforeTwips", "0", "guide_table_header_rule")
+				setResolvedProp(&th, "AfterTwips", "0", "guide_table_header_rule")
+				setResolvedProp(&th, "FirstLineChars", "0", "guide_table_header_rule")
+				setResolvedProp(&th, "FirstLineTwips", "0", "guide_table_header_rule")
 				profile.Styles["table_header"] = th
 			}
 		}
@@ -1467,34 +1663,56 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 			if tc.PropertyEvidence == nil {
 				tc.PropertyEvidence = map[string]PropertyEvidence{}
 			}
-			tc.FontEastAsia = "宋体"
-			tc.FontASCII = "Times New Roman"
-			tc.FontHAnsi = "Times New Roman"
-			tc.FontCS = "Times New Roman"
-			tc.FontSizeHalfPt = "21"
-			tc.ComplexSizeHalfPt = "21"
+			clearPropAndEvidence(&tc, "BeforeTwips", "AfterLines")
+			setResolvedProp(&tc, "FontEastAsia", "宋体", "guide_table_caption_rule")
+			setResolvedProp(&tc, "FontASCII", "Times New Roman", "guide_table_caption_rule")
+			setResolvedProp(&tc, "FontHAnsi", "Times New Roman", "guide_table_caption_rule")
+			setResolvedProp(&tc, "FontCS", "Times New Roman", "guide_table_caption_rule")
+			setResolvedProp(&tc, "FontSizeHalfPt", "21", "guide_table_caption_rule")
+			setResolvedProp(&tc, "ComplexSizeHalfPt", "21", "guide_table_caption_rule")
 			tc.Bold, tc.BoldSet, tc.BoldEvidence = false, true, "guide_table_caption_rule"
-			tc.Alignment = "center"
-			tc.BeforeLines = "100"
-			tc.AfterTwips, tc.AfterLines = "0", ""
-			tc.FirstLineChars, tc.FirstLineTwips = "0", "0"
-			tc.ReviewRequired = false
+			tc.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "guide_table_caption_rule"}
+			setResolvedProp(&tc, "Alignment", "center", "guide_table_caption_rule")
+			setResolvedProp(&tc, "BeforeLines", "100", "guide_table_caption_rule")
+			setResolvedProp(&tc, "AfterTwips", "0", "guide_table_caption_rule")
+			setResolvedProp(&tc, "FirstLineChars", "0", "guide_table_caption_rule")
+			setResolvedProp(&tc, "FirstLineTwips", "0", "guide_table_caption_rule")
 			profile.Styles["table_caption"] = tc
 		}
 	}
 	if strings.Contains(guideAll, "不设置段前段后空行") {
+		const spacingIndentSrc = "guide_heading_spacing_and_indent_rule"
 		for _, hKey := range []string{"heading_2", "heading_3", "heading_4"} {
 			if hr, ok := profile.Styles[hKey]; ok {
-				hr.BeforeLines, hr.AfterLines = "", ""
-				hr.BeforeTwips, hr.AfterTwips = "0", "0"
+				if hr.PropertyEvidence == nil {
+					hr.PropertyEvidence = map[string]PropertyEvidence{}
+				}
+				if !isUserOrExplicitEvidence(hr.PropertyEvidence["BeforeLines"]) && !isUserOrExplicitEvidence(hr.PropertyEvidence["BeforeTwips"]) {
+					clearPropAndEvidence(&hr, "BeforeLines")
+					setResolvedProp(&hr, "BeforeTwips", "0", spacingIndentSrc)
+				}
+				if !isUserOrExplicitEvidence(hr.PropertyEvidence["AfterLines"]) && !isUserOrExplicitEvidence(hr.PropertyEvidence["AfterTwips"]) {
+					clearPropAndEvidence(&hr, "AfterLines")
+					setResolvedProp(&hr, "AfterTwips", "0", spacingIndentSrc)
+				}
 				if hKey == "heading_2" || hKey == "heading_3" {
 					if strings.Contains(guideAll, "二级标题：顶格") && hKey == "heading_2" {
-						hr.Alignment = "left"
-						hr.FirstLineChars, hr.LeftChars = "0", ""
+						if !isUserOrExplicitEvidence(hr.PropertyEvidence["Alignment"]) {
+							setResolvedProp(&hr, "Alignment", "left", spacingIndentSrc)
+						}
+						if !isUserOrExplicitEvidence(hr.PropertyEvidence["FirstLineChars"]) && !isUserOrExplicitEvidence(hr.PropertyEvidence["LeftChars"]) {
+							clearPropAndEvidence(&hr, "LeftChars", "LeftTwips", "FirstLineTwips")
+							setResolvedProp(&hr, "FirstLineChars", "0", spacingIndentSrc)
+						}
 					}
 					if strings.Contains(guideAll, "三级标题：顶格") && hKey == "heading_3" {
-						hr.Alignment = "left"
-						hr.FirstLineChars, hr.LeftChars = "0", ""
+						if !isUserOrExplicitEvidence(hr.PropertyEvidence["Alignment"]) {
+							setResolvedProp(&hr, "Alignment", "left", spacingIndentSrc)
+						}
+						if !isUserOrExplicitEvidence(hr.PropertyEvidence["FirstLineChars"]) && !isUserOrExplicitEvidence(hr.PropertyEvidence["LeftChars"]) {
+							clearPropAndEvidence(&hr, "LeftChars", "LeftTwips", "FirstLineTwips")
+							setResolvedProp(&hr, "FirstLineChars", "0", spacingIndentSrc)
+						}
 					}
 				}
 				profile.Styles[hKey] = hr
@@ -1512,27 +1730,24 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 				}
 				cnBody := kwCN
 				cnBody.Label = "keywords_cn_body"
-				if bodyBase.FontEastAsia != "" {
-					cnBody.FontEastAsia = bodyBase.FontEastAsia
-				} else {
-					cnBody.FontEastAsia = "宋体"
-				}
-				if bodyBase.FontASCII != "" {
-					cnBody.FontASCII = bodyBase.FontASCII
-					cnBody.FontHAnsi = bodyBase.FontASCII
-				}
-				cnBody.Bold, cnBody.BoldSet = false, true
-				cnBody.BoldEvidence = "derived_from_keyword_body"
-				cnBody.Alignment = "left"
-				cnBody.FirstLineChars = "0"
-				cnBody.FirstLineTwips = ""
 				if cnBody.PropertyEvidence == nil {
 					cnBody.PropertyEvidence = map[string]PropertyEvidence{}
 				}
-				cnBody.PropertyEvidence["FontEastAsia"] = PropertyEvidence{Value: cnBody.FontEastAsia, State: "resolved", Source: "derived_keyword_body"}
+				eastAsia := "宋体"
+				if bodyBase.FontEastAsia != "" {
+					eastAsia = bodyBase.FontEastAsia
+				}
+				setResolvedProp(&cnBody, "FontEastAsia", eastAsia, "derived_keyword_body")
+				if bodyBase.FontASCII != "" {
+					setResolvedProp(&cnBody, "FontASCII", bodyBase.FontASCII, "derived_keyword_body")
+					setResolvedProp(&cnBody, "FontHAnsi", bodyBase.FontASCII, "derived_keyword_body")
+				}
+				cnBody.Bold, cnBody.BoldSet = false, true
+				cnBody.BoldEvidence = "derived_from_keyword_body"
 				cnBody.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "derived_keyword_body"}
-				cnBody.PropertyEvidence["Alignment"] = PropertyEvidence{Value: "left", State: "resolved", Source: "derived_keyword_body"}
-				cnBody.PropertyEvidence["FirstLineChars"] = PropertyEvidence{Value: "0", State: "resolved", Source: "derived_keyword_body"}
+				setResolvedProp(&cnBody, "Alignment", "left", "derived_keyword_body")
+				clearPropAndEvidence(&cnBody, "FirstLineTwips")
+				setResolvedProp(&cnBody, "FirstLineChars", "0", "derived_keyword_body")
 				profile.Styles["keywords_cn_body"] = cnBody
 			}
 		}
@@ -1544,25 +1759,21 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 				}
 				enBody := kwEN
 				enBody.Label = "keywords_en_body"
-				if bodyBase.FontASCII != "" {
-					enBody.FontASCII = bodyBase.FontASCII
-					enBody.FontHAnsi = bodyBase.FontASCII
-				} else {
-					enBody.FontASCII = "Times New Roman"
-					enBody.FontHAnsi = "Times New Roman"
-				}
-				enBody.Bold, enBody.BoldSet = false, true
-				enBody.BoldEvidence = "derived_from_keyword_body"
-				enBody.Alignment = "left"
-				enBody.FirstLineChars = "0"
-				enBody.FirstLineTwips = ""
 				if enBody.PropertyEvidence == nil {
 					enBody.PropertyEvidence = map[string]PropertyEvidence{}
 				}
-				enBody.PropertyEvidence["FontASCII"] = PropertyEvidence{Value: enBody.FontASCII, State: "resolved", Source: "derived_keyword_body"}
+				asciiFont := "Times New Roman"
+				if bodyBase.FontASCII != "" {
+					asciiFont = bodyBase.FontASCII
+				}
+				setResolvedProp(&enBody, "FontASCII", asciiFont, "derived_keyword_body")
+				setResolvedProp(&enBody, "FontHAnsi", asciiFont, "derived_keyword_body")
+				enBody.Bold, enBody.BoldSet = false, true
+				enBody.BoldEvidence = "derived_from_keyword_body"
 				enBody.PropertyEvidence["Bold"] = PropertyEvidence{Value: "false", State: "resolved", Source: "derived_keyword_body"}
-				enBody.PropertyEvidence["Alignment"] = PropertyEvidence{Value: "left", State: "resolved", Source: "derived_keyword_body"}
-				enBody.PropertyEvidence["FirstLineChars"] = PropertyEvidence{Value: "0", State: "resolved", Source: "derived_keyword_body"}
+				setResolvedProp(&enBody, "Alignment", "left", "derived_keyword_body")
+				clearPropAndEvidence(&enBody, "FirstLineTwips")
+				setResolvedProp(&enBody, "FirstLineChars", "0", "derived_keyword_body")
 				profile.Styles["keywords_en_body"] = enBody
 			}
 		}
@@ -1605,10 +1816,12 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 				r.PropertyEvidence = map[string]PropertyEvidence{}
 			}
 			r.PropertyEvidence["LeftChars"] = PropertyEvidence{Value: item.val, State: "resolved", Source: "toc_stepped_indent"}
+			clearSupersededPartnerEvidence(&r, "LeftChars", "LeftTwips")
 			delete(r.PropertyEvidence, "RightChars")
 			delete(r.PropertyEvidence, "RightTwips")
 			delete(r.PropertyEvidence, "FirstLineChars")
 			delete(r.PropertyEvidence, "FirstLineTwips")
+			refreshReviewRequiredFromEvidence(&r)
 			profile.Styles[item.key] = r
 		}
 	}
@@ -1617,14 +1830,69 @@ func finalizeClusterRoleRefinements(profile *Profile, styleSet styleDefinitionSe
 		if !ok {
 			continue
 		}
-		if r.Alignment == "distribute" || r.Alignment == "center" {
+		alignEv := r.PropertyEvidence["Alignment"]
+		isManualDistributedLeader := r.Alignment == "" &&
+			alignEv.State == "unresolved" &&
+			alignEv.Value == "distribute" &&
+			strings.HasPrefix(alignEv.Source, "manual_toc_representation:")
+		if r.Alignment == "distribute" || r.Alignment == "center" || isManualDistributedLeader {
 			r.Alignment = "both"
+			r.PropertyEvidence = maps.Clone(r.PropertyEvidence)
 			if r.PropertyEvidence == nil {
 				r.PropertyEvidence = map[string]PropertyEvidence{}
 			}
 			r.PropertyEvidence["Alignment"] = PropertyEvidence{Value: "both", State: "resolved", Source: "native_toc_tab_alignment"}
 			profile.Styles[tocKey] = r
 		}
+	}
+	reconcileClusterReviewFlags(profile.Styles)
+}
+
+func setResolvedProp(rule *StyleRule, fieldName, val, source string) {
+	if rule == nil {
+		return
+	}
+	if rule.PropertyEvidence == nil {
+		rule.PropertyEvidence = map[string]PropertyEvidence{}
+	}
+	rv := reflect.ValueOf(rule).Elem()
+	f := rv.FieldByName(fieldName)
+	if f.IsValid() && f.CanSet() && f.Kind() == reflect.String {
+		f.SetString(val)
+	}
+	rule.PropertyEvidence[fieldName] = PropertyEvidence{
+		Value:  val,
+		State:  "resolved",
+		Source: source,
+	}
+	clearSupersededFontThemeEvidence(rule, fieldName)
+}
+
+func clearPropAndEvidence(rule *StyleRule, fields ...string) {
+	if rule == nil {
+		return
+	}
+	rv := reflect.ValueOf(rule).Elem()
+	for _, fieldName := range fields {
+		f := rv.FieldByName(fieldName)
+		if f.IsValid() && f.CanSet() && f.Kind() == reflect.String {
+			f.SetString("")
+		}
+		if rule.PropertyEvidence != nil {
+			delete(rule.PropertyEvidence, fieldName)
+		}
+	}
+}
+
+// reconcileClusterReviewFlags 清理已由具体字体覆盖的 Theme 幽灵阻塞，
+// 并在规则具备 PropertyEvidence 时严格依据 ExecutableStyle 刷新 ReviewRequired，
+// 消除字段已全部确定但 ReviewRequired 仍残留 true（或遗漏刷新）的失步问题；
+// 对无 PropertyEvidence 的遗留规则，保留其既有 ReviewRequired=true 防护。
+func reconcileClusterReviewFlags(styles map[string]StyleRule) {
+	for role, rule := range styles {
+		clearAllSupersededFontThemeEvidence(&rule)
+		refreshReviewRequiredFromEvidence(&rule)
+		styles[role] = rule
 	}
 }
 
@@ -1634,7 +1902,8 @@ func detectDynamicChapterHeaderFromParts(profile *Profile, headers []templatePar
 	}
 	var nonEmpty []string
 	for _, h := range headers {
-		txt := strings.TrimSpace(extractText(h.XML))
+		cleanHdrXML, _ := StripInstructionCalloutsFromXML(h.XML)
+		txt := strings.TrimSpace(extractText(cleanHdrXML))
 		if txt != "" {
 			nonEmpty = append(nonEmpty, txt)
 		}
@@ -1700,10 +1969,12 @@ func syncHeading1AndBodyStart(styles map[string]StyleRule) {
 	if hasH1 && !hasBS {
 		cp := h1
 		cp.Label = "body_start"
+		cp.PropertyEvidence = maps.Clone(cp.PropertyEvidence)
 		styles["body_start"] = cp
 	} else if hasBS && !hasH1 {
 		cp := bs
 		cp.Label = "heading_1"
+		cp.PropertyEvidence = maps.Clone(cp.PropertyEvidence)
 		styles["heading_1"] = cp
 	}
 	absCN, hasAbsCN := styles["abstract_cn"]
@@ -1711,10 +1982,12 @@ func syncHeading1AndBodyStart(styles map[string]StyleRule) {
 	if hasAbsCN && !hasAbsTitle {
 		cp := absCN
 		cp.Label = "abstract_title"
+		cp.PropertyEvidence = maps.Clone(cp.PropertyEvidence)
 		styles["abstract_title"] = cp
 	} else if hasAbsTitle && !hasAbsCN {
 		cp := absTitle
 		cp.Label = "abstract_cn"
+		cp.PropertyEvidence = maps.Clone(cp.PropertyEvidence)
 		styles["abstract_cn"] = cp
 	}
 }

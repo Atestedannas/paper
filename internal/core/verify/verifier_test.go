@@ -1071,6 +1071,119 @@ func TestVerifierSkipsCoverLogoCaptionCheck(t *testing.T) {
 	}
 }
 
+func TestVerifierImageKeepWithEnglishOrAboveFigureCaption(t *testing.T) {
+	// 1. 英文图题 + 上方图题均已绑定 keepNext 时，不应误报 image_keep_with_caption_missing
+	okDoc := writeVerifyTestDocx(t, map[string]string{
+		"word/document.xml": `<w:document><w:body>` +
+			`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+			`<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:drawing><wp:inline><wp:extent cx="1000000" cy="1000000"/></wp:inline><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>` +
+			`<w:p><w:r><w:t>Figure 1: Three-phase topology</w:t></w:r></w:p>` +
+			`<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>图4.4 用户表</w:t></w:r></w:p>` +
+			`<w:p><w:r><w:drawing><wp:inline><wp:extent cx="1000000" cy="1000000"/></wp:inline><a:blip r:embed="rId2"/></w:drawing></w:r></w:p>` +
+			`<w:p><w:r><w:t>正文描述文字。</w:t></w:r></w:p>` +
+			`</w:body></w:document>`,
+	})
+	okRes, err := NewVerifier().WithoutCQRWSTRules().Verify(context.Background(), okDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasVerifyIssueKind(okRes.RepairableIssues, "image_keep_with_caption_missing") {
+		t.Fatalf("english/above bound figure captions must pass keepNext check, got %#v", okRes.RepairableIssues)
+	}
+
+	// 2. 英文图题前图片缺少 keepNext 时必须仍报错
+	badDoc := writeVerifyTestDocx(t, map[string]string{
+		"word/document.xml": `<w:document><w:body>` +
+			`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+			`<w:p><w:r><w:drawing><wp:inline><wp:extent cx="1000000" cy="1000000"/></wp:inline><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>` +
+			`<w:p><w:r><w:t>Figure 1: Three-phase topology</w:t></w:r></w:p>` +
+			`</w:body></w:document>`,
+	})
+	badRes, err := NewVerifier().WithoutCQRWSTRules().Verify(context.Background(), badDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasVerifyIssueKind(badRes.RepairableIssues, "image_keep_with_caption_missing") {
+		t.Fatalf("english figure missing keepNext must report image_keep_with_caption_missing, got %#v", badRes.RepairableIssues)
+	}
+}
+
+func TestVerifierDoesNotTreatMultiRowDataTableWithInlineMathAsFormulaTable(t *testing.T) {
+	// 1. 含行内 <m:oMath> 符号的多行多列数据参数表，不应被误判为公式布局表
+	dataTableDoc := writeVerifyTestDocx(t, map[string]string{
+		"word/document.xml": `<w:document><w:body>` +
+			`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+			`<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/><w:jc w:val="center"/></w:tblPr>` +
+			`<w:tr><w:tc><w:p><w:r><w:t>模式</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>S1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>S2</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>状态</w:t></w:r></w:p></w:tc></w:tr>` +
+			`<w:tr><w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc><w:tc><w:p><m:oMath><m:r><m:t>Udc</m:t></m:r></m:oMath></w:p></w:tc><w:tc><w:p><w:r><w:t>0</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>正常</w:t></w:r></w:p></w:tc></w:tr>` +
+			`<w:tr><w:tc><w:p><w:r><w:t>2</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>0</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>旁路</w:t></w:r></w:p></w:tc></w:tr>` +
+			`</w:tbl></w:body></w:document>`,
+	})
+	res, err := NewVerifier().WithoutCQRWSTRules().Verify(context.Background(), dataTableDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasVerifyIssueKind(res.RepairableIssues, "formula_layout_mismatch") || hasVerifyIssueKind(res.RepairableIssues, "manual_formula_number_not_dynamic") {
+		t.Fatalf("multi-row data table with inline math symbol must not be treated as equation layout table: %#v", res.RepairableIssues)
+	}
+
+	// 2. 真正的 1 行 2 列公式排版表（带手动编号且未居中右对齐+有边框）仍必须严格拦截
+	eqTableDoc := writeVerifyTestDocx(t, map[string]string{
+		"word/document.xml": `<w:document><w:body>` +
+			`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+			`<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single"/></w:tblBorders></w:tblPr>` +
+			`<w:tr><w:tc><w:p><m:oMath><m:r><m:t>E=mc2</m:t></m:r></m:oMath></w:p></w:tc><w:tc><w:p><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:t>(2-1)</w:t></w:r></w:p></w:tc></w:tr>` +
+			`</w:tbl></w:body></w:document>`,
+	})
+	eqRes, err := NewVerifier().WithoutCQRWSTRules().Verify(context.Background(), eqTableDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasVerifyIssueKind(eqRes.RepairableIssues, "formula_layout_mismatch") || !hasVerifyIssueKind(eqRes.RepairableIssues, "manual_formula_number_not_dynamic") {
+		t.Fatalf("misaligned 1x2 equation table must continue reporting formula issues: %#v", eqRes.RepairableIssues)
+	}
+}
+
+func TestVerifierImageKeepWithSubfigureChainAndSameParagraphCaption(t *testing.T) {
+	// 1. 链式子图 + 同段图文全部带 keepNext 时通过
+	okDoc := writeVerifyTestDocx(t, map[string]string{
+		"word/document.xml": `<w:document><w:body>` +
+			`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+			`<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:drawing><wp:inline><wp:extent cx="100" cy="100"/></wp:inline><a:blip r:embed="r1"/></w:drawing></w:r></w:p>` +
+			`<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>(a) 子图甲</w:t></w:r></w:p>` +
+			`<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:drawing><wp:inline><wp:extent cx="100" cy="100"/></wp:inline><a:blip r:embed="r2"/></w:drawing></w:r></w:p>` +
+			`<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>主站退出运行</w:t></w:r></w:p>` +
+			`<w:p><w:r><w:t>图3-11 电压裕度控制</w:t></w:r></w:p>` +
+			`<w:p><w:r><w:drawing><wp:inline><wp:extent cx="100" cy="100"/></wp:inline><a:blip r:embed="r3"/></w:drawing><w:t>图3-12 同段图题</w:t></w:r></w:p>` +
+			`</w:body></w:document>`,
+	})
+	okRes, err := NewVerifier().WithoutCQRWSTRules().Verify(context.Background(), okDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasVerifyIssueKind(okRes.RepairableIssues, "image_keep_with_caption_missing") {
+		t.Fatalf("bound subfigure chain and same-paragraph caption must pass: %#v", okRes.RepairableIssues)
+	}
+
+	// 2. 链中任一子图标签缺少 keepNext 时必须仍报 image_keep_with_caption_missing
+	brokenDoc := writeVerifyTestDocx(t, map[string]string{
+		"word/document.xml": `<w:document><w:body>` +
+			`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+			`<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:drawing><wp:inline><wp:extent cx="100" cy="100"/></wp:inline><a:blip r:embed="r1"/></w:drawing></w:r></w:p>` +
+			`<w:p><w:r><w:t>(a) 子图甲</w:t></w:r></w:p>` +
+			`<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:drawing><wp:inline><wp:extent cx="100" cy="100"/></wp:inline><a:blip r:embed="r2"/></w:drawing></w:r></w:p>` +
+			`<w:p><w:r><w:t>图3-11 电压裕度控制</w:t></w:r></w:p>` +
+			`</w:body></w:document>`,
+	})
+	brokenRes, err := NewVerifier().WithoutCQRWSTRules().Verify(context.Background(), brokenDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasVerifyIssueKind(brokenRes.RepairableIssues, "image_keep_with_caption_missing") {
+		t.Fatalf("broken subfigure keepNext chain must report image_keep_with_caption_missing, got %#v", brokenRes.RepairableIssues)
+	}
+}
+
 func TestVerifierWithTemplateProfileUsesProfileStyles(t *testing.T) {
 	docxPath := writeVerifyTestDocx(t, map[string]string{
 		"word/document.xml": `<w:document><w:body><w:p><w:r><w:t>1 Introduction</w:t></w:r></w:p><w:p><w:r><w:t>Body paragraph content long enough.</w:t></w:r></w:p></w:body></w:document>`,
@@ -1169,6 +1282,20 @@ func TestVerifierReturnsContextCanceled(t *testing.T) {
 	_, err := NewVerifier().Verify(ctx, docxPath)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Verify() error = %v, want context.Canceled", err)
+	}
+}
+
+func TestNilVerifierVerifyAndWithoutRenderGateDoNotPanic(t *testing.T) {
+	docxPath := writeVerifyTestDocx(t, map[string]string{
+		"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>这是足够长的测试正文段落用于通过基本验证</w:t></w:r></w:p><w:sectPr/></w:body></w:document>`,
+	})
+
+	var v *Verifier
+	if got := v.WithoutRenderGate(); got != nil {
+		t.Fatalf("nil WithoutRenderGate() = %v, want nil", got)
+	}
+	if _, err := v.Verify(context.Background(), docxPath); err != nil {
+		t.Fatalf("nil Verify() error = %v", err)
 	}
 }
 

@@ -165,3 +165,88 @@ func TestExtractAllTemplateAnnotationsAndMultiSubjectRouting(t *testing.T) {
 		t.Errorf("ExtractCalloutRoleBindings() failed to route explicit 致谢内容 clause to acknowledgements (sz=21)")
 	}
 }
+
+func TestExtractCalloutRoleBindingsRoutesParenReferencesToReferencesNotBody(t *testing.T) {
+	// 1. 含“参考文献（黑体小3，居中）”括号说明的标题进入参考文献区，后续带浮动批注的文献条目必须绑定到 references
+	docWithRefHeader := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>正文内容正文内容正文内容正文内容正文内容正文内容正文内容。</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>参考文献（黑体小3，居中）</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>[4]作者.论文题目[D]．保存地:保存单位,年份.</w:t></w:r><w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:txbx><w:txbxContent><w:p><w:r><w:t>宋体（Times New Roman）5号，顶格，标点全部为半角。</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>` +
+		`</w:body></w:document>`
+
+	bindings := ExtractCalloutRoleBindings(docWithRefHeader, nil, "")
+	var foundRef, leakedBody bool
+	for _, b := range bindings {
+		if strings.Contains(b.CalloutText, "5号") {
+			if b.Role == "references" && b.Parsed.FontSizeHalfPt == "21" && b.Parsed.FirstLineChars == "0" {
+				foundRef = true
+			}
+			if b.Role == "body" {
+				leakedBody = true
+			}
+		}
+	}
+	if !foundRef || leakedBody {
+		t.Fatalf("bindings mismatch: foundRef=%v leakedBody=%v bindings=%+v", foundRef, leakedBody, bindings)
+	}
+
+	// 2. 无“参考文献”独立标题时，带 GB/T 7714 文献类型标识 [D] 的编号条目也应识别为 references 而非 body
+	docWithoutRefHeader := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>[4]作者.论文题目[D]．保存地:保存单位,年份.</w:t></w:r><w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:txbx><w:txbxContent><w:p><w:r><w:t>宋体（Times New Roman）5号，顶格，标点全部为半角。</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>` +
+		`</w:body></w:document>`
+
+	bindings2 := ExtractCalloutRoleBindings(docWithoutRefHeader, nil, "")
+	var foundRef2, leakedBody2 bool
+	for _, b := range bindings2 {
+		if strings.Contains(b.CalloutText, "5号") {
+			if b.Role == "references" {
+				foundRef2 = true
+			}
+			if b.Role == "body" {
+				leakedBody2 = true
+			}
+		}
+	}
+	if !foundRef2 || leakedBody2 {
+		t.Fatalf("fallback reference entry bindings mismatch: foundRef2=%v leakedBody2=%v bindings=%+v", foundRef2, leakedBody2, bindings2)
+	}
+}
+
+func TestExtractCalloutRoleBindingsDoesNotLeakCoverCalloutOrSpacePaddedDateToBody(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>年    级：</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml"><v:textbox><w:txbxContent><w:p><w:r><w:t>楷体，小3</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>` +
+		`<w:p><w:r><w:t>完成日期：     年     月     日</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>本人所提交的学位论文，是在导师的指导下，独立进行研究工作所取得的原创性成果。</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>正文内容正文内容正文内容正文内容正文内容正文内容正文内容。</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+
+	bindings := ExtractCalloutRoleBindings(docXML, nil, "")
+	for _, b := range bindings {
+		if b.Role == "body" && strings.Contains(b.CalloutText, "楷体") {
+			t.Fatalf("cover callout %q leaked into body: %+v", b.CalloutText, b)
+		}
+	}
+}
+
+func TestExtractHeaderFooterRuleStripsInstructionCalloutAndKeepsSize(t *testing.T) {
+	headerXML := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+		`<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml">` +
+		`<w:p><w:r><w:rPr><w:rFonts w:ascii="楷体" w:eastAsia="楷体" w:hAnsi="楷体"/></w:rPr>` +
+		`<w:pict><v:shape id="椭圆形标注 25"><v:textbox><w:txbxContent><w:p><w:r><w:rPr><w:rFonts w:ascii="楷体" w:eastAsia="楷体" w:hAnsi="楷体"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>楷体小5</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>` +
+		`<w:r><w:rPr><w:rFonts w:ascii="楷体" w:eastAsia="楷体" w:hAnsi="楷体"/></w:rPr><w:t>河北师范大学本科生毕业论文（设计）</w:t></w:r></w:p></w:hdr>`
+
+	rule := extractHeaderFooterRule(headerXML)
+	if rule.Text != "河北师范大学本科生毕业论文（设计）" {
+		t.Fatalf("expected clean header text without callout, got %q", rule.Text)
+	}
+	if rule.FontEastAsia != "楷体" || rule.FontAscii != "楷体" {
+		t.Fatalf("expected KaiTi eastAsia/ascii fonts, got eastAsia=%q ascii=%q", rule.FontEastAsia, rule.FontAscii)
+	}
+	if rule.FontSizeHalfPt != "18" {
+		t.Fatalf("expected fallback FontSizeHalfPt=18 from stripped header callout, got %q", rule.FontSizeHalfPt)
+	}
+}

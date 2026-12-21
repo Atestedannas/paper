@@ -11,6 +11,7 @@ type RefreshToken struct {
 	ID              uuid.UUID  `gorm:"type:uuid;primary_key;default:gen_random_uuid()" json:"id"`
 	Token           string     `gorm:"type:varchar(1000);uniqueIndex;not null" json:"token"`
 	UserID          uuid.UUID  `gorm:"type:uuid;not null;index" json:"user_id"`
+	TokenVersion    int64      `gorm:"not null;default:0" json:"-"`
 	RefreshCount    int        `gorm:"not null;default:0" json:"refresh_count"`
 	ExpiresAt       time.Time  `gorm:"not null;index" json:"expires_at"`
 	LastRefreshedAt time.Time  `gorm:"not null" json:"last_refreshed_at"`

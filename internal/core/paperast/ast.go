@@ -530,19 +530,20 @@ func extractDocumentXML(documentXML string, styles map[int]templateprofile.Style
 		if nodeType == "paragraph" {
 			compact := strings.Join(strings.Fields(text), "")
 			if declarations[index] {
+				sigCount := strings.Count(compact, "签名") + strings.Count(compact, "签字")
 				switch {
 				case declarationTitle(compact):
 					role = "originality_declaration_title"
 					if strings.Contains(compact, "授权") {
 						role = "authorization_declaration_title"
 					}
-				case strings.Count(compact, "签名") >= 2:
+				case sigCount >= 2:
 					role = "declaration_signature_dual"
-				case strings.Contains(compact, "签名"):
+				case sigCount >= 1:
 					role = "declaration_signature"
 				case isCoverDateText(compact):
 					role = "declaration_date"
-				case strings.Contains(compact, "本人声明") || strings.HasPrefix(compact, "本人郑重声明") || strings.HasPrefix(compact, "本人郑重承诺"):
+				case strings.Contains(compact, "本人声明") || strings.Contains(compact, "本人以信誉声明") || strings.HasPrefix(compact, "本人郑重声明") || strings.HasPrefix(compact, "本人郑重承诺"):
 					role = "originality_declaration"
 				case strings.Contains(compact, "使用授权") || strings.Contains(compact, "有权保留"):
 					role = "authorization_declaration"

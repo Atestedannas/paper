@@ -80,3 +80,39 @@ go test ./internal/eval -run TestAccuracy -count=1
 
 PR 流程 `format-accuracy.yml` 执行评测和相关安全测试，保存 JSON 报告；现有部署
 流程也包含固定评测命令。配置仓库分支保护为必需检查仍属于仓库管理员设置。
+
+## 人工标注集与阈值校准
+
+真实脱敏论文的双盲人工标注规范、独立留出集校验与阈值重定工具位于 `internal/eval/humanset`，
+与上述 `engineering-v2` 工程语料完全隔离，不修改 `corpus.json` 与 `baseline.json`。
+
+- 标注规范与决策记录：`docs/annotation/annotation-spec-v1.md`、`docs/adr/0005-human-annotation-heldout-split.md`
+- 脱敏论文与三方标注 JSON 存放在仓库外，通过环境变量 `PAPER_HUMANSET_DIR` 指定路径；仓库内 `internal/eval/humanset/testdata/example` 仅作校验器示例（`annotation_status=example_not_counted`），不计入任何指标。
+- 运行校验与单测（不调用 AI）：
+
+```powershell
+go test ./internal/eval/humanset -count=1 -v
+```
+
+- 从外部标注集的 `dev` 集导出校准记录并计算分组阈值（严格排除 `heldout`）：
+
+```powershell
+$env:PAPER_HUMANSET_DIR = 'D:\path\to\humanset'
+$env:PAPER_CALIBRATION_EXPORT = Join-Path (Get-Location) 'output\calibration-dev.json'
+go test ./internal/eval/humanset -run TestExportCalibrationData -count=1 -v
+python scripts/calibrate_thresholds.py --input output\calibration-dev.json --output output\calibration-report.json --emit-go-config internal\core\templateapply\calibration.json
+```
+
+- 无 AI 标注辅助 CLI 工具（`cmd/humanset_tool`）：
+
+```powershell
+# 盘点学校模板 DOCX（按 SHA-256 去重）并生成人工核对清单
+go run ./cmd/humanset_tool template-checklist -template school_id:template_id:path\to\template.docx -out output\templates-checklist.md
+# 为脱敏后的 source.docx 生成空白三方标注 JSON 与段落 NodeID 对照表
+go run ./cmd/humanset_tool skeleton -dir D:\path\to\humanset -doc-id doc-01 -source docs/doc-01/source.docx -annotator-a 张三 -annotator-b 李四 -adjudicator 王五
+# 刷新 manifest.json 中的文件哈希并冻结留出集
+go run ./cmd/humanset_tool freeze-manifest -dir D:\path\to\humanset
+# 校验防泄漏切分、三方独立性、NodeID 对齐与七大类别 Cohen's kappa
+go run ./cmd/humanset_tool validate -dir D:\path\to\humanset
+```
+

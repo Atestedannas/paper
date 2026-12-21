@@ -1462,7 +1462,15 @@ func TestGenerateMakesDenseTablesReadableWithinTextWidth(t *testing.T) {
 		"word/document.xml": `<w:document><w:body><w:p><w:r><w:t>{{content_blocks}}</w:t></w:r></w:p></w:body></w:document>`,
 	})
 
-	tableXML := `<w:tbl><w:tblPr><w:tblW w:w="12000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="1600"/><w:gridCol w:w="800"/><w:gridCol w:w="1500"/><w:gridCol w:w="1500"/><w:gridCol w:w="1400"/><w:gridCol w:w="1200"/><w:gridCol w:w="1000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="800" w:type="dxa"/></w:tcPr><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>闂傚倸鍊风粈渚€骞栭锕€纾圭紒瀣紩濞差亜围闁搞儻绲芥禍鎯归敐鍛殭闁汇劏娅ｇ槐鎺楊敊閻ｅ本鍣梺閫炲苯澧剧紓宥呮缁傚秴顭ㄩ崼顐ｆ櫓?/w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+	tableXML := `<w:tbl><w:tblPr><w:tblW w:w="12000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="1600"/><w:gridCol w:w="800"/><w:gridCol w:w="1500"/><w:gridCol w:w="1500"/><w:gridCol w:w="1400"/><w:gridCol w:w="1200"/><w:gridCol w:w="1000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="800" w:type="dxa"/></w:tcPr><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>闂傚倸鍊风粈渚€骞栭锕€纾圭紒瀣紩濞差亜围闁搞儻绲芥禍鎯归敐鍛殭闁汇劏娅ｇ槐鎺楊敊閻ｅ本鍣梺閫炲苯澧剧紓宥呮缁傚秴顭ㄩ崼顐ｆ櫓?/w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>c2</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>c3</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>c4</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>c5</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>c6</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>c7</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>c8</w:t></w:r></w:p></w:tc>` +
+		`</w:tr></w:tbl>`
 	outputPath := filepath.Join(tmpDir, "output.docx")
 	err := NewTransplanter().Generate(context.Background(), GenerateInput{
 		CompiledTemplate: &templatecompile.CompiledTemplatePackage{SkeletonPath: skeletonPath},
@@ -2504,5 +2512,29 @@ func TestGenerateConvertPureImageAnchorAttrContainingGreaterThan(t *testing.T) {
 	if !strings.Contains(document, `<wp:inline><wp:extent cx="4000000" cy="1500000"/></wp:inline>`) ||
 		!strings.Contains(document, `<wp:inline><wp:extent cx="3000000" cy="1200000"/></wp:inline>`) {
 		t.Fatalf("expected clean <wp:inline> elements without injected attribute text: %s", document)
+	}
+}
+
+func TestRenderStructuredTableCapsGridColumnsToActualCells(t *testing.T) {
+	rows := [][]structuredTableCell{
+		{{Text: "指标"}, {Text: "数值"}},
+		{{Text: "准确率"}, {Text: "99.1%"}},
+	}
+	// sourceWidths 长于实际 2 列时，tblGrid 不应多出空列
+	xml := renderStructuredTable(rows, []int{3000, 4000, 2000, 2000, 2000})
+	if err := validateXML(xml); err != nil {
+		t.Fatalf("renderStructuredTable() returned invalid XML: %v\n%s", err, xml)
+	}
+	if got := strings.Count(xml, "<w:gridCol "); got != 2 {
+		t.Fatalf("gridCol count = %d, want 2; xml=%s", got, xml)
+	}
+	if got := strings.Count(xml, `<w:gridCol w:w="3000"/>`); got != 1 {
+		t.Fatalf("expected first column width 3000 preserved, xml=%s", xml)
+	}
+	if got := strings.Count(xml, `<w:gridCol w:w="4000"/>`); got != 1 {
+		t.Fatalf("expected second column width 4000 preserved, xml=%s", xml)
+	}
+	if got := strings.Count(xml, "<w:tc>"); got != 4 {
+		t.Fatalf("cell count = %d, want 4; xml=%s", got, xml)
 	}
 }

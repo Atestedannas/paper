@@ -161,22 +161,22 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		return
 	}
 
-	// 生成JWT令牌
-	token, err := middleware.GenerateToken(h.config, user.ID, user.Username)
+	// 生成JWT令牌（新注册用户尚无其他会话，直接使用用户当前版本）
+	token, err := middleware.GenerateToken(h.config, user.ID, user.Username, user.TokenVersion)
 	if err != nil {
 		utils.InternalServerError(c, "failed to generate token")
 		return
 	}
 
 	// 生成刷新令牌
-	refreshToken, refreshExpiresAt, err := middleware.GenerateRefreshToken(h.config, user.ID)
+	refreshToken, refreshExpiresAt, err := middleware.GenerateRefreshToken(h.config, user.ID, user.TokenVersion)
 	if err != nil {
 		utils.InternalServerError(c, "failed to generate refresh token")
 		return
 	}
 
 	// 保存刷新令牌到数据库
-	_, err = h.refreshTokenService.CreateRefreshToken(refreshToken, user.ID, refreshExpiresAt)
+	_, err = h.refreshTokenService.CreateRefreshToken(refreshToken, user.ID, user.TokenVersion, refreshExpiresAt)
 	if err != nil {
 		utils.InternalServerError(c, "failed to save refresh token")
 		return
@@ -208,22 +208,29 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
+	// 每次登录递增会话版本，先前登录签发的 AccessToken / RefreshToken 立即失效
+	tokenVersion, err := h.nextTokenVersion(user.ID)
+	if err != nil {
+		utils.InternalServerError(c, "failed to start session: "+err.Error())
+		return
+	}
+
 	// 生成JWT令牌
-	token, err := middleware.GenerateToken(h.config, user.ID, user.Username)
+	token, err := middleware.GenerateToken(h.config, user.ID, user.Username, tokenVersion)
 	if err != nil {
 		utils.InternalServerError(c, "failed to generate token")
 		return
 	}
 
 	// 生成刷新令牌
-	refreshToken, refreshExpiresAt, err := middleware.GenerateRefreshToken(h.config, user.ID)
+	refreshToken, refreshExpiresAt, err := middleware.GenerateRefreshToken(h.config, user.ID, tokenVersion)
 	if err != nil {
 		utils.InternalServerError(c, "failed to generate refresh token")
 		return
 	}
 
 	// 保存刷新令牌到数据库
-	_, err = h.refreshTokenService.CreateRefreshToken(refreshToken, user.ID, refreshExpiresAt)
+	_, err = h.refreshTokenService.CreateRefreshToken(refreshToken, user.ID, tokenVersion, refreshExpiresAt)
 	if err != nil {
 		utils.InternalServerError(c, "failed to save refresh token")
 		return
@@ -468,8 +475,18 @@ func (h *AuthHandler) AlipayAuthCallback(c *gin.Context) {
 		return
 	}
 
+	// 第三方登录同样视为一次新登录，递增会话版本
+	tokenVersion, err := h.nextTokenVersion(user.ID)
+	if err != nil {
+		if h.failAlipayQRSession(c, state, "failed to start session: "+err.Error()) {
+			return
+		}
+		utils.InternalServerError(c, "failed to start session")
+		return
+	}
+
 	// 生成JWT令牌
-	tokenStr, err := middleware.GenerateToken(h.config, user.ID, user.Username)
+	tokenStr, err := middleware.GenerateToken(h.config, user.ID, user.Username, tokenVersion)
 	if err != nil {
 		if h.failAlipayQRSession(c, state, "failed to generate token: "+err.Error()) {
 			return
@@ -479,7 +496,7 @@ func (h *AuthHandler) AlipayAuthCallback(c *gin.Context) {
 	}
 
 	// 生成刷新令牌
-	refreshToken, refreshExpiresAt, err := middleware.GenerateRefreshToken(h.config, user.ID)
+	refreshToken, refreshExpiresAt, err := middleware.GenerateRefreshToken(h.config, user.ID, tokenVersion)
 	if err != nil {
 		if h.failAlipayQRSession(c, state, "failed to generate refresh token: "+err.Error()) {
 			return
@@ -489,7 +506,7 @@ func (h *AuthHandler) AlipayAuthCallback(c *gin.Context) {
 	}
 
 	// 保存刷新令牌到数据库
-	_, err = h.refreshTokenService.CreateRefreshToken(refreshToken, user.ID, refreshExpiresAt)
+	_, err = h.refreshTokenService.CreateRefreshToken(refreshToken, user.ID, tokenVersion, refreshExpiresAt)
 	if err != nil {
 		if h.failAlipayQRSession(c, state, "failed to save refresh token: "+err.Error()) {
 			return
@@ -648,19 +665,26 @@ func (h *AuthHandler) WechatAuthCallback(c *gin.Context) {
 		return
 	}
 
-	tokenStr, err := middleware.GenerateToken(h.config, user.ID, user.Username)
+	// 微信登录同样视为一次新登录，递增会话版本
+	tokenVersion, err := h.nextTokenVersion(user.ID)
+	if err != nil {
+		utils.InternalServerError(c, "failed to start session: "+err.Error())
+		return
+	}
+
+	tokenStr, err := middleware.GenerateToken(h.config, user.ID, user.Username, tokenVersion)
 	if err != nil {
 		utils.InternalServerError(c, "failed to generate token")
 		return
 	}
 
-	refreshToken, refreshExpiresAt, err := middleware.GenerateRefreshToken(h.config, user.ID)
+	refreshToken, refreshExpiresAt, err := middleware.GenerateRefreshToken(h.config, user.ID, tokenVersion)
 	if err != nil {
 		utils.InternalServerError(c, "failed to generate refresh token")
 		return
 	}
 
-	_, err = h.refreshTokenService.CreateRefreshToken(refreshToken, user.ID, refreshExpiresAt)
+	_, err = h.refreshTokenService.CreateRefreshToken(refreshToken, user.ID, tokenVersion, refreshExpiresAt)
 	if err != nil {
 		utils.InternalServerError(c, "failed to save refresh token")
 		return
@@ -873,6 +897,13 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		utils.Unauthorized(c, "user not found")
 		return
 	}
+
+	// 旧会话的 refresh token 不能用来续命：版本不一致即拒绝刷新
+	if oldRefreshToken.TokenVersion != user.TokenVersion {
+		utils.Unauthorized(c, "登录已失效，请在当前位置重新登录")
+		return
+	}
+
 	var oldAccessClaims *middleware.JWTClaims
 	if req.AccessToken != "" {
 		oldAccessClaims, err = h.parseAccessToken(req.AccessToken)
@@ -882,25 +913,26 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		}
 	}
 
-	// 生成新的访问令牌
-	newAccessToken, err := middleware.GenerateToken(h.config, user.ID, user.Username)
+	// 生成新的访问令牌（延续当前会话版本）
+	newAccessToken, err := middleware.GenerateToken(h.config, user.ID, user.Username, user.TokenVersion)
 	if err != nil {
 		utils.InternalServerError(c, "failed to generate new access token")
 		return
 	}
 
 	// 生成新的刷新令牌
-	newRefreshToken, newRefreshExpiresAt, err := middleware.GenerateRefreshToken(h.config, user.ID)
+	newRefreshToken, newRefreshExpiresAt, err := middleware.GenerateRefreshToken(h.config, user.ID, user.TokenVersion)
 	if err != nil {
 		utils.InternalServerError(c, "failed to generate new refresh token")
 		return
 	}
 
-	// 更新刷新令牌记录（滚动刷新）
+	// 更新刷新令牌记录（滚动刷新，保留会话版本）
 	_, err = h.refreshTokenService.RefreshToken(
 		req.RefreshToken,
 		newRefreshToken,
 		newRefreshExpiresAt,
+		user.TokenVersion,
 		h.config.JWT.MaxRefreshCount,
 	)
 	if err != nil {
@@ -945,7 +977,38 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 	utils.Success(c, gin.H{"message": "logged out successfully"})
 }
 
+// nextTokenVersion 递增用户会话版本并返回新版本。
+// 使用 CAS（compare-and-swap）避免并发登录时两个请求拿到同一个版本。
+func (h *AuthHandler) nextTokenVersion(userID uuid.UUID) (int64, error) {
+	if h.db == nil {
+		return 0, errors.New("database unavailable")
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		var user model.User
+		if err := h.db.Select("token_version").Where("id = ?", userID).First(&user).Error; err != nil {
+			return 0, err
+		}
+		next := user.TokenVersion + 1
+		result := h.db.Model(&model.User{}).
+			Where("id = ? AND token_version = ?", userID, user.TokenVersion).
+			Update("token_version", next)
+		if result.Error != nil {
+			return 0, result.Error
+		}
+		if result.RowsAffected == 1 {
+			return next, nil
+		}
+	}
+	return 0, errors.New("token version conflict after retries")
+}
+
 func (h *AuthHandler) revokeAllUserSessions(c *gin.Context, userID uuid.UUID, reason string) error {
+	// 版本递增会让该用户此前所有 AccessToken 立即失效，避免只依赖按秒精度的
+	// iat/revoked_at 比较（同秒签发的令牌可能绕过吊销）。
+	if _, err := h.nextTokenVersion(userID); err != nil {
+		return fmt.Errorf("failed to advance token version: %w", err)
+	}
+
 	accessExpiry := time.Hour
 	if h.config != nil && h.config.JWT.AccessTokenExpiry > 0 {
 		accessExpiry = h.config.JWT.AccessTokenExpiry
