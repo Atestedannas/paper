@@ -870,7 +870,16 @@ func SplitMultiSubjectCalloutClauses(rawText string) []TemplateAnnotationClause 
 	if trimmed == "" {
 		return nil
 	}
-	locs := annotationClauseMarkerPattern.FindAllStringIndex(trimmed, -1)
+	rawLocs := annotationClauseMarkerPattern.FindAllStringIndex(trimmed, -1)
+	if len(rawLocs) == 0 {
+		return nil
+	}
+	locs := make([][]int, 0, len(rawLocs))
+	for _, loc := range rawLocs {
+		if isLikelyClauseSubjectMarker(trimmed, loc[0], loc[1]) {
+			locs = append(locs, loc)
+		}
+	}
 	if len(locs) == 0 {
 		return nil
 	}
@@ -906,6 +915,42 @@ func SplitMultiSubjectCalloutClauses(rawText string) []TemplateAnnotationClause 
 		})
 	}
 	return out
+}
+
+// isLikelyClauseSubjectMarker 过滤气泡从句中被当作宾语/范围引用的角色词（如“写到二级标题或三级标题为止”），
+// 仅保留位于句首/分隔符后或带显式冒号的条款主语起点。
+func isLikelyClauseSubjectMarker(text string, start, end int) bool {
+	marker := text[start:end]
+	hasColon := strings.HasSuffix(marker, "：") || strings.HasSuffix(marker, ":")
+	if !hasColon {
+		rest := strings.TrimLeft(text[end:], " \t\u3000”\"")
+		for _, objSuffix := range []string{"为止", "或", "及", "和", "与", "的", "中", "内", "以上", "以下", "之间", "下", "上"} {
+			if strings.HasPrefix(rest, objSuffix) {
+				return false
+			}
+		}
+	}
+	if start > 0 && !hasColon {
+		prefix := text[:start]
+		// 若紧邻前面出现 2 个及以上空白字符，视为并列新条款起点
+		if strings.HasSuffix(prefix, "  ") || strings.HasSuffix(prefix, "\t") || strings.HasSuffix(prefix, "\u3000") {
+			return true
+		}
+		trimmedPrefix := strings.TrimRight(prefix, " \t")
+		if trimmedPrefix != "" {
+			last := rune(0)
+			for _, r := range trimmedPrefix {
+				last = r
+			}
+			switch last {
+			case '\n', '\r', '。', '；', ';', '、', '）', ')', '！', '!', '？', '?':
+				return true
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func matchExplicitCalloutSubjectRole(seg string) string {

@@ -29,7 +29,10 @@ func (s *TokenBlacklistService) AddToken(token string, tokenType model.TokenType
 		ExpiresAt: expiresAt,
 		Reason:    reason,
 	}
-	return s.db.Create(blacklist).Error
+	return s.db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "token"}},
+		DoNothing: true,
+	}).Create(blacklist).Error
 }
 
 func (s *TokenBlacklistService) IsTokenBlacklisted(token string) bool {
@@ -143,9 +146,11 @@ func (s *TokenBlacklistService) StartCleanupTask(ctx context.Context, interval t
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := s.CleanupExpiredTokens(); err != nil {
-					log.Printf("component=token_blacklist_cleanup error=%q", err)
-				}
+				runWithPanicRecovery("TOKEN_BLACKLIST_CLEANUP", func() {
+					if err := s.CleanupExpiredTokens(); err != nil {
+						log.Printf("component=token_blacklist_cleanup error=%q", err)
+					}
+				})
 			}
 		}
 	}()

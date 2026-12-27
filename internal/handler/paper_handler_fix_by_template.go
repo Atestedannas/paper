@@ -81,7 +81,7 @@ func (h *PaperHandler) FixByTemplate(c *gin.Context) {
 	}
 	paper, err := h.paperService.GetPaperByID(userID.(uuid.UUID), paperID)
 	if err != nil {
-		utils.InternalServerError(c, "论文不存在或无权限访问: "+err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "论文不存在或无权限访问", err.Error())
 		return
 	}
 
@@ -92,7 +92,7 @@ func (h *PaperHandler) FixByTemplate(c *gin.Context) {
 	case req.TemplateID != 0:
 		fixResult, err = h.fixByTemplateQuickV2(paper, req.TemplateID)
 		if err != nil {
-			utils.InternalServerError(c, "V2格式修正失败: "+err.Error())
+			utils.ErrorResponse(c, http.StatusInternalServerError, "V2格式修正失败", err.Error())
 			return
 		}
 	case req.FormatConfigJSON != "":
@@ -103,7 +103,7 @@ func (h *PaperHandler) FixByTemplate(c *gin.Context) {
 		}
 		fixResult, err = h.paperService.FixPaperFormatByParsedRequirements(userID.(uuid.UUID), paper.ID, requirements)
 		if err != nil {
-			utils.InternalServerError(c, "格式修正失败: "+err.Error())
+			utils.ErrorResponse(c, http.StatusInternalServerError, "格式修正失败", err.Error())
 			return
 		}
 	default:

@@ -29,11 +29,36 @@ func (h *PromoCodeHandler) Redeem(c *gin.Context) {
 	}
 	var req struct {
 		Code        string `json:"code" binding:"required"`
-		ServiceType string `json:"service_type" binding:"required"`
+		ServiceType string `json:"service_type"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		utils.ErrorResponse(c, http.StatusBadRequest, "请输入有效卡密", err.Error())
 		return
+	}
+	// 自动识别次数充值卡密，或当调用方明确传 quota_pack 时走余额入账逻辑
+	kind, found := h.service.LookupCodeKind(c.Request.Context(), req.Code)
+	if strings.TrimSpace(req.ServiceType) == "quota_pack" || (found && kind == "quota_pack") {
+		res, err := h.service.RedeemQuotaCode(c.Request.Context(), uid, req.Code)
+		if err != nil {
+			status := http.StatusBadRequest
+			if !errors.Is(err, service.ErrPromoCodeInvalid) && !errors.Is(err, service.ErrPromoCodeLimit) && !strings.Contains(err.Error(), "单篇体验卡密") {
+				status = http.StatusInternalServerError
+			}
+			utils.ErrorResponse(c, status, err.Error(), "")
+			return
+		}
+		utils.SuccessResponse(c, "次数充值成功", gin.H{
+			"code_kind":      "quota_pack",
+			"grant_id":       res.GrantID,
+			"quota_added":    res.QuotaAdded,
+			"paper_quota":    res.PaperQuota,
+			"remaining_uses": res.RemainingUses,
+			"expires_at":     res.ExpiresAt,
+		})
+		return
+	}
+	if strings.TrimSpace(req.ServiceType) == "" {
+		req.ServiceType = "paper_download"
 	}
 	grant, remaining, err := h.service.Redeem(c.Request.Context(), uid, req.Code, req.ServiceType)
 	if err != nil {
@@ -45,7 +70,7 @@ func (h *PromoCodeHandler) Redeem(c *gin.Context) {
 		return
 	}
 	utils.SuccessResponse(c, "体验权益已解锁", gin.H{
-		"grant_id": grant.ID, "service_type": grant.ServiceType, "remaining_uses": remaining, "expires_at": grant.ExpiresAt,
+		"code_kind": "single_grant", "grant_id": grant.ID, "service_type": grant.ServiceType, "remaining_uses": remaining, "expires_at": grant.ExpiresAt,
 	})
 }
 
@@ -55,6 +80,8 @@ func (h *PromoCodeHandler) Generate(c *gin.Context) {
 	var req struct {
 		CampaignName string     `json:"campaign_name" binding:"required"`
 		CustomCode   string     `json:"custom_code"`
+		CodeKind     string     `json:"code_kind"`
+		QuotaAmount  int        `json:"quota_amount"`
 		Quantity     int        `json:"quantity" binding:"min=0,max=500"`
 		ServiceType  string     `json:"service_type"`
 		MaxUses      int        `json:"max_uses" binding:"required,min=1"`
@@ -72,7 +99,8 @@ func (h *PromoCodeHandler) Generate(c *gin.Context) {
 		req.ServiceType = "paper_download"
 	}
 	codes, plain, err := h.service.Generate(c.Request.Context(), adminID, service.GeneratePromoCodesInput{
-		CampaignName: req.CampaignName, CustomCode: req.CustomCode, Quantity: req.Quantity, ServiceType: req.ServiceType,
+		CampaignName: req.CampaignName, CustomCode: req.CustomCode, CodeKind: req.CodeKind, QuotaAmount: req.QuotaAmount,
+		Quantity: req.Quantity, ServiceType: req.ServiceType,
 		MaxUses: req.MaxUses, PerUserLimit: req.PerUserLimit, ExpiresAt: req.ExpiresAt,
 	})
 	if err != nil {
@@ -87,7 +115,7 @@ func (h *PromoCodeHandler) List(c *gin.Context) {
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
 	items, total, err := h.service.List(c.Request.Context(), page, pageSize, c.Query("q"))
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取推广卡密列表失败", err.Error())
 		return
 	}
 	utils.SuccessResponse(c, "获取成功", gin.H{"items": items, "total": total, "page": page, "page_size": pageSize})
@@ -107,7 +135,7 @@ func (h *PromoCodeHandler) SetActive(c *gin.Context) {
 		return
 	}
 	if err := h.service.SetActive(c.Request.Context(), id, req.IsActive); err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "更新推广卡密状态失败", err.Error())
 		return
 	}
 	utils.SuccessResponse(c, "状态已更新", gin.H{"id": id, "is_active": req.IsActive})
@@ -121,7 +149,7 @@ func (h *PromoCodeHandler) ListGrants(c *gin.Context) {
 	}
 	items, err := h.service.ListGrants(c.Request.Context(), id)
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取卡密使用记录失败", err.Error())
 		return
 	}
 	utils.SuccessResponse(c, "获取成功", gin.H{"items": items})

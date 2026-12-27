@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -27,6 +28,9 @@ func (e bookmarkPDFTOCExtractor) ExtractPageTexts(pdf string) ([]string, error) 
 }
 
 func (e bookmarkPDFTOCExtractor) ObserveTOCPagination(ctx context.Context, docx, pdf string, targets []templateapply.TOCPageCacheTarget) (templateapply.TOCPageEvidence, error) {
+	if err := ctx.Err(); err != nil {
+		return templateapply.TOCPageEvidence{}, err
+	}
 	input, err := json.Marshal(struct {
 		DOCX    string                             `json:"docx"`
 		PDF     string                             `json:"pdf"`
@@ -35,7 +39,20 @@ func (e bookmarkPDFTOCExtractor) ObserveTOCPagination(ctx context.Context, docx,
 	if err != nil {
 		return templateapply.TOCPageEvidence{}, err
 	}
-	command := exec.CommandContext(ctx, e.binary, "-c", bookmarkPDFObserverScript)
+	scriptFile, err := os.CreateTemp("", "toc_observer_*.py")
+	if err != nil {
+		return templateapply.TOCPageEvidence{}, fmt.Errorf("create bookmark observer script: %w", err)
+	}
+	scriptPath := scriptFile.Name()
+	defer os.Remove(scriptPath)
+	if _, err := scriptFile.WriteString(bookmarkPDFObserverScript); err != nil {
+		_ = scriptFile.Close()
+		return templateapply.TOCPageEvidence{}, fmt.Errorf("write bookmark observer script: %w", err)
+	}
+	if err := scriptFile.Close(); err != nil {
+		return templateapply.TOCPageEvidence{}, fmt.Errorf("close bookmark observer script: %w", err)
+	}
+	command := exec.CommandContext(ctx, e.binary, scriptPath)
 	command.Stdin = bytes.NewReader(input)
 	var output, diagnostic bytes.Buffer
 	command.Stdout, command.Stderr = &output, &diagnostic

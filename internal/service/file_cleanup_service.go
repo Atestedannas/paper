@@ -57,11 +57,13 @@ func StartFileCleanupWorker(ctx context.Context, dirs []string, maxAge time.Dura
 		case <-ctx.Done():
 			return
 		case <-time.After(3 * time.Minute):
-			if count, err := CleanExpiredFiles(dirs, maxAge, time.Now()); err != nil {
-				log.Printf("[FILE_CLEANUP] initial sweep error: %v", err)
-			} else if count > 0 {
-				log.Printf("[FILE_CLEANUP] initial sweep removed %d expired file(s)", count)
-			}
+			runWithPanicRecovery("FILE_CLEANUP", func() {
+				if count, err := CleanExpiredFiles(dirs, maxAge, time.Now()); err != nil {
+					log.Printf("[FILE_CLEANUP] initial sweep error: %v", err)
+				} else if count > 0 {
+					log.Printf("[FILE_CLEANUP] initial sweep removed %d expired file(s)", count)
+				}
+			})
 		}
 
 		ticker := time.NewTicker(interval)
@@ -72,11 +74,13 @@ func StartFileCleanupWorker(ctx context.Context, dirs []string, maxAge time.Dura
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
-				if count, err := CleanExpiredFiles(dirs, maxAge, now); err != nil {
-					log.Printf("[FILE_CLEANUP] sweep error: %v", err)
-				} else if count > 0 {
-					log.Printf("[FILE_CLEANUP] sweep removed %d expired file(s)", count)
-				}
+				runWithPanicRecovery("FILE_CLEANUP", func() {
+					if count, err := CleanExpiredFiles(dirs, maxAge, now); err != nil {
+						log.Printf("[FILE_CLEANUP] sweep error: %v", err)
+					} else if count > 0 {
+						log.Printf("[FILE_CLEANUP] sweep removed %d expired file(s)", count)
+					}
+				})
 			}
 		}
 	}()

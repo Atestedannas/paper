@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpatch"
@@ -48,11 +49,9 @@ func ApplyMultiSectionHeaderFooterAndPageNumbering(ctx context.Context, path str
 	if sectCount == 0 {
 		return 0, nil
 	}
-	if sectCount == 1 {
-		if splitXML, splitChanged := ensureTemplateDrivenSectionsForSingleSectionDoc(docXML, profile, assignments); splitChanged {
-			docXML = splitXML
-			sectCount = len(docSectPrPattern.FindAllStringIndex(docXML, -1))
-		}
+	if splitXML, splitChanged := ensureTemplateDrivenSections(docXML, profile, assignments); splitChanged {
+		docXML = splitXML
+		sectCount = len(docSectPrPattern.FindAllStringIndex(docXML, -1))
 	}
 
 	sectionKinds := classifyDocumentSections(docXML, sectCount, assignments)
@@ -65,13 +64,27 @@ func ApplyMultiSectionHeaderFooterAndPageNumbering(ctx context.Context, path str
 			sectionKinds = classifyDocumentSections(docXML, sectCount, assignments)
 		}
 	}
+	if syncedXML, synced := ensureSectionsHaveTemplatePageSetup(docXML, profile.PageSetup); synced > 0 {
+		docXML = syncedXML
+	}
 	coverMeta := extractQuickCoverSlotsFromDocXML(docXML)
 	specs := buildSectionHeaderFooterSpecs(profile, sectionKinds, coverMeta)
 	if len(specs) == 0 {
+		if docXML != string(rawDoc) {
+			if err := pkg.Set(documentTarget, []byte(docXML)); err != nil {
+				return 0, err
+			}
+			if err := pkg.Write(path); err != nil {
+				return 0, err
+			}
+			return 1, nil
+		}
 		return 0, nil
 	}
 	if docXML != string(rawDoc) {
-		pkg.Set(documentTarget, []byte(docXML))
+		if err := pkg.Set(documentTarget, []byte(docXML)); err != nil {
+			return 0, err
+		}
 	}
 	changed, err := ooxmlpatch.ApplySectionHeaderFooterSpecs(pkg, documentTarget, specs)
 	if err != nil {
@@ -365,6 +378,15 @@ func extractQuickCoverSlotsFromDocXML(docXML string) roleclassify.CoverMetadata 
 	var meta roleclassify.CoverMetadata
 	rowPat := regexp.MustCompile(`(?s)<w:tr\b[^>]*>.*?</w:tr>`)
 	cellPat := regexp.MustCompile(`(?s)<w:tc\b[^>]*>.*?</w:tc>`)
+	majorLinePat := regexp.MustCompile(`^专业\s*[:：]\s*(.+)$`)
+	collegeLinePat := regexp.MustCompile(`^(?:学院|院系)\s*[:：]\s*(.+)$`)
+	titleLinePat := regexp.MustCompile(`^(?:毕业论文|毕业设计|论文)?题目\s*[:：]\s*(.+)$`)
+	dateLinePat := regexp.MustCompile(`20\d{2}\s*[年届]`)
+	cleanVal := func(s string) string {
+		s = strings.TrimSpace(s)
+		return strings.Trim(s, "_＿ \t\u3000")
+	}
+
 	firstElems := templateProfileDocElementPattern.FindAllString(docXML, 45)
 	for _, el := range firstElems {
 		if strings.HasPrefix(el, "<w:tbl") {
@@ -374,7 +396,7 @@ func extractQuickCoverSlotsFromDocXML(docXML string) roleclassify.CoverMetadata 
 					continue
 				}
 				lbl := strings.Join(strings.Fields(paragraphPlainText(cells[0])), "")
-				val := strings.TrimSpace(paragraphPlainText(cells[len(cells)-1]))
+				val := cleanVal(paragraphPlainText(cells[len(cells)-1]))
 				if val == "" {
 					continue
 				}
@@ -383,20 +405,64 @@ func extractQuickCoverSlotsFromDocXML(docXML string) roleclassify.CoverMetadata 
 					if meta.Major == "" {
 						meta.Major = val
 					}
-				case strings.Contains(lbl, "学院"):
+				case strings.Contains(lbl, "学院") || strings.Contains(lbl, "院系"):
 					if meta.College == "" {
 						meta.College = val
+					}
+				case strings.Contains(lbl, "题目"):
+					if meta.FullTitle == "" {
+						meta.FullTitle = val
 					}
 				}
 			}
 			continue
 		}
 		txt := strings.TrimSpace(paragraphPlainText(el))
-		if meta.DateText == "" && regexp.MustCompile(`20\d{2}\s*年`).MatchString(txt) {
+		if txt == "" {
+			continue
+		}
+		compactLabel := strings.Join(strings.Fields(txt), "")
+		if meta.Major == "" {
+			if m := majorLinePat.FindStringSubmatch(compactLabel); len(m) == 2 {
+				meta.Major = cleanVal(m[1])
+			}
+		}
+		if meta.College == "" {
+			if m := collegeLinePat.FindStringSubmatch(compactLabel); len(m) == 2 {
+				meta.College = cleanVal(m[1])
+			}
+		}
+		if meta.FullTitle == "" {
+			if m := titleLinePat.FindStringSubmatch(txt); len(m) == 2 {
+				meta.FullTitle = cleanVal(m[1])
+			}
+		}
+		if meta.DateText == "" && dateLinePat.MatchString(txt) {
 			meta.DateText = txt
 		}
 	}
 	return meta
+}
+
+var (
+	headerCJKGapPat       = regexp.MustCompile(`([\x{4e00}-\x{9fff}])[ \t]+([\x{4e00}-\x{9fff}])`)
+	headerYearSlotPat     = regexp.MustCompile(`(?i)(?:202x|20xx|x{2,4}|_{2,})届`)
+	headerMajorSlotPat    = regexp.MustCompile(`(?i)(?:x{2,4}|_{2,}|[（(]?专业名称[）)]?)专业`)
+	headerCollegeSlotPat  = regexp.MustCompile(`(?i)(?:x{2,4}|_{2,}|某某)学院`)
+	headerTitleSlotPat    = regexp.MustCompile(`(?:【\s*论文题目\s*】|\[\s*论文题目\s*\]|毕业论文题目|论文题目|题目名称)`)
+	headerYearExtractPat  = regexp.MustCompile(`(20\d{2})`)
+	headerYearInHeaderPat = regexp.MustCompile(`(20\d{2})届`)
+)
+
+func collapseCJKSpacesKeepLatin(s string) string {
+	prev := s
+	for {
+		next := headerCJKGapPat.ReplaceAllString(prev, "$1$2")
+		if next == prev {
+			return next
+		}
+		prev = next
+	}
 }
 
 func resolveStaticTemplateHeaderText(templateRaw string, cover roleclassify.CoverMetadata) string {
@@ -410,21 +476,29 @@ func resolveStaticTemplateHeaderText(templateRaw string, cover roleclassify.Cove
 	}
 	txt = strings.ReplaceAll(txt, "本科毕业论文/设计", "本科毕业论文")
 	txt = strings.ReplaceAll(txt, "本科毕业论文 / 设计", "本科毕业论文")
-	txt = strings.ReplaceAll(txt, " ", "")
+	txt = collapseCJKSpacesKeepLatin(txt)
 
 	year := ""
-	if m := regexp.MustCompile(`(20\d{2})`).FindStringSubmatch(cover.DateText); len(m) == 2 {
+	if m := headerYearExtractPat.FindStringSubmatch(cover.DateText); len(m) == 2 {
 		year = m[1]
-	} else if m := regexp.MustCompile(`(20\d{2})届`).FindStringSubmatch(txt); len(m) == 2 {
+	} else if m := headerYearInHeaderPat.FindStringSubmatch(txt); len(m) == 2 {
 		year = m[1]
 	}
 	if year != "" {
-		txt = regexp.MustCompile(`(?:X{1,4}|x{1,4}|X堀堀)届`).ReplaceAllString(txt, year+"届")
+		txt = headerYearSlotPat.ReplaceAllString(txt, year+"届")
 	}
-	major := strings.TrimSpace(cover.Major)
-	if major != "" {
+	if major := strings.TrimSpace(cover.Major); major != "" {
 		major = strings.TrimSuffix(major, "专业")
-		txt = regexp.MustCompile(`(?:X{1,4}|x{1,4}|X堀堀)专业`).ReplaceAllString(txt, major+"专业")
+		txt = headerMajorSlotPat.ReplaceAllString(txt, major+"专业")
+	}
+	if college := strings.TrimSpace(cover.College); college != "" {
+		if !strings.HasSuffix(college, "学院") {
+			college += "学院"
+		}
+		txt = headerCollegeSlotPat.ReplaceAllString(txt, college)
+	}
+	if title := strings.TrimSpace(cover.FullTitle); title != "" {
+		txt = headerTitleSlotPat.ReplaceAllString(txt, title)
 	}
 	return txt
 }
@@ -491,11 +565,16 @@ func collapseTrailingBodySectionsWithPageBreak(docXML string, kinds []sectionRol
 	return out.String(), true
 }
 
-// ensureTemplateDrivenSectionsForSingleSectionDoc 仅在单节文档（sectCount == 1）下，
-// 严格依据用户上传模板对封面/摘要/目录/正文的页眉与页码差异需求，
-// 在对应前置语义边界自动补充 <w:sectPr><w:type w:val="nextPage"/></w:sectPr>；
-// 若模板对各部分无页眉页码差异，则不插入多余分节符。
+// ensureTemplateDrivenSectionsForSingleSectionDoc 保留兼容包装，实际由泛化后的 ensureTemplateDrivenSections 执行。
 func ensureTemplateDrivenSectionsForSingleSectionDoc(docXML string, profile *templateprofile.Profile, assignments []roleclassify.Assignment) (string, bool) {
+	return ensureTemplateDrivenSections(docXML, profile, assignments)
+}
+
+// ensureTemplateDrivenSections 严格依据用户上传模板对封面/摘要/目录/正文的页眉与页码差异需求，
+// 在单节文档或混乱多节文档（如仅末尾有分节符、封面/摘要/正文仍挤在同一节）中，
+// 仅对尚未分节的前置语义边界自动补充 <w:sectPr><w:type w:val="nextPage"/></w:sectPr>；
+// 只增不删已有分节符，确保通过结构保全校验且不重复插入多余分节。
+func ensureTemplateDrivenSections(docXML string, profile *templateprofile.Profile, assignments []roleclassify.Assignment) (string, bool) {
 	if profile == nil {
 		return docXML, false
 	}
@@ -511,7 +590,7 @@ func ensureTemplateDrivenSectionsForSingleSectionDoc(docXML string, profile *tem
 	}
 	wantBodyFooter := bodyFmt != "" || profile.RulePack.PageNumbering != "" || profile.RulePack.BodyPageWrapper != "" || profile.Footer.Exists
 
-	// 若模板本身不要求任何页眉或页码配置，保持单节不变
+	// 若模板本身不要求任何页眉或页码配置，保持原节结构不变
 	if !wantBodyHeader && !wantBodyFooter && frontFmt == "" && !profile.RulePack.TOCNoFooter {
 		return docXML, false
 	}
@@ -520,6 +599,16 @@ func ensureTemplateDrivenSectionsForSingleSectionDoc(docXML string, profile *tem
 	if len(spans) < 2 {
 		return docXML, false
 	}
+	// 计算每个顶层元素当前所属的分节索引（包含 <w:sectPr> 的元素属于当前闭合分节）
+	elemSecIdx := make([]int, len(spans))
+	curSec := 0
+	for idx, span := range spans {
+		elemSecIdx[idx] = curSec
+		if docSectPrPattern.MatchString(docXML[span[0]:span[1]]) {
+			curSec++
+		}
+	}
+
 	remapped := remapRoleAssignments(docXML, assignments)
 	roleByElem := make(map[int]string, len(remapped))
 	for _, a := range remapped {
@@ -538,20 +627,27 @@ func ensureTemplateDrivenSectionsForSingleSectionDoc(docXML string, profile *tem
 	)
 	phase := phaseNone
 	lastCoverIdx := -1
+	firstFrontIdx := -1
 	lastFrontIdx := -1
+	firstTOCIdx := -1
 	lastTOCIdx := -1
 	firstBodyIdx := -1
 
 	for idx, span := range spans {
 		elem := docXML[span[0]:span[1]]
 		if docSectPrPattern.MatchString(elem) && !strings.Contains(elem, "<w:t") && !strings.Contains(elem, "<w:tbl") {
-			// 末尾孤立节属性占位段不作为内容节点
+			// 孤立节属性占位段不作为内容节点
 			continue
 		}
 		role := roleByElem[idx]
 		txt := strings.Join(strings.Fields(paragraphPlainText(elem)), "")
 
 		elemPhase := classifySingleSectionElemPhase(elem, role, txt)
+		// 封面节已经闭合后，位于新节中的内封/摘要页题目（title/subtitle）应归入前置摘要区，避免被误归入封面而多插分节符
+		if phase == phaseCover && lastCoverIdx >= 0 && elemSecIdx[idx] != elemSecIdx[lastCoverIdx] &&
+			(role == "title" || role == "subtitle") {
+			elemPhase = phaseFront
+		}
 		if elemPhase == phaseBody {
 			if firstBodyIdx < 0 {
 				firstBodyIdx = idx
@@ -568,22 +664,34 @@ func ensureTemplateDrivenSectionsForSingleSectionDoc(docXML string, profile *tem
 		case phaseFront:
 			if phase <= phaseFront {
 				phase = phaseFront
+				if firstFrontIdx < 0 {
+					firstFrontIdx = idx
+				}
 				lastFrontIdx = idx
 			}
 		case phaseTOC:
 			if phase <= phaseTOC {
 				phase = phaseTOC
+				if firstTOCIdx < 0 {
+					firstTOCIdx = idx
+				}
 				lastTOCIdx = idx
 			}
 		default:
-			// 无特定角色的过渡段（如封面内空白段、摘要正文未标角色段）跟随当前前置阶段延伸
+			// 无特定角色的过渡段仅在当前语义阶段所处分节内延伸，严禁跨过已有 <w:sectPr> 边界
 			switch phase {
 			case phaseCover:
-				lastCoverIdx = idx
+				if lastCoverIdx < 0 || elemSecIdx[idx] == elemSecIdx[lastCoverIdx] {
+					lastCoverIdx = idx
+				}
 			case phaseFront:
-				lastFrontIdx = idx
+				if lastFrontIdx < 0 || elemSecIdx[idx] == elemSecIdx[lastFrontIdx] {
+					lastFrontIdx = idx
+				}
 			case phaseTOC:
-				lastTOCIdx = idx
+				if lastTOCIdx < 0 || elemSecIdx[idx] == elemSecIdx[lastTOCIdx] {
+					lastTOCIdx = idx
+				}
 			}
 		}
 	}
@@ -596,15 +704,24 @@ func ensureTemplateDrivenSectionsForSingleSectionDoc(docXML string, profile *tem
 	hasTOC := lastTOCIdx > lastCoverIdx && lastTOCIdx > lastFrontIdx && lastTOCIdx < firstBodyIdx
 
 	var splitIndices []int
-	// 1. 封面后分节：只要后续摘要/目录/正文按模板需要页眉或页码，且封面不应带正文页眉页码
-	if hasCover && (wantBodyHeader || wantBodyFooter || frontFmt != "") {
+	// 1. 封面后分节：对比封面末段与下一语义阶段首段的分节号，避免紧邻空 <w:sectPr> 占位段引发重复插节
+	afterCoverIdx := -1
+	for _, cand := range []int{firstFrontIdx, firstTOCIdx, firstBodyIdx} {
+		if cand > lastCoverIdx {
+			afterCoverIdx = cand
+			break
+		}
+	}
+	if hasCover && (wantBodyHeader || wantBodyFooter || frontFmt != "") &&
+		afterCoverIdx >= 0 && elemSecIdx[lastCoverIdx] == elemSecIdx[afterCoverIdx] {
 		splitIndices = append(splitIndices, lastCoverIdx)
 	}
-	// 2. 摘要与目录之间分节：仅当模板要求“目录页无页脚”且同时存在摘要页与目录页
-	if hasFront && hasTOC && profile.RulePack.TOCNoFooter {
+	// 2. 摘要与目录之间分节：仅当模板要求“目录页无页脚”且摘要末段与目录首段仍处同一节
+	if hasFront && hasTOC && firstTOCIdx >= 0 && profile.RulePack.TOCNoFooter &&
+		elemSecIdx[lastFrontIdx] == elemSecIdx[firstTOCIdx] {
 		splitIndices = append(splitIndices, lastFrontIdx)
 	}
-	// 3. 前置区（摘要/目录）与正文之间分节：模板要求正文与前置区使用不同的页码/页眉规则时才分节
+	// 3. 前置区（摘要/目录）与正文之间分节：仅当前置末段与正文首段尚处同一节时补齐
 	preBodyEndIdx := lastTOCIdx
 	if preBodyEndIdx < lastFrontIdx {
 		preBodyEndIdx = lastFrontIdx
@@ -614,7 +731,8 @@ func ensureTemplateDrivenSectionsForSingleSectionDoc(docXML string, profile *tem
 		(!profile.RulePack.HeaderStartsAtAbstract && wantBodyHeader) ||
 		profile.RulePack.TOCNoFooter ||
 		(wantBodyFooter && frontFmt == "")
-	if (hasFront || hasTOC) && preBodyEndIdx >= 0 && preBodyEndIdx < firstBodyIdx && needPreBodyToBodySplit {
+	if (hasFront || hasTOC) && preBodyEndIdx >= 0 && preBodyEndIdx < firstBodyIdx && needPreBodyToBodySplit &&
+		elemSecIdx[preBodyEndIdx] == elemSecIdx[firstBodyIdx] {
 		splitIndices = append(splitIndices, preBodyEndIdx)
 	}
 
@@ -622,7 +740,16 @@ func ensureTemplateDrivenSectionsForSingleSectionDoc(docXML string, profile *tem
 		return docXML, false
 	}
 
-	// 从后往前插入 <w:sectPr><w:type w:val="nextPage"/></w:sectPr>，避免偏移错位
+	// 去重并按升序排序，再从后往前插入，避免字节偏移错位
+	sort.Ints(splitIndices)
+	deduped := splitIndices[:0]
+	for _, idx := range splitIndices {
+		if len(deduped) == 0 || deduped[len(deduped)-1] != idx {
+			deduped = append(deduped, idx)
+		}
+	}
+	splitIndices = deduped
+
 	updated := docXML
 	inserted := 0
 	for i := len(splitIndices) - 1; i >= 0; i-- {

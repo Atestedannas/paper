@@ -2,6 +2,7 @@ package utils
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 
@@ -32,7 +33,16 @@ func ErrorResponse(c *gin.Context, code int, msg string, detail string) {
 	}
 
 	if detail != "" {
-		response.Data = map[string]string{"detail": detail}
+		if code >= http.StatusInternalServerError {
+			// 5xx 仅记录服务端日志，避免向客户端泄露 SQL、文件路径等内部错误细节
+			reqPath := ""
+			if c.Request != nil && c.Request.URL != nil {
+				reqPath = c.Request.URL.Path
+			}
+			log.Printf("[HTTP_%d] path=%s msg=%s detail=%s", code, reqPath, msg, detail)
+		} else {
+			response.Data = map[string]string{"detail": detail}
+		}
 	}
 
 	c.JSON(code, response)

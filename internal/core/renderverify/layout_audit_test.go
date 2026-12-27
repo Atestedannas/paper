@@ -1,9 +1,12 @@
 package renderverify
 
 import (
+	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -83,6 +86,26 @@ func TestAuditPDFPagesDetectsAllSixGenericDefects(t *testing.T) {
 			t.Errorf("missing expected defect kind %q; got defects=%+v", k, report.Defects)
 		}
 	}
+	for _, d := range report.Defects {
+		switch d.Kind {
+		case "rendered_isolated_heading_page":
+			if d.AnchorText == "" {
+				t.Errorf("isolated heading defect missing AnchorText: %+v", d)
+			}
+		case "rendered_field_error":
+			if d.AnchorText == "" {
+				t.Errorf("field error defect missing AnchorText: %+v", d)
+			}
+		case "rendered_figure_split_or_overflow":
+			if d.OverflowRatio < 0.55 || d.OverflowRatio > 0.95 {
+				t.Errorf("figure defect OverflowRatio out of [0.55,0.95]: %+v", d)
+			}
+		case "rendered_table_narrow_wrap":
+			if d.AnchorText == "" {
+				t.Errorf("table narrow wrap defect missing AnchorText: %+v", d)
+			}
+		}
+	}
 }
 
 func TestAuditPDFPagesCleanThesisHasZeroFalsePositives(t *testing.T) {
@@ -144,5 +167,80 @@ func TestExtractPageLayoutsFromRenderedDocx(t *testing.T) {
 	}
 	if len(pages) == 0 || extractor == "" {
 		t.Fatalf("unexpected ExtractPageLayouts result: len=%d extractor=%q", len(pages), extractor)
+	}
+}
+
+func TestExtractPageLayoutsSeparatesStderrAndPrefersPyMuPDF(t *testing.T) {
+	cands := resolveLayoutPythonCandidates("")
+	if len(cands) == 0 {
+		t.Skip("no python candidate found")
+	}
+	// 用候选 Python 生成一份极简 1 页 PDF（若本机已装 pymupdf）
+	pdfPath := filepath.Join(t.TempDir(), "mini.pdf")
+	genPy := ""
+	for _, c := range cands {
+		if strings.HasSuffix(strings.ToLower(c), "python.exe") || !strings.HasSuffix(strings.ToLower(c), ".bat") {
+			genScript := `import pymupdf, sys
+doc = pymupdf.open()
+p = doc.new_page()
+p.insert_text((72, 72), "Hello PyMuPDF Audit")
+doc.save(sys.argv[1])
+doc.close()
+`
+			sf, err := os.CreateTemp("", "gen_mini_*.py")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sp := sf.Name()
+			_, _ = sf.WriteString(genScript)
+			_ = sf.Close()
+			cmd := exec.CommandContext(context.Background(), c, sp, pdfPath)
+			err = cmd.Run()
+			_ = os.Remove(sp)
+			if err == nil {
+				genPy = c
+				break
+			}
+		}
+	}
+	if genPy == "" {
+		t.Skip("no local python with pymupdf installed")
+	}
+	// 验证 extractPageLayoutsWithPython 忽略 stderr 警告并正确返回 extractor=pymupdf
+	pages, extractor, err := extractPageLayoutsWithPython(context.Background(), genPy, pdfPath)
+	if err != nil {
+		t.Fatalf("extractPageLayoutsWithPython() error = %v", err)
+	}
+	if extractor != "pymupdf" {
+		t.Fatalf("extractor = %q, want %q", extractor, "pymupdf")
+	}
+	if len(pages) != 1 || !strings.Contains(pages[0].RawText, "Hello PyMuPDF Audit") {
+		t.Fatalf("unexpected extracted pages: %+v", pages)
+	}
+	// 验证 stderr 噪音不会污染 stdout JSON 解码（使用真实 Python 写 stderr + stdout JSON）
+	noisyScript := `import json, sys
+sys.stderr.write("WARNING: harmless font warning\n")
+sys.stdout.buffer.write(json.dumps(["page 1 ok"], ensure_ascii=False).encode("utf-8"))
+`
+	sf, err := os.CreateTemp("", "noisy_pdf_*.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := sf.Name()
+	defer os.Remove(sp)
+	_, _ = sf.WriteString(noisyScript)
+	_ = sf.Close()
+	cmd := exec.CommandContext(context.Background(), genPy, sp)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("noisy script failed: %v stderr=%s", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "WARNING") {
+		t.Fatalf("expected stderr warning captured separately, got %q", stderr.String())
+	}
+	parsed, err := parsePythonPDFTextOutput(stdout.Bytes())
+	if err != nil || len(parsed) != 1 || parsed[0] != "page 1 ok" {
+		t.Fatalf("parsePythonPDFTextOutput(stdout) = %+v, %v, want [page 1 ok]", parsed, err)
 	}
 }

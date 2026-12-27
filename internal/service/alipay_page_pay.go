@@ -141,7 +141,7 @@ type AlipayTradeRefundBizContent struct {
 	OutTradeNo   string `json:"out_trade_no"`
 	RefundAmount string `json:"refund_amount"`
 	RefundReason string `json:"refund_reason,omitempty"`
-	OutRefundNo  string `json:"out_refund_no"`
+	OutRequestNo string `json:"out_request_no"`
 }
 
 type AlipayNotifyResponse struct {
@@ -929,17 +929,25 @@ func (s *AlipayPagePayService) QueryTrade(orderNo string) (*AlipayTradeQueryResp
 }
 
 func (s *AlipayPagePayService) RefundTrade(orderNo string, refundAmount float64) (*AlipayTradeRefundResponse, error) {
+	return s.RefundTradeWithNo(orderNo, "", refundAmount)
+}
+
+// RefundTradeWithNo 使用指定的幂等退款请求号发起支付宝退款；refundNo 为空时生成默认单号。
+func (s *AlipayPagePayService) RefundTradeWithNo(orderNo, refundNo string, refundAmount float64) (*AlipayTradeRefundResponse, error) {
 	if !s.isAlipayConfigComplete() {
 		return nil, fmt.Errorf("alipay payment config is incomplete")
 	}
 
-	refundNo := fmt.Sprintf("refund_%s_%d", orderNo, time.Now().UnixNano())
+	refundNo = strings.TrimSpace(refundNo)
+	if refundNo == "" {
+		refundNo = fmt.Sprintf("refund_%s_%d", orderNo, time.Now().UnixNano())
+	}
 
 	bizContent := AlipayTradeRefundBizContent{
 		OutTradeNo:   orderNo,
 		RefundAmount: fmt.Sprintf("%.2f", refundAmount),
 		RefundReason: "用户退款",
-		OutRefundNo:  refundNo,
+		OutRequestNo: refundNo,
 	}
 
 	bizContentJSON, err := json.Marshal(bizContent)

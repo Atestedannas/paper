@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -917,5 +918,52 @@ func writeDocxEntries(t *testing.T, path string, entries map[string]string) {
 		if _, err := entry.Write([]byte(content)); err != nil {
 			t.Fatalf("write entry %s: %v", name, err)
 		}
+	}
+}
+
+func TestMergeRulePackCoversAllFields(t *testing.T) {
+	override := RulePack{}
+	v := reflect.ValueOf(&override).Elem()
+	typ := v.Type()
+	for i := 0; i < typ.NumField(); i++ {
+		f := v.Field(i)
+		name := typ.Field(i).Name
+		switch f.Kind() {
+		case reflect.String:
+			f.SetString("val_" + name)
+		case reflect.Int:
+			f.SetInt(int64(i + 1))
+		case reflect.Float64:
+			f.SetFloat(0.25 + float64(i)*0.01)
+		case reflect.Bool:
+			f.SetBool(true)
+		case reflect.Slice:
+			if f.Type().Elem().Kind() == reflect.String {
+				f.Set(reflect.ValueOf([]string{"s_" + name}))
+			} else {
+				t.Fatalf("unsupported slice field %s", name)
+			}
+		default:
+			t.Fatalf("unsupported field kind %s on %s", f.Kind(), name)
+		}
+	}
+	override.KeywordSeparatorCN = "，"
+	override.KeywordSeparatorEN = "; "
+
+	merged := mergeRulePack(RulePack{}, override)
+	mv := reflect.ValueOf(merged)
+	for i := 0; i < typ.NumField(); i++ {
+		name := typ.Field(i).Name
+		got := mv.Field(i).Interface()
+		want := v.Field(i).Interface()
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("mergeRulePack dropped field %s: got=%#v want=%#v", name, got, want)
+		}
+	}
+
+	// 验证 BlindReviewSet=true 且 BlindReview=false 可显式关闭 base.BlindReview
+	closed := mergeRulePack(RulePack{BlindReview: true}, RulePack{BlindReview: false, BlindReviewSet: true})
+	if closed.BlindReview || !closed.BlindReviewSet {
+		t.Fatalf("expected BlindReview explicitly disabled via BlindReviewSet, got %+v", closed)
 	}
 }

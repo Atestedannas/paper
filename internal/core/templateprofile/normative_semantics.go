@@ -30,10 +30,10 @@ var normativeSubjects = []struct{ text, role string }{
 	{"正文部分", "body"}, {"正文", "body"}, {"“摘要”", "abstract_title"}, {"“致谢”", "acknowledgements_title"}, {"ABSTRACT", "abstract_en"},
 }
 
-var normativePredicate = regexp.MustCompile(`^(?:选用模板中的样式所定义的|应当|应|须|必须|采用|使用|用|为|由|设置|：|:|字体|字号|行距|段前|段后|首行|左缩进|右缩进|悬挂|均|统一|不得|禁止|不应|不|并非|无需|可|建议|推荐|一般|通常|居中|居左|居右|加粗|英文|中文|[（(]|小[一二三四五]|[一二三四五]号|宋体|黑体)`)
-var normativeContinuation = regexp.MustCompile(`^(?:大纲级别(?:正文文本|[1-9]级)$|每段落首行缩进|段落首行缩进|单倍行距|行距|行间距|固定|最小值|字号|字体|首行|左缩进|右缩进|段前|段后|居中|居左|居右|左对齐|右对齐|两端对齐|加粗|不|并非|非加粗|不得|禁止|无需|可|建议|推荐|采用|使用|用|英文|西文|数字|中文|汉字|编号|宋体|黑体|仿宋|楷体|小[一二三四五]|[一二三四五]号|[0-9]+(?:\.[0-9]+)?倍)`)
+var normativePredicate = regexp.MustCompile(`^(?:选用模板中的样式所定义的|应当|应|须|必须|采用|使用|用|为|由|设置|：|:|字体|字号|行距|行间距|段前|段后|首行|段首空|左缩进|右缩进|悬挂|均|统一|不得|禁止|不应|不|并非|无需|可|建议|推荐|一般|通常|居中|居左|居右|加粗|英文|中文|[（(]|小[一二三四五1-5]|[一二三四五1-5]号|宋体|黑体)`)
+var normativeContinuation = regexp.MustCompile(`^(?:大纲级别(?:正文文本|[1-9]级)$|每段落首行缩进|段落首行缩进|段首空|单倍行距|多倍行(?:间)?距|行距|行间距|固定|最小值|字号|字体|首行|左缩进|右缩进|段前|段后|居中|居左|居右|左对齐|右对齐|两端对齐|加粗|不|并非|非加粗|不得|禁止|无需|可|建议|推荐|采用|使用|用|英文|西文|数字|中文|汉字|编号|宋体|黑体|仿宋|楷体|小[一二三四五1-5]|[一二三四五1-5]号|[0-9]+(?:\.[0-9]+)?倍)`)
 
-var normativeStandaloneSize = regexp.MustCompile(`(小[一二三四五]|[一二三四五])号`)
+var normativeStandaloneSize = regexp.MustCompile(`(小[一二三四五1-5]|[一二三四五1-5])号`)
 var normativeStandaloneCJKFont = regexp.MustCompile(`仿宋_GB2312|楷体_GB2312|宋体|黑体|仿宋|楷体`)
 var requirementListPrefix = regexp.MustCompile(`^(?:[（(][0-9一二三四五六七八九十]+[）)]|[0-9一二三四五六七八九十]+[.．、])`)
 var requirementExampleSuffix = regexp.MustCompile(`(?:示例|样例|例子)(?:如下)?(?:[（(][^）)]*[）)])?$`)
@@ -42,7 +42,7 @@ var requirementSizeRange = regexp.MustCompile(`(?:小?[一二三四五六七八�
 var requirementIndentRange = regexp.MustCompile(`(?:首行|左|右|悬挂)缩进(?:[0-9]+(?:\.[0-9]+)?|[一二三四五六七八九十两])(?:个字符|字符|个字|字)?[~～\-—–至到](?:[0-9]+(?:\.[0-9]+)?|[一二三四五六七八九十两])(?:个字符|字符|个字|字)`)
 var requirementAdaptiveFormulaLine = regexp.MustCompile(`^(?:(?:数学)?(?:公式|表达式)的?)?行(?:间)?距(?:可)?根据(?:该表达式)?需要(?:设置|采用)$`)
 var requirementReviewPrefix = regexp.MustCompile(`^(?:经确认|用户审订补充)(?:[（(][^（）():：]{1,40}[）)])?[:：]`)
-var requirementFormatValue = regexp.MustCompile(`字体|字号|行距|行间距|段前|段后|缩进|加粗|斜体|对齐|居中|居左|居右|[0-9]+(?:\.[0-9]+)?倍|(?:小?[一二三四五六七八九十]|初)号|仿宋|楷体|宋体|黑体|TimesNewRoman|Arial|Calibri`)
+var requirementFormatValue = regexp.MustCompile(`字体|字号|行距|行间距|段前|段后|缩进|段首空|加粗|斜体|对齐|居中|居左|居右|[0-9]+(?:\.[0-9]+)?倍|多倍行(?:间)?距|(?:小?[一二三四五六七八九十1-5]|初)号|仿宋|楷体|宋体|黑体|TimesNewRoman|Arial|Calibri`)
 var referenceTitleContentScope = regexp.MustCompile(`^(?:“参考文献”|「参考文献」|『参考文献』|"参考文献")(?:四个字|标题)(?:与章标题格式相同|格式与章标题相同)$`)
 var tocContentPlacement = regexp.MustCompile(`^(?:另起一?页|另页)(?:排在|置于|位于|放在).*(?:摘要|正文)(?:页|部分)?(?:之前|之后|前|后)$`)
 var tocContentHierarchy = regexp.MustCompile(`^(?:章|节|条|小节|附录)(?:、(?:章|节|条|小节|附录))*(?:分别)?按(?:相应|规定|各自)要求(?:标出|列出|编排)$`)

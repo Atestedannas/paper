@@ -1,11 +1,13 @@
 package renderverify
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -57,15 +59,17 @@ type LayoutAuditOptions struct {
 	PythonBin        string               `json:"python_bin,omitempty"`
 }
 
-// LayoutDefect 描述 PDF 体检检出的一条通用版面缺陷（含精确页码）。
+// LayoutDefect 描述 PDF 体检检出的一条通用版面缺陷（含精确页码与可选定向修复上下文）。
 type LayoutDefect struct {
-	Kind        string   `json:"kind"`
-	Severity    Severity `json:"severity"`
-	Page        int      `json:"page"`
-	Pages       []int    `json:"pages,omitempty"`
-	Message     string   `json:"message"`
-	AutoFixable bool     `json:"auto_fixable"`
-	Target      string   `json:"target,omitempty"`
+	Kind          string   `json:"kind"`
+	Severity      Severity `json:"severity"`
+	Page          int      `json:"page"`
+	Pages         []int    `json:"pages,omitempty"`
+	Message       string   `json:"message"`
+	AutoFixable   bool     `json:"auto_fixable"`
+	Target        string   `json:"target,omitempty"`
+	AnchorText    string   `json:"anchor_text,omitempty"`
+	OverflowRatio float64  `json:"overflow_ratio,omitempty"`
 }
 
 // LayoutAuditReport 汇总整份 PDF 的版面体检结果。
@@ -122,44 +126,73 @@ func ExtractPageLayouts(ctx context.Context, pdfPath string, pythonBin string) (
 }
 
 func resolveLayoutPythonCandidates(preferred string) []string {
-	var raw []string
-	if runtime.GOOS == "windows" {
-		raw = []string{
-			strings.TrimSpace(preferred),
-			strings.TrimSpace(os.Getenv("PDF_TEXT_PYTHON")),
-			strings.TrimSpace(os.Getenv("PDF_PREFLIGHT_PYTHON")),
-			"python",
-			"python3",
-		}
-	} else {
-		raw = []string{
-			strings.TrimSpace(preferred),
-			strings.TrimSpace(os.Getenv("PDF_TEXT_PYTHON")),
-			strings.TrimSpace(os.Getenv("PDF_PREFLIGHT_PYTHON")),
-			"python3",
-			"python",
-		}
-	}
 	seen := map[string]bool{}
 	var out []string
-	for _, cand := range raw {
+	add := func(cand string) {
+		cand = strings.TrimSpace(cand)
 		if cand == "" {
-			continue
+			return
 		}
-		resolved, err := exec.LookPath(cand)
+		key := cand
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(cand)
+		}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, cand)
+	}
+	addResolved := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		resolved, err := exec.LookPath(name)
 		if err != nil || resolved == "" {
-			continue
+			return
 		}
-		lower := strings.ToLower(resolved)
 		// 过滤 Windows Microsoft Store 伪 python3.exe 占位桩（直接退出码 9009 / 无第三方包）
-		if runtime.GOOS == "windows" && strings.Contains(lower, `\windowsapps\python`) {
+		if runtime.GOOS == "windows" && strings.Contains(strings.ToLower(resolved), `\windowsapps\python`) {
+			return
+		}
+		add(resolved)
+	}
+
+	// 显式指定与环境变量优先
+	addResolved(preferred)
+	addResolved(os.Getenv("PDF_TEXT_PYTHON"))
+	addResolved(os.Getenv("PDF_PREFLIGHT_PYTHON"))
+
+	// 按 PATH 顺序扫描真实可执行文件（Windows 上优先 python.exe，规避 pyenv-win\shims\python.bat 遮蔽）
+	names := []string{"python3", "python"}
+	if runtime.GOOS == "windows" {
+		names = []string{"python.exe"}
+	}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
 			continue
 		}
-		if seen[lower] {
-			continue
+		for _, name := range names {
+			cand := filepath.Join(dir, name)
+			if runtime.GOOS == "windows" && strings.Contains(strings.ToLower(cand), `\windowsapps\python`) {
+				continue
+			}
+			info, err := os.Stat(cand)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			add(cand)
 		}
-		seen[lower] = true
-		out = append(out, resolved)
+	}
+
+	if runtime.GOOS == "windows" {
+		addResolved("python")
+		addResolved("python3")
+	} else {
+		addResolved("python3")
+		addResolved("python")
 	}
 	return out
 }
@@ -169,10 +202,19 @@ import json, sys
 
 pdf_path = sys.argv[1]
 
+def _load_pymupdf():
+    try:
+        import pymupdf as _m
+    except ImportError:
+        import fitz as _m
+    if not hasattr(_m, "open"):
+        raise ImportError("not real PyMuPDF")
+    return _m
+
 def extract_with_fitz():
-    import fitz
+    pymupdf = _load_pymupdf()
     pages = []
-    with fitz.open(pdf_path) as doc:
+    with pymupdf.open(pdf_path) as doc:
         for i, p in enumerate(doc):
             w = float(p.rect.width)
             h = float(p.rect.height)
@@ -221,9 +263,9 @@ def extract_with_fitz():
                 "has_media": has_media,
                 "blocks": blocks,
                 "drawings": drawings,
-                "extractor": "fitz",
+                "extractor": "pymupdf",
             })
-    return "fitz", pages
+    return "pymupdf", pages
 
 def extract_with_pypdf():
     from pypdf import PdfReader
@@ -293,22 +335,45 @@ def extract_with_pypdf():
 
 try:
     extractor, pages = extract_with_fitz()
-except ModuleNotFoundError:
+except (ImportError, AttributeError):
     extractor, pages = extract_with_pypdf()
 
 sys.stdout.buffer.write(json.dumps({"extractor": extractor, "pages": pages}, ensure_ascii=False).encode("utf-8"))
 `
 
 func extractPageLayoutsWithPython(ctx context.Context, pythonBin string, pdfPath string) ([]PageLayout, string, error) {
-	out, err := exec.CommandContext(ctx, pythonBin, "-c", pythonExtractLayoutScript, pdfPath).CombinedOutput()
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	scriptFile, err := os.CreateTemp("", "layout_audit_*.py")
 	if err != nil {
-		return nil, "", fmt.Errorf("python pdf layout extract: %w (%s)", err, strings.TrimSpace(string(out)))
+		return nil, "", fmt.Errorf("create layout audit script: %w", err)
+	}
+	scriptPath := scriptFile.Name()
+	defer os.Remove(scriptPath)
+	if _, err := scriptFile.WriteString(pythonExtractLayoutScript); err != nil {
+		_ = scriptFile.Close()
+		return nil, "", fmt.Errorf("write layout audit script: %w", err)
+	}
+	if err := scriptFile.Close(); err != nil {
+		return nil, "", fmt.Errorf("close layout audit script: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, pythonBin, scriptPath, pdfPath)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		diag := strings.TrimSpace(stderr.String())
+		if diag == "" {
+			diag = strings.TrimSpace(stdout.String())
+		}
+		return nil, "", fmt.Errorf("python pdf layout extract: %w (%s)", err, diag)
 	}
 	var payload struct {
 		Extractor string       `json:"extractor"`
 		Pages     []PageLayout `json:"pages"`
 	}
-	if err := json.Unmarshal(out, &payload); err != nil {
+	if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
 		return nil, "", fmt.Errorf("decode python layout output: %w", err)
 	}
 	return payload.Pages, payload.Extractor, nil
@@ -446,6 +511,7 @@ func AuditPDFPages(pages []PageLayout, opts LayoutAuditOptions) LayoutAuditRepor
 					Message:     fmt.Sprintf("第 %d 页存在域引用错误（%s）", p.Page, errNeedle),
 					AutoFixable: true,
 					Target:      fmt.Sprintf("page:%d", p.Page),
+					AnchorText:  errNeedle,
 				})
 				break
 			}
@@ -486,6 +552,7 @@ func AuditPDFPages(pages []PageLayout, opts LayoutAuditOptions) LayoutAuditRepor
 					Message:     fmt.Sprintf("第 %d 页存在孤立标题页（%q 单独占页，下方留白）", p.Page, compactBody),
 					AutoFixable: true,
 					Target:      fmt.Sprintf("page:%d", p.Page),
+					AnchorText:  compactBody,
 				})
 			}
 		}
@@ -543,21 +610,23 @@ func AuditPDFPages(pages []PageLayout, opts LayoutAuditOptions) LayoutAuditRepor
 		for _, d := range bodyDrawings {
 			if (d.X1-d.X0) >= 60 && (d.Y1-d.Y0) >= 40 {
 				if d.X0 < marginMin-4 || d.X1 > w-marginMin+4 || d.Y1 > h-marginMin+4 {
+					ratio := computeOverflowScaleRatio(d, w, h, marginMin)
 					report.Defects = append(report.Defects, LayoutDefect{
-						Kind:        "rendered_figure_split_or_overflow",
-						Severity:    SeverityError,
-						Page:        p.Page,
-						Message:     fmt.Sprintf("第 %d 页存在图形包围盒越出安全版心边距 (x:[%.1f,%.1f], y:[%.1f,%.1f])", p.Page, d.X0, d.X1, d.Y0, d.Y1),
-						AutoFixable: true,
-						Target:      fmt.Sprintf("page:%d", p.Page),
+						Kind:          "rendered_figure_split_or_overflow",
+						Severity:      SeverityError,
+						Page:          p.Page,
+						Message:       fmt.Sprintf("第 %d 页存在图形包围盒越出安全版心边距 (x:[%.1f,%.1f], y:[%.1f,%.1f])", p.Page, d.X0, d.X1, d.Y0, d.Y1),
+						AutoFixable:   true,
+						Target:        fmt.Sprintf("page:%d", p.Page),
+						OverflowRatio: ratio,
 					})
 					break
 				}
 			}
 		}
 
-		// 6. 表格窄列异常竖排折行体检（仅在结构化坐标提取 fitz/pypdf 下启用，防止 rsc 逐字拆 span 误报）
-		if (p.Extractor == "fitz" || p.Extractor == "pypdf") && hasCrampedTableVerticalWrap(bodyBlocks) {
+		// 6. 表格窄列异常竖排折行体检（仅在结构化坐标提取 pymupdf/fitz/pypdf 下启用，防止 rsc 逐字拆 span 误报）
+		if (p.Extractor == "pymupdf" || p.Extractor == "fitz" || p.Extractor == "pypdf") && hasCrampedTableVerticalWrap(bodyBlocks) {
 			report.Defects = append(report.Defects, LayoutDefect{
 				Kind:        "rendered_table_narrow_wrap",
 				Severity:    SeverityError,
@@ -565,6 +634,7 @@ func AuditPDFPages(pages []PageLayout, opts LayoutAuditOptions) LayoutAuditRepor
 				Message:     fmt.Sprintf("第 %d 页检测到表格窄列异常竖排折行碎片", p.Page),
 				AutoFixable: true,
 				Target:      fmt.Sprintf("page:%d", p.Page),
+				AnchorText:  extractTableAnchorKeywords(bodyTexts),
 			})
 		}
 	}
@@ -597,13 +667,15 @@ func AuditPDFPages(pages []PageLayout, opts LayoutAuditOptions) LayoutAuditRepor
 		}
 		if startPage > 0 && endPage > 0 && startPage != endPage {
 			report.Defects = append(report.Defects, LayoutDefect{
-				Kind:        "rendered_figure_split_or_overflow",
-				Severity:    SeverityError,
-				Page:        startPage,
-				Pages:       []int{startPage, endPage},
-				Message:     fmt.Sprintf("图形/流程图 %q 跨越第 %d 页与第 %d 页被拆断", lm.Name, startPage, endPage),
-				AutoFixable: true,
-				Target:      fmt.Sprintf("page:%d-%d", startPage, endPage),
+				Kind:          "rendered_figure_split_or_overflow",
+				Severity:      SeverityError,
+				Page:          startPage,
+				Pages:         []int{startPage, endPage},
+				Message:       fmt.Sprintf("图形/流程图 %q 跨越第 %d 页与第 %d 页被拆断", lm.Name, startPage, endPage),
+				AutoFixable:   true,
+				Target:        fmt.Sprintf("page:%d-%d", startPage, endPage),
+				AnchorText:    lm.StartText,
+				OverflowRatio: 0.82,
 			})
 		}
 	}
@@ -680,4 +752,52 @@ func hasCrampedTableVerticalWrap(blocks []PageBlock) bool {
 
 func compactAuditText(s string) string {
 	return strings.Join(strings.Fields(s), "")
+}
+
+func computeOverflowScaleRatio(d PageRect, pageW, pageH, marginMin float64) float64 {
+	safeW := pageW - 2*marginMin
+	safeH := (pageH - 2*marginMin) * 0.90
+	dw := d.X1 - d.X0
+	dh := d.Y1 - d.Y0
+	ratio := 0.90
+	if dw > 0 && safeW > 0 && dw > safeW {
+		if r := safeW / dw; r < ratio {
+			ratio = r
+		}
+	}
+	if dh > 0 && safeH > 0 && dh > safeH {
+		if r := safeH / dh; r < ratio {
+			ratio = r
+		}
+	}
+	if ratio < 0.55 {
+		return 0.55
+	}
+	if ratio > 0.95 {
+		return 0.95
+	}
+	return ratio
+}
+
+func extractTableAnchorKeywords(bodyTexts []string) string {
+	var picked []string
+	seen := map[string]bool{}
+	for _, raw := range bodyTexts {
+		for _, line := range strings.Split(raw, "\n") {
+			c := compactAuditText(line)
+			n := len([]rune(c))
+			if n < 3 || n > 24 || seen[c] {
+				continue
+			}
+			if layoutWrapFragPattern.MatchString(c) {
+				continue
+			}
+			seen[c] = true
+			picked = append(picked, c)
+			if len(picked) >= 4 {
+				return strings.Join(picked, "|")
+			}
+		}
+	}
+	return strings.Join(picked, "|")
 }

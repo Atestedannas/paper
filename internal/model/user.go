@@ -20,9 +20,10 @@ type User struct {
 	// TokenVersion 会话版本。每次登录/登出/改密递增；JWT 中的版本与此不一致即视为旧会话。
 	TokenVersion int64 `gorm:"not null;default:0" json:"-"`
 
-	// 新用户试用额度
-	FreeChecks int  `gorm:"default:2" json:"free_checks"`      // 剩余免费检查次数
-	IsFreeUser bool `gorm:"default:false" json:"is_free_user"` // 管理员指定的免费用户，跳过所有付费检查
+	// 新用户试用额度与永久批量/单篇通用次数余额
+	FreeChecks int  `gorm:"default:2" json:"free_checks"`          // 剩余免费检查次数
+	PaperQuota int  `gorm:"not null;default:0" json:"paper_quota"` // 永久有效的账户次数余额（次卡包/卡密充值）
+	IsFreeUser bool `gorm:"default:false" json:"is_free_user"`     // 管理员指定的免费用户，跳过所有付费检查
 
 	// 第三方登录相关字段
 	WechatOpenID *string `gorm:"size:100;uniqueIndex" json:"wechat_open_id,omitempty"`

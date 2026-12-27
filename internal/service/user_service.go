@@ -24,6 +24,8 @@ type UserService interface {
 	CreateOrUpdateWechatUser(openID, nickname, unionID, avatar string, gender int) (*model.User, error)
 	CreateOrUpdateAlipayUser(userID, openID, nickname, avatar, gender string) (*model.User, error)
 	UpdateUser(user *model.User) error
+	UpdateUserProfile(userID uuid.UUID, updates map[string]interface{}) error
+	SetUserFreeFlag(userID uuid.UUID, isFree bool) error
 	ChangePassword(userID uuid.UUID, oldPassword, newPassword string) error
 	// 管理员相关功能
 	GetAllUsers(page, pageSize int) ([]model.User, int64, error)
@@ -191,15 +193,18 @@ func (s *userService) CreateOrUpdateWechatUser(openID, nickname, unionID, avatar
 			user.FreeChecks = 0
 		}
 	} else {
-		// 用户已存在，更新用户信息
-		user.FullName = nickname
-		user.Avatar = avatar
-		user.UpdatedAt = time.Now()
-
-		// 保存到数据库
-		if err := database.DB.Save(&user).Error; err != nil {
+		// 仅局部更新微信昵称与头像，避免全量 Save 覆盖 token_version / free_checks / role / status。
+		now := time.Now()
+		if err := database.DB.Model(&model.User{}).Where("id = ?", user.ID).Updates(map[string]interface{}{
+			"full_name":  nickname,
+			"avatar":     avatar,
+			"updated_at": now,
+		}).Error; err != nil {
 			return nil, fmt.Errorf("failed to update wechat user: %w", err)
 		}
+		user.FullName = nickname
+		user.Avatar = avatar
+		user.UpdatedAt = now
 	}
 
 	return &user, nil
@@ -235,27 +240,79 @@ func (s *userService) CreateOrUpdateAlipayUser(userID, openID, nickname, avatar,
 			user.FreeChecks = 0
 		}
 	} else {
-		// 用户已存在，更新用户信息
-		user.FullName = nickname
-		user.Avatar = avatar
-		user.UpdatedAt = time.Now()
-
-		// 保存到数据库
-		if err := database.DB.Save(&user).Error; err != nil {
+		// 仅局部更新支付宝昵称与头像，避免全量 Save 覆盖 token_version / free_checks / role / status。
+		now := time.Now()
+		if err := database.DB.Model(&model.User{}).Where("id = ?", user.ID).Updates(map[string]interface{}{
+			"full_name":  nickname,
+			"avatar":     avatar,
+			"updated_at": now,
+		}).Error; err != nil {
 			return nil, fmt.Errorf("failed to update alipay user: %w", err)
 		}
+		user.FullName = nickname
+		user.Avatar = avatar
+		user.UpdatedAt = now
 	}
 
 	return &user, nil
 }
 
-// UpdateUser 鏇存柊鐢ㄦ埛淇℃伅
+// UpdateUser 局部更新白名单基础字段，禁止覆盖 token_version / free_checks / password_hash 等并发或安全敏感列。
 func (s *userService) UpdateUser(user *model.User) error {
-	user.UpdatedAt = time.Now()
-	return database.DB.Save(user).Error
+	now := time.Now()
+	user.UpdatedAt = now
+	updates := map[string]interface{}{
+		"username":     user.Username,
+		"email":        strings.ToLower(strings.TrimSpace(user.Email)),
+		"full_name":    user.FullName,
+		"avatar":       user.Avatar,
+		"role":         user.Role,
+		"status":       user.Status,
+		"is_free_user": user.IsFreeUser,
+		"updated_at":   now,
+	}
+	return database.DB.Model(&model.User{}).Where("id = ?", user.ID).Updates(updates).Error
 }
 
-// ChangePassword 修改密码
+// UpdateUserProfile 仅允许更新个人资料白名单字段，绝不触碰权限、状态、token_version 或 free_checks。
+func (s *userService) UpdateUserProfile(userID uuid.UUID, updates map[string]interface{}) error {
+	allowed := map[string]bool{
+		"username":  true,
+		"email":     true,
+		"full_name": true,
+		"avatar":    true,
+	}
+	safeUpdates := make(map[string]interface{}, len(updates)+1)
+	for k, v := range updates {
+		if !allowed[k] {
+			continue
+		}
+		if k == "email" {
+			if emailStr, ok := v.(string); ok {
+				v = strings.ToLower(strings.TrimSpace(emailStr))
+			}
+		}
+		safeUpdates[k] = v
+	}
+	safeUpdates["updated_at"] = time.Now()
+	if err := database.DB.Model(&model.User{}).Where("id = ?", userID).Updates(safeUpdates).Error; err != nil {
+		if isUniqueConstraintError(err) {
+			return errors.New("username or email already exists")
+		}
+		return err
+	}
+	return nil
+}
+
+// SetUserFreeFlag 原子更新免费用户标记单列。
+func (s *userService) SetUserFreeFlag(userID uuid.UUID, isFree bool) error {
+	return database.DB.Model(&model.User{}).Where("id = ?", userID).Updates(map[string]interface{}{
+		"is_free_user": isFree,
+		"updated_at":   time.Now(),
+	}).Error
+}
+
+// ChangePassword 修改密码（原子更新密码哈希并递增 token_version，绝不覆盖 free_checks 等列）。
 func (s *userService) ChangePassword(userID uuid.UUID, oldPassword, newPassword string) error {
 	// 获取用户信息
 	user, err := s.GetUserByID(userID)
@@ -274,11 +331,11 @@ func (s *userService) ChangePassword(userID uuid.UUID, oldPassword, newPassword 
 		return err
 	}
 
-	// 更新密码
-	user.PasswordHash = string(hashedPassword)
-	user.UpdatedAt = time.Now()
-
-	return database.DB.Save(user).Error
+	return database.DB.Model(&model.User{}).Where("id = ?", userID).Updates(map[string]interface{}{
+		"password_hash": string(hashedPassword),
+		"token_version": gorm.Expr("token_version + 1"),
+		"updated_at":    time.Now(),
+	}).Error
 }
 
 // GetAllUsers 获取所有用户，支持分页（裁剪列表字段，移除不必要的 DirectPermissions 预加载）
@@ -306,7 +363,7 @@ func (s *userService) GetAllUsers(page, pageSize int) ([]model.User, int64, erro
 
 	// 获取分页数据，仅预加载轻量角色信息
 	if err := database.DB.
-		Select("id, username, email, full_name, avatar, status, role, free_checks, is_free_user, created_at, updated_at").
+		Select("id, username, email, full_name, avatar, status, role, free_checks, paper_quota, is_free_user, created_at, updated_at").
 		Where("status != ?", "deleted").
 		Preload("Roles", func(tx *gorm.DB) *gorm.DB {
 			return tx.Select("id, name, code")
@@ -383,13 +440,16 @@ func (s *userService) CreateUser(username, email, password string, role, status,
 		return nil, errors.New("service unavailable")
 	}
 
+	username = strings.TrimSpace(username)
+	email = strings.ToLower(strings.TrimSpace(email))
+
 	var existingUser model.User
 	err := database.DB.Where("username = ?", username).First(&existingUser).Error
 	if err == nil {
 		return nil, errors.New("username already exists")
 	}
 
-	err = database.DB.Where("email = ?", email).First(&existingUser).Error
+	err = database.DB.Where("LOWER(email) = ?", email).First(&existingUser).Error
 	if err == nil {
 		return nil, errors.New("email already exists")
 	}
@@ -413,6 +473,9 @@ func (s *userService) CreateUser(username, email, password string, role, status,
 	}
 
 	if err := database.DB.Create(user).Error; err != nil {
+		if isUniqueConstraintError(err) {
+			return nil, errors.New("username or email already exists")
+		}
 		return nil, errors.New("failed to create user")
 	}
 	if freeLimit == 0 && user.FreeChecks != 0 {

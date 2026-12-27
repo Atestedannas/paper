@@ -1,6 +1,7 @@
 package renderverify
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -572,6 +573,9 @@ func (e PythonPDFTextExtractor) ExtractPageTexts(pdfPath string) ([]string, erro
 }
 
 func (e PythonPDFTextExtractor) ExtractPageTextsContext(ctx context.Context, pdfPath string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	binary := strings.TrimSpace(e.Binary)
 	if binary == "" {
 		binary = strings.TrimSpace(os.Getenv("PDF_TEXT_PYTHON"))
@@ -583,19 +587,44 @@ func (e PythonPDFTextExtractor) ExtractPageTextsContext(ctx context.Context, pdf
 try:
     import pdfplumber
 except ModuleNotFoundError:
-    import fitz
-    with fitz.open(sys.argv[1]) as pdf:
+    try:
+        import pymupdf as _pymupdf
+    except ImportError:
+        import fitz as _pymupdf
+    if not hasattr(_pymupdf, "open"):
+        raise ImportError("not real PyMuPDF")
+    with _pymupdf.open(sys.argv[1]) as pdf:
         pages = [page.get_text(sort=True) for page in pdf]
 else:
     with pdfplumber.open(sys.argv[1]) as pdf:
         pages = [(page.extract_text() or "") for page in pdf.pages]
 sys.stdout.buffer.write(json.dumps(pages, ensure_ascii=False).encode("utf-8"))
 `
-	output, err := exec.CommandContext(ctx, binary, "-c", script, pdfPath).CombinedOutput()
+	scriptFile, err := os.CreateTemp("", "pdf_text_*.py")
 	if err != nil {
-		return nil, fmt.Errorf("pdfplumber extract: %w, output: %s", err, strings.TrimSpace(string(output)))
+		return nil, fmt.Errorf("create pdf text script: %w", err)
 	}
-	return parsePythonPDFTextOutput(output)
+	scriptPath := scriptFile.Name()
+	defer os.Remove(scriptPath)
+	if _, err := scriptFile.WriteString(script); err != nil {
+		_ = scriptFile.Close()
+		return nil, fmt.Errorf("write pdf text script: %w", err)
+	}
+	if err := scriptFile.Close(); err != nil {
+		return nil, fmt.Errorf("close pdf text script: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, binary, scriptPath, pdfPath)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		diag := strings.TrimSpace(stderr.String())
+		if diag == "" {
+			diag = strings.TrimSpace(stdout.String())
+		}
+		return nil, fmt.Errorf("pdf extract: %w, output: %s", err, diag)
+	}
+	return parsePythonPDFTextOutput(stdout.Bytes())
 }
 
 func parsePythonPDFTextOutput(output []byte) ([]string, error) {

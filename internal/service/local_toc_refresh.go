@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
@@ -53,11 +54,101 @@ func hasLocalLibreOfficeBinary() bool {
 	return false
 }
 
-func refreshLocalTOC(ctx context.Context, path string) (tocRefreshReport, error) {
-	binary := os.Getenv("PDF_TEXT_PYTHON")
-	if binary == "" {
-		binary = "python"
+var (
+	tocPythonOnce   sync.Once
+	tocPythonCached string
+)
+
+func resolveTOCPythonBinary(ctx context.Context) string {
+	if explicit := strings.TrimSpace(os.Getenv("PDF_TEXT_PYTHON")); explicit != "" {
+		return explicit
 	}
+	tocPythonOnce.Do(func() {
+		candidates := collectTOCPythonCandidates()
+		probeBase := context.Background()
+		probes := []string{
+			"import pymupdf; assert hasattr(pymupdf, 'open')",
+			"import fitz; assert hasattr(fitz, 'open')",
+			"import pypdf",
+		}
+		for _, code := range probes {
+			for _, bin := range candidates {
+				if pythonProbeCode(probeBase, bin, code) {
+					tocPythonCached = bin
+					return
+				}
+			}
+		}
+		if len(candidates) > 0 {
+			tocPythonCached = candidates[0]
+			return
+		}
+		tocPythonCached = "python"
+	})
+	if tocPythonCached != "" {
+		return tocPythonCached
+	}
+	return "python"
+}
+
+func collectTOCPythonCandidates() []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		key := p
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(p)
+		}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, p)
+	}
+	if preflight := strings.TrimSpace(os.Getenv("PDF_PREFLIGHT_PYTHON")); preflight != "" {
+		add(preflight)
+	}
+	names := []string{"python3", "python"}
+	if runtime.GOOS == "windows" {
+		names = []string{"python.exe"}
+	}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		for _, name := range names {
+			cand := filepath.Join(dir, name)
+			if runtime.GOOS == "windows" && strings.Contains(strings.ToLower(cand), `\windowsapps\python`) {
+				continue
+			}
+			info, err := os.Stat(cand)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			add(cand)
+		}
+	}
+	add("python")
+	return out
+}
+
+func pythonProbeCode(parent context.Context, binary, code string) bool {
+	if parent == nil {
+		parent = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, binary, "-c", code)
+	return cmd.Run() == nil
+}
+
+func refreshLocalTOC(ctx context.Context, path string) (tocRefreshReport, error) {
+	binary := resolveTOCPythonBinary(ctx)
 	options := renderverify.Options{
 		Enabled:  !strings.EqualFold(strings.TrimSpace(os.Getenv("LOCAL_TOC_REFRESH_ENABLED")), "false"),
 		Renderer: renderverify.LibreOfficeRenderer{}, TextExtractor: renderverify.PythonPDFTextExtractor{Binary: binary},
@@ -71,10 +162,7 @@ func refreshLocalTOC(ctx context.Context, path string) (tocRefreshReport, error)
 }
 
 func refreshHumanParityTOCAndPageCount(ctx context.Context, path string) (tocRefreshReport, error) {
-	binary := os.Getenv("PDF_TEXT_PYTHON")
-	if binary == "" {
-		binary = "python"
-	}
+	binary := resolveTOCPythonBinary(ctx)
 	options := renderverify.Options{
 		Enabled:       true,
 		Renderer:      renderverify.LibreOfficeRenderer{BookmarkDestinations: true},

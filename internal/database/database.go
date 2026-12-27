@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/paper-format-checker/backend/internal/config"
 	"github.com/paper-format-checker/backend/internal/model"
 	"gorm.io/driver/postgres"
@@ -91,6 +92,10 @@ func PerformMigration() error {
 	if err := migrateDatabase(); err != nil {
 		return fmt.Errorf("failed to migrate database: %w", err)
 	}
+	// 关键表与关键列断言，防止旧库升级漏列带病启动
+	if err := VerifyCriticalSchema(DB); err != nil {
+		return fmt.Errorf("critical schema verification failed: %w", err)
+	}
 
 	// 3. 插入初始数据
 	if err := RepairLegacyFormatTemplateConstraints(DB); err != nil {
@@ -155,6 +160,13 @@ func PerformMigration() error {
 	// 8.5 确保计费与支付设置相关表存在（防止旧库缺少 service_pricings 等表导致 500）
 	if err := DB.AutoMigrate(BillingAndPaymentModels()...); err != nil {
 		log.Printf("WARNING: 计费与支付表迁移失败: %v", err)
+	}
+
+	// 8.6 确保账户次数包、流水与批量任务表存在并幂等写入默认次卡包
+	if err := DB.AutoMigrate(QuotaAndBatchModels()...); err != nil {
+		log.Printf("WARNING: 次卡包与批量任务表迁移失败: %v", err)
+	} else {
+		EnsureDefaultQuotaPackages(DB)
 	}
 
 	// 9. 确保后台列表与鉴权黑名单性能索引存在（兼容首次建库顺序）
@@ -313,11 +325,15 @@ func migrateDatabase() error {
 		// RBAC 权限管理模型
 		&model.Role{},
 		&model.Permission{},
+		&model.Menu{},
+		&model.RoleMenu{},
 		&model.UserRole{},
 		&model.UserPermission{},
 		&model.RolePermission{},
 		&model.PermissionPackage{},
 		&model.PermissionPackagePermission{},
+		// 异常订单申诉闭环
+		&model.OrderAppeal{},
 
 		// 数据权限模型
 		&model.DataPermission{},
@@ -337,7 +353,50 @@ func migrateDatabase() error {
 		&model.CompiledTemplate{},
 		&model.PaperWorkflowJob{},
 		&model.PaperWorkflowIssue{},
+		&model.QuotaPackage{},
+		&model.UserQuotaLedger{},
+		&model.PaperBatchJob{},
+		&model.PaperBatchItem{},
 	)
+}
+
+// VerifyCriticalSchema 校验服务正常运行所依赖的关键表与关键列是否已就绪。
+func VerifyCriticalSchema(db *gorm.DB) error {
+	if db == nil {
+		return fmt.Errorf("database handle is nil")
+	}
+	migrator := db.Migrator()
+	requiredTables := []string{
+		"users",
+		"refresh_tokens",
+		"order_appeals",
+		"menus",
+		"role_menus",
+		"permissions",
+		"role_permissions",
+		"payment_records",
+	}
+	for _, table := range requiredTables {
+		if !migrator.HasTable(table) {
+			return fmt.Errorf("missing required table %q", table)
+		}
+	}
+
+	requiredColumns := []struct {
+		table  string
+		column string
+	}{
+		{table: "users", column: "token_version"},
+		{table: "refresh_tokens", column: "token_version"},
+		{table: "payment_records", column: "refund_no"},
+		{table: "payment_records", column: "refund_status"},
+	}
+	for _, item := range requiredColumns {
+		if !migrator.HasColumn(item.table, item.column) {
+			return fmt.Errorf("missing required column %s.%s", item.table, item.column)
+		}
+	}
+	return nil
 }
 
 // BillingAndPaymentModels 返回计费定价与支付设置相关的全量数据库模型，供迁移逻辑共用。
@@ -348,5 +407,60 @@ func BillingAndPaymentModels() []interface{} {
 		&model.PaymentSetting{},
 		&model.PaymentCertificate{},
 		&model.PaymentAuditLog{},
+	}
+}
+
+// QuotaAndBatchModels 返回账户次数包、次数流水与批量任务相关模型。
+func QuotaAndBatchModels() []interface{} {
+	return []interface{}{
+		&model.QuotaPackage{},
+		&model.UserQuotaLedger{},
+		&model.PaperBatchJob{},
+		&model.PaperBatchItem{},
+	}
+}
+
+// EnsureDefaultQuotaPackages 幂等初始化 3 档默认次卡包（仅当表为空时插入）。
+func EnsureDefaultQuotaPackages(db *gorm.DB) {
+	if db == nil {
+		return
+	}
+	var count int64
+	if err := db.Model(&model.QuotaPackage{}).Count(&count).Error; err != nil || count > 0 {
+		return
+	}
+	defaults := []model.QuotaPackage{
+		{
+			ID:          uuid.New(),
+			Name:        "10 次体验包",
+			QuotaCount:  10,
+			Price:       49,
+			Description: "适合临时多篇排版，单篇折合 ¥4.90，永久有效",
+			IsActive:    true,
+			SortOrder:   10,
+		},
+		{
+			ID:          uuid.New(),
+			Name:        "30 次工作室包",
+			QuotaCount:  30,
+			Price:       129,
+			Description: "适合班级互助/小型工作室，单篇折合 ¥4.30，永久有效",
+			IsActive:    true,
+			SortOrder:   20,
+		},
+		{
+			ID:          uuid.New(),
+			Name:        "100 次代理大包",
+			QuotaCount:  100,
+			Price:       369,
+			Description: "适合高频代排渠道，单篇折合 ¥3.69，永久有效",
+			IsActive:    true,
+			SortOrder:   30,
+		},
+	}
+	for _, pkg := range defaults {
+		if err := db.Create(&pkg).Error; err != nil {
+			log.Printf("WARNING: 初始化默认次卡包 %q 失败: %v", pkg.Name, err)
+		}
 	}
 }

@@ -61,7 +61,7 @@ func (h *ContactHandler) requireAdminAccess(c *gin.Context) bool {
 		return false
 	}
 
-	if service.UserHasAdminRole(c.Request.Context(), database.DB, userUUID, user.Role) {
+	if service.UserCanAccessAdmin(c.Request.Context(), database.DB, userUUID, user.Role) {
 		return true
 	}
 
@@ -162,11 +162,9 @@ func (h *ContactHandler) GetContactMessages(c *gin.Context) {
 		dbQuery = dbQuery.Where("status = ?", statusFilter)
 	}
 	if queryText != "" {
-		like := "%" + strings.ToLower(queryText) + "%"
-		dbQuery = dbQuery.Where(
-			"LOWER(name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(subject) LIKE ? OR LOWER(message) LIKE ?",
-			like, like, like, like,
-		)
+		if cond, args := database.BuildMultiColSearch(database.DB, []string{"name", "email", "subject", "message"}, queryText); cond != "" {
+			dbQuery = dbQuery.Where(cond, args...)
+		}
 	}
 
 	if err := dbQuery.Count(&total).Error; err != nil {
@@ -284,7 +282,19 @@ func (h *ContactHandler) UpdateContactMessage(c *gin.Context) {
 		return
 	}
 
-	utils.SuccessResponse(c, "更新成功", message)
+	msg := "更新成功"
+	if trimmedReply != "" {
+		subject := "【论文格式修正系统】客服已回复您的留言：" + message.Subject
+		body := "您好！\r\n\r\n您在「联系我们」提交的留言（主题：" + message.Subject + "）已收到客服回复：\r\n\r\n" +
+			trimmedReply + "\r\n\r\n如有其他问题，欢迎继续留言或登录系统联系我们。\r\n"
+		if service.NotifyUserEmailAsync("CONTACT_REPLY_EMAIL", message.Email, subject, body) {
+			msg = "回复已保存并已异步发送邮件通知用户"
+		} else {
+			msg = "回复已保存（当前未配置 SMTP 发件或邮箱不可用，请通过其他方式联系用户）"
+		}
+	}
+
+	utils.SuccessResponse(c, msg, message)
 }
 
 // DeleteContactMessage 删除联系消息

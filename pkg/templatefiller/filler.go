@@ -339,15 +339,15 @@ func parseCoverLineIntoFields(fields *CoverFields, text string) {
 		re    *regexp.Regexp
 		field *string
 	}{
-		{regexp.MustCompile(`(?:棰樼洰|璁烘枃棰樼洰|璁捐棰樼洰)[:锛歖?\s*(.+)$`), &fields.Title},
-		{regexp.MustCompile(`(?:鍓爣棰榺鍓|棰樼洰琛ュ厖)[:锛歖?\s*(.+)$`), &fields.Subtitle},
-		{regexp.MustCompile(`(?:瀛﹂櫌|闄㈢郴|鎵€鍦ㄥ闄?[:锛歖?\s*(.+)$`), &fields.College},
-		{regexp.MustCompile(`(?:涓撲笟|鎵€鍦ㄤ笓涓?[:锛歖?\s*(.+)$`), &fields.Major},
-		{regexp.MustCompile(`(?:鐝骇|骞寸骇鐝骇)[:锛歖?\s*(.+)$`), &fields.Grade},
-		{regexp.MustCompile(`(?:瀛﹀彿)[:锛歖?\s*([A-Za-z0-9\-]+)$`), &fields.StudentID},
-		{regexp.MustCompile(`(?:濮撳悕|瀛︾敓濮撳悕)[:锛歖?\s*([^\s]{2,8})$`), &fields.Name},
-		{regexp.MustCompile(`(?:鎸囧鏁欏笀|瀵煎笀|鎸囧鑰佸笀)[:锛歖?\s*([^\s]{2,20})$`), &fields.Advisor},
-		{regexp.MustCompile(`((?:20\d{2})\s*骞碶s*\d{1,2}\s*鏈?`), &fields.Date},
+		{regexp.MustCompile(`^(?:题目|论文题目|设计题目)[:：]?\s*(.+)$`), &fields.Title},
+		{regexp.MustCompile(`^(?:副标题|副题|题目补充)[:：]?\s*(.+)$`), &fields.Subtitle},
+		{regexp.MustCompile(`^(?:学院|院系|所在学院)[:：]?\s*(.+)$`), &fields.College},
+		{regexp.MustCompile(`^(?:专业|所在专业)[:：]?\s*(.+)$`), &fields.Major},
+		{regexp.MustCompile(`^(?:班级|年级班级)[:：]?\s*(.+)$`), &fields.Grade},
+		{regexp.MustCompile(`^(?:学号)[:：]?\s*([A-Za-z0-9\-]+)$`), &fields.StudentID},
+		{regexp.MustCompile(`^(?:姓名|学生姓名)[:：]?\s*([^\s]{2,8})$`), &fields.Name},
+		{regexp.MustCompile(`^(?:指导教师|导师|指导老师)[:：]?\s*([^\s]{2,20})$`), &fields.Advisor},
+		{regexp.MustCompile(`((?:20\d{2})\s*年\s*\d{1,2}\s*月)`), &fields.Date},
 	}
 	for _, pair := range pairs {
 		m := pair.re.FindStringSubmatch(normalized)
@@ -383,7 +383,7 @@ func isMeaningfulCoverValue(v string) bool {
 			return false
 		}
 	}
-	placeholderOnly := regexp.MustCompile(`^[xX锛縚路\.鈥擻-]+$`)
+	placeholderOnly := regexp.MustCompile("^[xX？_·\\.—\\-]+$")
 	if placeholderOnly.MatchString(flat) {
 		return false
 	}
@@ -405,17 +405,17 @@ func looksLikePaperTitle(text string) bool {
 	if !isMeaningfulCoverValue(text) {
 		return false
 	}
-	if strings.Contains(text, "鏈姣曚笟璁烘枃") || strings.Contains(text, "鏈姣曚笟璁捐") {
+	if strings.Contains(text, "本科毕业论文") || strings.Contains(text, "本科毕业设计") {
 		return false
 	}
-	if strings.Contains(text, "閲嶅簡浜烘枃绉戞妧瀛﹂櫌") {
+	if strings.Contains(text, "重庆人文科技学院") {
 		return false
 	}
-	if strings.Contains(text, "鎽樿") || strings.Contains(text, "鐩綍") || strings.Contains(text, "鍙傝€冩枃鐚?) {
+	if strings.Contains(text, "摘要") || strings.Contains(text, "目录") || strings.Contains(text, "参考文献") {
 		return false
 	}
-	if strings.Contains(text, "棰樼洰") || strings.Contains(text, "瀛﹂櫌") || strings.Contains(text, "涓撲笟") ||
-		strings.Contains(text, "鐝骇") || strings.Contains(text, "瀛﹀彿") || strings.Contains(text, "濮撳悕") {
+	if strings.Contains(text, "题目") || strings.Contains(text, "学院") || strings.Contains(text, "专业") ||
+		strings.Contains(text, "班级") || strings.Contains(text, "学号") || strings.Contains(text, "姓名") {
 		return false
 	}
 	runes := []rune(text)
@@ -427,7 +427,7 @@ func looksLikeSubtitle(text string) bool {
 	if !isMeaningfulCoverValue(text) {
 		return false
 	}
-	return strings.Contains(text, "鈥斺€?) || strings.Contains(text, "--") || strings.Contains(text, "鈥斺€斾互")
+	return strings.Contains(text, "——") || strings.Contains(text, "--") || strings.Contains(text, "——以")
 }
 
 func synthesizeTOCSection(cls ClassificationResult, existing *SectionContent) *SectionContent {
@@ -501,7 +501,7 @@ func tocSectionHasMeaningfulContent(existing *SectionContent) bool {
 		if flat == "" {
 			continue
 		}
-		if strings.Contains(flat, "鐩綍灏嗗湪鎵撳紑鏂囨。鍚庤嚜鍔ㄦ洿鏂?) {
+		if strings.Contains(flat, "目录将在打开文档后自动更新") {
 			continue
 		}
 		return true
@@ -744,7 +744,7 @@ func (tf *TemplateFiller) GetTemplatePath(templateID string) string {
 	candidates := []string{
 		filepath.Join(tf.TemplateDir, templateID+"_prepared.docx"),
 		filepath.Join(tf.TemplateDir, templateID+".docx"),
-		filepath.Join(tf.TemplateDir, templateID+"_鏈璁烘枃.docx"),
+		filepath.Join(tf.TemplateDir, templateID+"_本科论文.docx"),
 	}
 	for _, p := range candidates {
 		if _, err := os.Stat(p); err == nil {

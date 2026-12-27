@@ -109,6 +109,54 @@ func TestExemplarClusterRealCQAndLuTemplates(t *testing.T) {
 	}
 }
 
+func TestDetectDynamicChapterHeader_StyleRefAndExtendedSentences(t *testing.T) {
+	t.Run("single header with STYLEREF 1 sets dynamic chapter header and prefix", func(t *testing.T) {
+		prof := &Profile{}
+		headers := []templatePart{
+			{
+				Name: "word/header1.xml",
+				XML: `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` +
+					`<w:p><w:r><w:t>某某理工大学毕业设计</w:t></w:r><w:r><w:tab/></w:r>` +
+					`<w:r><w:fldChar w:fldCharType="begin"/></w:r>` +
+					`<w:r><w:instrText xml:space="preserve"> STYLEREF 1 \n </w:instrText></w:r>` +
+					`<w:r><w:fldChar w:fldCharType="separate"/></w:r>` +
+					`<w:r><w:t>1 绪论</w:t></w:r>` +
+					`<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:hdr>`,
+			},
+		}
+		detectDynamicChapterHeaderFromParts(prof, headers)
+		if !prof.RulePack.DynamicChapterHeader {
+			t.Fatalf("expected DynamicChapterHeader=true for single STYLEREF 1 header")
+		}
+		if prof.RulePack.HeaderLeftText != "某某理工大学毕业设计" {
+			t.Fatalf("HeaderLeftText = %q, want 某某理工大学毕业设计", prof.RulePack.HeaderLeftText)
+		}
+	})
+
+	t.Run("chinese requirement sentences set dynamic header and even header text", func(t *testing.T) {
+		tplPath := filepath.Join(t.TempDir(), "header_req.docx")
+		writeDocxEntries(t, tplPath, map[string]string{
+			"word/styles.xml": `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="a"><w:name w:val="Normal"/></w:style></w:styles>`,
+			"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+				`<w:p><w:r><w:t>奇数页页眉为本章标题，偶数页页眉为“示例大学本科毕业论文”。</w:t></w:r></w:p>` +
+				`</w:body></w:document>`,
+		})
+		prof, err := Build(context.Background(), tplPath, Options{})
+		if err != nil {
+			t.Fatalf("Build error = %v", err)
+		}
+		if !prof.RulePack.DynamicChapterHeader {
+			t.Fatalf("expected DynamicChapterHeader=true from sentence requirement")
+		}
+		if prof.RulePack.HeaderLeftText != "示例大学本科毕业论文" {
+			t.Fatalf("HeaderLeftText = %q, want 示例大学本科毕业论文", prof.RulePack.HeaderLeftText)
+		}
+		if !prof.HeaderEven.Exists || prof.HeaderEven.Text != "示例大学本科毕业论文" {
+			t.Fatalf("HeaderEven = %+v, want Exists=true Text=示例大学本科毕业论文", prof.HeaderEven)
+		}
+	})
+}
+
 func TestExemplarClusterMultiSchoolCoreRoles(t *testing.T) {
 	cases := []struct {
 		code string

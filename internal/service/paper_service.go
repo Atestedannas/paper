@@ -1231,8 +1231,9 @@ func (s PaperService) GetPaperHistoryByUserID(userID uuid.UUID, page, pageSize i
 
 	dbQuery := database.DB.Model(&model.Paper{}).Where("user_id = ?", userID)
 	if trimmed := strings.TrimSpace(queryText); trimmed != "" {
-		like := "%" + strings.ToLower(trimmed) + "%"
-		dbQuery = dbQuery.Where("LOWER(title) LIKE ? OR LOWER(file_name) LIKE ?", like, like)
+		if cond, args := database.BuildMultiColSearch(database.DB, []string{"title", "file_name"}, trimmed); cond != "" {
+			dbQuery = dbQuery.Where(cond, args...)
+		}
 	}
 
 	var total int64
@@ -1538,9 +1539,9 @@ func (s PaperService) ExportCorrectedPaper(userID, paperID uuid.UUID) (string, e
 					log.Printf("鉁?Python鏈嶅姟鏍煎紡淇鎴愬姛: %s", newFilePath)
 					return newFilePath, nil
 				} else {
-					log.Printf("鉂?Python鏈嶅姟鏍煎紡淇澶辫触: %v", err)
-					log.Println("鎻愮ず: 璇风‘淇漃ython鏈嶅姟宸插惎鍔?(python backend/python_service/src/server.py)")
-					return "", fmt.Errorf("鏍煎紡淇澶辫触: %w", err)
+					log.Printf("❌ Python服务格式修正失败: %v", err)
+					log.Println("提示: 请确保Python服务已启动 (python backend/python_service/src/server.py)")
+					return "", fmt.Errorf("格式修正失败: %w", err)
 				}
 			}
 		}
@@ -1549,13 +1550,7 @@ func (s PaperService) ExportCorrectedPaper(userID, paperID uuid.UUID) (string, e
 	return "", fmt.Errorf("corrected file not found for paper %s", paperID)
 }
 
-// ComparePaperFormats 瀵规瘮璁烘枃鏍煎紡
-func (s PaperService) ComparePaperFormats(userID, paperID, checkResultID uuid.UUID) (interface{}, error) {
-	// TODO: 瀹炵幇鏍煎紡瀵规瘮閫昏緫
-	return nil, nil
-}
-
-// ExportCheckReport 瀵煎嚭妫€鏌ユ姤鍛?
+// ExportCheckReport 导出检查报告
 func (s PaperService) ExportCheckReport(userID, checkResultID uuid.UUID) (string, error) {
 	reportData, err := s.buildCheckReportData(userID, checkResultID)
 	if err != nil {

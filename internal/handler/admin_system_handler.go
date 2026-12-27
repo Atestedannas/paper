@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -293,7 +295,10 @@ func (h *AdminSystemHandler) TestEmailSettings(c *gin.Context) {
 	var req struct {
 		TestEmail string `json:"test_email"`
 	}
-	_ = c.ShouldBindJSON(&req)
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		utils.ErrorResponse(c, http.StatusBadRequest, "请求参数格式错误", err.Error())
+		return
+	}
 	emailSvc := service.NewEmailService()
 	if err := emailSvc.SendTestEmail(c.Request.Context(), req.TestEmail); err != nil {
 		utils.ErrorResponse(c, http.StatusBadRequest, err.Error(), "")

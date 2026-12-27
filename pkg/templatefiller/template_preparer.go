@@ -154,15 +154,15 @@ func prepareDocumentXML(xmlContent []byte) ([]byte, error) {
 }
 
 type coverTablePair struct {
-	titleTable  string // Table 1: 妫版娲?+ 閸擃垱鐖ｆ０?
-	fieldsTable string // Table 2: 鐎涳箓娅?娑撴挷绗?閻濐厾楠?etc.
-	titlePara   string // "閺堫剛顫栧В鏇氱瑹鐠佺儤鏋?鐠佹崘顓? paragraph
+	titleTable  string // 表1：题目 + 副标题
+	fieldsTable string // 表2：学院 / 专业 / 班级 等
+	titlePara   string // "本科毕业论文/设计" 段落
 }
 
 func extractCoverSection(content string) (*coverTablePair, string, error) {
 	result := &coverTablePair{}
 
-	// Find the main title paragraph "閺堫剛顫栧В鏇氱瑹鐠佺儤鏋?鐠佹崘顓?
+	// 查找主标题段落 "本科毕业论文"
 	titleParaStart := findParagraphContaining(content, "本科毕业论文")
 	if titleParaStart >= 0 {
 		titleParaEnd := findMatchingCloseFromStart(content, titleParaStart, "w:p")
@@ -210,9 +210,9 @@ func extractCoverSection(content string) (*coverTablePair, string, error) {
 }
 
 func insertPlaceholdersInTitleTable(tblXML string) string {
-	// The title table has rows with:
-	// Row 1: "妫版娲? label | title content (XXXXXXX...)
-	// Row 2 (or same row): subtitle (閳ユ柡鈧柧浜扻XXX娑撹桨绶?
+	// 标题表包含：
+	// 第1行："题目" 标签 | 标题内容 (XXXXXXX...)
+	// 第2行（或同行）：副标题（——XXXXXX...）
 	//
 	// Strategy: work at the row level, find label cell and value cell,
 	// replace value cell content with placeholder.
@@ -228,18 +228,18 @@ func insertPlaceholdersInTitleTable(tblXML string) string {
 
 		labelText := extractCombinedLabelText(cells)
 		labelClean := strings.ReplaceAll(labelText, " ", "")
-		labelClean = strings.ReplaceAll(labelClean, "閵嗏偓", "")
+		labelClean = strings.ReplaceAll(labelClean, "\u3000", "")
 		valueCell := cells[len(cells)-1]
 
-		if strings.Contains(labelClean, "妫版娲?) {
-			// This row's value cell contains the title
+		if strings.Contains(labelClean, "题目") {
+			// 该行数值单元格存放论文题目
 			newValueCell := replaceAllTextInCell(valueCell, "{{COVER_TITLE}}")
 			newRow := strings.Replace(row, valueCell, newValueCell, 1)
 			result = strings.Replace(result, row, newRow, 1)
 		} else if i > 0 {
-			// Check if this row contains the subtitle (閳ユ柡鈧柧浜扻X娑撹桨绶?pattern)
+			// 检查是否包含副标题（—— / XXXX 模式）
 			valueText := extractAllCellText(valueCell)
-			if strings.Contains(valueText, "閳ユ柡鈧?) || strings.Contains(valueText, "XXXX") {
+			if strings.Contains(valueText, "——") || strings.Contains(valueText, "XXXX") {
 				newLastCell := replaceAllTextInCell(valueCell, "{{COVER_SUBTITLE}}")
 				newRow := strings.Replace(row, valueCell, newLastCell, 1)
 				result = strings.Replace(result, row, newRow, 1)
@@ -272,12 +272,12 @@ func insertPlaceholdersInFieldsTable(tblXML string) string {
 		labels      []string
 		placeholder string
 	}{
-		{[]string{"鐎涳箓娅?, "闂勩垻閮?}, "{{COVER_COLLEGE}}"},
-		{[]string{"娑撴挷绗?}, "{{COVER_MAJOR}}"},
-		{[]string{"閻濐厾楠?}, "{{COVER_GRADE}}"},
-		{[]string{"鐎涳箑褰?}, "{{COVER_STUDENT_ID}}"},
-		{[]string{"婵挸鎮?}, "{{COVER_STUDENT_NAME}}"},
-		{[]string{"閹稿洤顕遍弫娆忕瑎", "鐎电厧绗€"}, "{{COVER_ADVISOR}}"},
+		{[]string{"学院", "院系"}, "{{COVER_COLLEGE}}"},
+		{[]string{"专业"}, "{{COVER_MAJOR}}"},
+		{[]string{"班级"}, "{{COVER_GRADE}}"},
+		{[]string{"学号"}, "{{COVER_STUDENT_ID}}"},
+		{[]string{"姓名"}, "{{COVER_STUDENT_NAME}}"},
+		{[]string{"指导教师", "导师"}, "{{COVER_ADVISOR}}"},
 	}
 
 	result := tblXML
@@ -291,7 +291,7 @@ func insertPlaceholdersInFieldsTable(tblXML string) string {
 
 		labelText := extractCombinedLabelText(cells)
 		labelClean := strings.ReplaceAll(labelText, " ", "")
-		labelClean = strings.ReplaceAll(labelClean, "閵嗏偓", "")
+		labelClean = strings.ReplaceAll(labelClean, "\u3000", "")
 		valueCell := cells[len(cells)-1]
 
 		for _, lp := range labelToPlaceholder {
@@ -306,7 +306,7 @@ func insertPlaceholdersInFieldsTable(tblXML string) string {
 				continue
 			}
 
-			// Real cover templates often split labels like "鐎?闂? or "妫?閻?
+			// 真实封面模板常将标签（如“学 院”“题 目”）拆到多个窄单元格，最后一格存放内容
 			// across multiple narrow cells, while the final cell holds the value.
 			newValueCell := replaceAllTextInCell(valueCell, lp.placeholder)
 			result = strings.Replace(result, row, strings.Replace(row, valueCell, newValueCell, 1), 1)
@@ -481,7 +481,7 @@ func writeDocumentOpening(b *strings.Builder) {
 }
 
 func writeCoverPage(b *strings.Builder, tables *coverTablePair) {
-	// Title: "閺堫剛顫栧В鏇氱瑹鐠佺儤鏋?鐠佹崘顓?
+	// 标题："本科毕业论文/设计"
 	if tables.titlePara != "" {
 		// Remove any w:pict elements (annotation shapes) from the title paragraph
 		cleaned := removePictElements(tables.titlePara)
@@ -489,9 +489,9 @@ func writeCoverPage(b *strings.Builder, tables *coverTablePair) {
 		b.WriteString("\n")
 	} else {
 		b.WriteString(`<w:p><w:pPr><w:jc w:val="center"/></w:pPr>`)
-		b.WriteString(`<w:r><w:rPr><w:rFonts w:ascii="姒涙垳缍? w:eastAsia="姒涙垳缍?/>`)
+		b.WriteString(`<w:r><w:rPr><w:rFonts w:ascii="黑体" w:eastAsia="黑体"/>`)
 		b.WriteString(`<w:b/><w:sz w:val="72"/><w:szCs w:val="72"/></w:rPr>`)
-		b.WriteString(`<w:t xml:space="preserve">閺堫剛顫栧В鏇氱瑹鐠佺儤鏋?鐠佹崘顓?/w:t></w:r></w:p>`)
+		b.WriteString(`<w:t xml:space="preserve">本科毕业论文/设计</w:t></w:r></w:p>`)
 		b.WriteString("\n")
 	}
 
@@ -511,7 +511,7 @@ func writeCoverPage(b *strings.Builder, tables *coverTablePair) {
 
 	// Date placeholder
 	b.WriteString(`<w:p><w:pPr><w:jc w:val="center"/></w:pPr>`)
-	b.WriteString(`<w:r><w:rPr><w:rFonts w:ascii="鐎瑰缍? w:eastAsia="鐎瑰缍?/>`)
+	b.WriteString(`<w:r><w:rPr><w:rFonts w:ascii="宋体" w:eastAsia="宋体"/>`)
 	b.WriteString(`<w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr>`)
 	b.WriteString(`<w:t xml:space="preserve">{{COVER_DATE}}</w:t></w:r></w:p>`)
 	b.WriteString("\n")
@@ -726,29 +726,29 @@ func findRealWTStart(s string) int {
 
 func fontSizeToHalfPoints(desc string) int {
 	switch desc {
-	case "閸掓繂褰?:
+	case "初号":
 		return 84
-	case "鐏忓繐鍨?:
+	case "小初", "小初号":
 		return 72
-	case "娑撯偓閸?:
+	case "一号":
 		return 52
-	case "鐏忓繋绔撮崣?:
+	case "小一", "小一号":
 		return 48
-	case "娴滃苯褰?:
+	case "二号":
 		return 44
-	case "鐏忓繋绨╅崣?:
+	case "小二", "小二号":
 		return 36
-	case "娑撳褰?:
+	case "三号":
 		return 32
-	case "鐏忓繋绗侀崣?:
+	case "小三", "小三号":
 		return 30
-	case "閸ユ稑褰?:
+	case "四号":
 		return 28
-	case "鐏忓繐娲撻崣?:
+	case "小四", "小四号":
 		return 24
-	case "娴滄柨褰?:
+	case "五号":
 		return 21
-	case "鐏忓繋绨查崣?:
+	case "小五", "小五号":
 		return 18
 	default:
 		return 24

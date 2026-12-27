@@ -12,6 +12,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/paper-format-checker/backend/internal/config"
+	"github.com/paper-format-checker/backend/internal/database"
 	"github.com/paper-format-checker/backend/internal/model"
 	"github.com/paper-format-checker/backend/internal/service"
 	"gorm.io/gorm"
@@ -42,15 +43,21 @@ func resolveAdminResource(path string) string {
 		return "support"
 	case "users":
 		return "user"
-	case "papers":
+	case "papers", "paper-history", "batch":
 		return "paper"
-	case "orders", "order":
+	case "orders", "order", "order-appeals":
 		return "order"
-	case "roles", "permissions", "permission-packages", "role-permission-assign", "user-role-assign", "user-permission-assign":
+	case "roles", "permissions", "permission-packages", "role-permission-assign", "user-role-assign", "user-permission-assign", "acl", "casbin", "data-rules":
 		return "rbac"
-	case "menus", "settings", "stats", "dashboard":
+	case "promo-codes":
+		return "promo-code"
+	case "billing":
+		return "billing"
+	case "support":
+		return "support"
+	case "menus", "settings", "stats", "dashboard", "upload":
 		return "system"
-	case "templates":
+	case "templates", "standards":
 		return "template"
 	case "universities":
 		return "university"
@@ -60,6 +67,14 @@ func resolveAdminResource(path string) string {
 		}
 		return segment
 	}
+}
+
+func abortSessionKicked(c *gin.Context) {
+	if c != nil && c.Request != nil && c.Request.Body != nil && c.Request.ContentLength > 0 && c.Request.ContentLength <= 64*1024 {
+		_, _ = io.CopyN(io.Discard, c.Request.Body, c.Request.ContentLength)
+	}
+	utils.ErrorResponse(c, http.StatusUnauthorized, "账号已在其他位置登录，当前会话已下线", "session_kicked")
+	c.Abort()
 }
 
 func isAdminRBACSelfMenuPath(path string) bool {
@@ -162,7 +177,7 @@ func AuthMiddleware(config *config.Config, db *gorm.DB) gin.HandlerFunc {
 		// 会话版本校验：后一次登录（或登出/改密）递增用户版本后，
 		// 之前签发的 JWT 即使签名与有效期都正常也必须失效。
 		if claims.TokenVersion != user.TokenVersion {
-			abortUnauthorized(c, "登录已失效，请在当前位置重新登录")
+			abortSessionKicked(c)
 			return
 		}
 
@@ -317,18 +332,18 @@ func ConditionalAuthMiddleware(config *config.Config, db *gorm.DB, serviceType S
 	return AuthMiddleware(config, db)
 }
 
-// AdminMiddleware 管理员权限中间件
+// AdminMiddleware 管理员权限中间件（支持 admin/super_admin 及任意已分配后台菜单或权限的自定义角色）
 func AdminMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 检查用户是否已认证
-		_, exists := c.Get("user_id")
+		rawUserID, exists := c.Get("user_id")
 		if !exists {
 			utils.Unauthorized(c, "请先登录")
 			c.Abort()
 			return
 		}
 
-		// 检查用户角色 - 允许 admin 或 super_admin 访问
+		// 检查用户角色 - 允许获取自身菜单树
 		if isAdminRBACSelfMenuPath(c.Request.URL.Path) {
 			c.Next()
 			return
@@ -336,13 +351,20 @@ func AdminMiddleware() gin.HandlerFunc {
 
 		role, exists := c.Get("role")
 		roleStr, _ := role.(string)
-		if !exists || !service.IsAdminRole(roleStr) {
-			utils.ErrorResponse(c, 403, "权限不足", "需要管理员权限")
-			c.Abort()
+		if exists && service.IsAdminRole(roleStr) {
+			c.Next()
 			return
 		}
 
-		c.Next()
+		if uid, ok := rawUserID.(uuid.UUID); ok && uid != uuid.Nil {
+			if service.UserCanAccessAdmin(c.Request.Context(), database.DB, uid, roleStr) {
+				c.Next()
+				return
+			}
+		}
+
+		utils.ErrorResponse(c, 403, "权限不足", "需要管理员权限")
+		c.Abort()
 	}
 }
 

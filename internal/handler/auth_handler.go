@@ -1,8 +1,10 @@
 package handler
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -58,6 +60,7 @@ type AuthHandler struct {
 	db                    *gorm.DB
 	tokenBlacklistService *service.TokenBlacklistService
 	refreshTokenService   *service.RefreshTokenService
+	loginGuard            *middleware.AdminLoginGuard
 }
 
 // NewAuthHandler 创建认证处理器实例
@@ -71,7 +74,196 @@ func NewAuthHandler(config *config.Config, db *gorm.DB) *AuthHandler {
 		db:                    db,
 		tokenBlacklistService: service.NewTokenBlacklistService(db),
 		refreshTokenService:   service.NewRefreshTokenService(db),
+		loginGuard:            middleware.DefaultAdminLoginGuard(),
 	}
+}
+
+func (h *AuthHandler) adminLoginGuard() *middleware.AdminLoginGuard {
+	if h.loginGuard != nil {
+		return h.loginGuard
+	}
+	return middleware.DefaultAdminLoginGuard()
+}
+
+func (h *AuthHandler) canUserAccessAdmin(c *gin.Context, user *model.User) bool {
+	if user == nil {
+		return false
+	}
+	if service.IsAdminRole(user.Role) {
+		return true
+	}
+	for _, r := range user.Roles {
+		if service.IsAdminRole(r.Code) {
+			return true
+		}
+	}
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	return service.UserCanAccessAdmin(ctx, h.db, user.ID, user.Role)
+}
+
+func (h *AuthHandler) buildAuthUserPayload(c *gin.Context, user *model.User) map[string]interface{} {
+	if user == nil {
+		return map[string]interface{}{}
+	}
+	raw, err := json.Marshal(user)
+	if err != nil {
+		return map[string]interface{}{
+			"id":               user.ID,
+			"username":         user.Username,
+			"email":            user.Email,
+			"role":             user.Role,
+			"roles":            user.Roles,
+			"can_access_admin": h.canUserAccessAdmin(c, user),
+		}
+	}
+	payload := map[string]interface{}{}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		payload = map[string]interface{}{}
+	}
+	payload["can_access_admin"] = h.canUserAccessAdmin(c, user)
+	return payload
+}
+
+// GetAdminCaptcha 获取后台登录图形验证码（SVG data URL）。
+func (h *AuthHandler) GetAdminCaptcha(c *gin.Context) {
+	id, image, _ := h.adminLoginGuard().GenerateCaptcha()
+	utils.Success(c, gin.H{
+		"captcha_id":    id,
+		"captcha_image": image,
+		"expires_in":    300,
+	})
+}
+
+// AdminLoginRequest 后台专用登录请求结构体（含一次性验证码）。
+type AdminLoginRequest struct {
+	Account     string `json:"email"`
+	Username    string `json:"username"`
+	Password    string `json:"password" binding:"required"`
+	CaptchaID   string `json:"captcha_id" binding:"required"`
+	CaptchaCode string `json:"captcha_code" binding:"required"`
+}
+
+// AdminLogin 后台专用登录接口（真实 IP + 账号双维度锁定 + 验证码校验 + 自定义角色准入判定）。
+func (h *AuthHandler) AdminLogin(c *gin.Context) {
+	var req AdminLoginRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.BadRequest(c, "请填写完整的账号、密码和验证码")
+		return
+	}
+	account := strings.TrimSpace(req.Account)
+	if account == "" {
+		account = strings.TrimSpace(req.Username)
+	}
+	if account == "" {
+		utils.BadRequest(c, "请输入管理员账号")
+		return
+	}
+
+	ip := middleware.ClientIP(c)
+	guard := h.adminLoginGuard()
+	if allowed, retryAfter := guard.CheckAllowed(ip, account); !allowed {
+		mins := (retryAfter + 59) / 60
+		utils.ErrorResponse(c, http.StatusTooManyRequests, fmt.Sprintf("连续登录失败次数过多，已锁定，请约 %d 分钟后再试", mins), "login_locked")
+		return
+	}
+
+	if !guard.VerifyCaptcha(req.CaptchaID, req.CaptchaCode) {
+		locked, rem, retryAfter := guard.RecordFailure(ip, account)
+		if locked {
+			mins := (retryAfter + 59) / 60
+			utils.ErrorResponse(c, http.StatusTooManyRequests, fmt.Sprintf("连续失败次数过多，账号与IP已锁定 %d 分钟", mins), "login_locked")
+			return
+		}
+		utils.ErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("验证码错误或已过期（还可尝试 %d 次）", rem), "invalid_captcha")
+		return
+	}
+
+	user, err := h.userService.Login(account, req.Password)
+	if err != nil {
+		locked, rem, retryAfter := guard.RecordFailure(ip, account)
+		if locked {
+			mins := (retryAfter + 59) / 60
+			utils.ErrorResponse(c, http.StatusTooManyRequests, fmt.Sprintf("连续失败次数过多，账号与IP已锁定 %d 分钟", mins), "login_locked")
+			return
+		}
+		utils.ErrorResponse(c, http.StatusUnauthorized, fmt.Sprintf("账号或密码错误（还可尝试 %d 次）", rem), "invalid_credentials")
+		return
+	}
+
+	if !h.canUserAccessAdmin(c, user) {
+		utils.ErrorResponse(c, http.StatusForbidden, "当前账号没有后台管理权限", "admin_access_denied")
+		return
+	}
+
+	guard.RecordSuccess(ip, account)
+	h.issueLoginSession(c, user)
+}
+
+// SessionCheck 轻量级会话存活探测，供后台定时检查或切回标签页时及时感知被挤下线。
+func (h *AuthHandler) SessionCheck(c *gin.Context) {
+	rawUserID, exists := c.Get("user_id")
+	uid, ok := rawUserID.(uuid.UUID)
+	if !exists || !ok || uid == uuid.Nil {
+		utils.Unauthorized(c, "user not authenticated")
+		return
+	}
+	canAdmin := false
+	if rawUser, ok := c.Get("user"); ok {
+		if user, ok := rawUser.(*model.User); ok && user != nil {
+			canAdmin = h.canUserAccessAdmin(c, user)
+		}
+	}
+	utils.Success(c, gin.H{
+		"valid":            true,
+		"user_id":          uid,
+		"can_access_admin": canAdmin,
+	})
+}
+
+func (h *AuthHandler) issueLoginSession(c *gin.Context, user *model.User) {
+	// 每次登录递增会话版本，先前登录签发的 AccessToken / RefreshToken 立即失效
+	tokenVersion, err := h.nextTokenVersion(user.ID)
+	if err != nil {
+		utils.ErrorResponse(c, http.StatusInternalServerError, "failed to start session", err.Error())
+		return
+	}
+	if h.refreshTokenService != nil {
+		_ = h.refreshTokenService.RevokeUserRefreshTokens(user.ID, "superseded_by_new_login")
+	}
+
+	// 生成JWT令牌
+	token, err := middleware.GenerateToken(h.config, user.ID, user.Username, tokenVersion)
+	if err != nil {
+		utils.InternalServerError(c, "failed to generate token")
+		return
+	}
+
+	// 生成刷新令牌
+	refreshToken, refreshExpiresAt, err := middleware.GenerateRefreshToken(h.config, user.ID, tokenVersion)
+	if err != nil {
+		utils.InternalServerError(c, "failed to generate refresh token")
+		return
+	}
+
+	// 保存刷新令牌到数据库
+	_, err = h.refreshTokenService.CreateRefreshToken(refreshToken, user.ID, tokenVersion, refreshExpiresAt)
+	if err != nil {
+		utils.InternalServerError(c, "failed to save refresh token")
+		return
+	}
+
+	// 返回响应
+	h.setRefreshTokenCookie(c, refreshToken, refreshExpiresAt)
+	utils.Success(c, gin.H{
+		"access_token":  token,
+		"refresh_token": refreshToken,
+		"token_type":    "Bearer",
+		"expires_in":    int64(h.config.JWT.AccessTokenExpiry.Seconds()),
+		"user":          h.buildAuthUserPayload(c, user),
+	})
 }
 
 // GetAlipayQRSession creates a pollable QR login session.
@@ -79,7 +271,7 @@ func (h *AuthHandler) GetAlipayQRSession(c *gin.Context) {
 	session := service.NewAlipayQRLoginSession(10 * time.Minute)
 	alipayAuthURL, err := h.alipayService.GenerateQRSessionURLWithState(session.State)
 	if err != nil {
-		utils.InternalServerError(c, "failed to generate alipay auth url: "+err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "failed to generate alipay auth url", err.Error())
 		return
 	}
 
@@ -208,43 +400,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
-	// 每次登录递增会话版本，先前登录签发的 AccessToken / RefreshToken 立即失效
-	tokenVersion, err := h.nextTokenVersion(user.ID)
-	if err != nil {
-		utils.InternalServerError(c, "failed to start session: "+err.Error())
-		return
-	}
-
-	// 生成JWT令牌
-	token, err := middleware.GenerateToken(h.config, user.ID, user.Username, tokenVersion)
-	if err != nil {
-		utils.InternalServerError(c, "failed to generate token")
-		return
-	}
-
-	// 生成刷新令牌
-	refreshToken, refreshExpiresAt, err := middleware.GenerateRefreshToken(h.config, user.ID, tokenVersion)
-	if err != nil {
-		utils.InternalServerError(c, "failed to generate refresh token")
-		return
-	}
-
-	// 保存刷新令牌到数据库
-	_, err = h.refreshTokenService.CreateRefreshToken(refreshToken, user.ID, tokenVersion, refreshExpiresAt)
-	if err != nil {
-		utils.InternalServerError(c, "failed to save refresh token")
-		return
-	}
-
-	// 返回响应
-	h.setRefreshTokenCookie(c, refreshToken, refreshExpiresAt)
-	utils.Success(c, gin.H{
-		"access_token":  token,
-		"refresh_token": refreshToken,
-		"token_type":    "Bearer",
-		"expires_in":    int64(h.config.JWT.AccessTokenExpiry.Seconds()),
-		"user":          user,
-	})
+	h.issueLoginSession(c, user)
 }
 
 // GetProfile 获取用户资料
@@ -255,12 +411,12 @@ func (h *AuthHandler) GetProfile(c *gin.Context) {
 	// 获取用户信息
 	user, err := h.userService.GetUserByID(userID.(uuid.UUID))
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取用户信息失败", err.Error())
 		return
 	}
 
-	// 返回响应
-	utils.Success(c, user)
+	// 返回响应（附带 can_access_admin 以便前端动态判断是否放行自定义后台角色）
+	utils.Success(c, h.buildAuthUserPayload(c, user))
 }
 
 // UpdateProfile 更新用户资料
@@ -271,7 +427,7 @@ func (h *AuthHandler) UpdateProfile(c *gin.Context) {
 	// 获取用户信息
 	user, err := h.userService.GetUserByID(userID.(uuid.UUID))
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取用户信息失败", err.Error())
 		return
 	}
 
@@ -292,6 +448,8 @@ func (h *AuthHandler) UpdateProfile(c *gin.Context) {
 	req.Username = strings.TrimSpace(req.Username)
 	req.Email = strings.TrimSpace(req.Email)
 
+	profileUpdates := make(map[string]interface{})
+
 	if req.FullName != "" {
 		nameLen := utf8.RuneCountInString(req.FullName)
 		if nameLen < 1 || nameLen > 100 {
@@ -299,6 +457,7 @@ func (h *AuthHandler) UpdateProfile(c *gin.Context) {
 			return
 		}
 		user.FullName = req.FullName
+		profileUpdates["full_name"] = req.FullName
 	}
 
 	if req.Username != "" {
@@ -315,8 +474,10 @@ func (h *AuthHandler) UpdateProfile(c *gin.Context) {
 			}
 		}
 		user.Username = req.Username
+		profileUpdates["username"] = req.Username
 		if req.FullName == "" && strings.TrimSpace(user.FullName) == "" {
 			user.FullName = req.Username
+			profileUpdates["full_name"] = req.Username
 		}
 	}
 
@@ -324,8 +485,10 @@ func (h *AuthHandler) UpdateProfile(c *gin.Context) {
 		trimmedAvatar := strings.TrimSpace(*req.Avatar)
 		if trimmedAvatar != "" && !strings.HasPrefix(trimmedAvatar, "blob:") {
 			user.Avatar = trimmedAvatar
+			profileUpdates["avatar"] = trimmedAvatar
 		} else if trimmedAvatar == "" {
 			user.Avatar = ""
+			profileUpdates["avatar"] = ""
 		}
 	}
 
@@ -334,20 +497,24 @@ func (h *AuthHandler) UpdateProfile(c *gin.Context) {
 			utils.BadRequest(c, "请输入有效的邮箱地址")
 			return
 		}
-		if !strings.EqualFold(req.Email, user.Email) && h.db != nil {
+		normalizedEmail := strings.ToLower(req.Email)
+		if !strings.EqualFold(normalizedEmail, user.Email) && h.db != nil {
 			var count int64
-			if err := h.db.Model(&model.User{}).Where("LOWER(email) = LOWER(?) AND id != ?", req.Email, user.ID).Count(&count).Error; err == nil && count > 0 {
+			if err := h.db.Model(&model.User{}).Where("LOWER(email) = ? AND id != ?", normalizedEmail, user.ID).Count(&count).Error; err == nil && count > 0 {
 				utils.BadRequest(c, "邮箱已被其他账号使用")
 				return
 			}
 		}
-		user.Email = req.Email
+		user.Email = normalizedEmail
+		profileUpdates["email"] = normalizedEmail
 	}
 
-	// 保存更新
-	if err := h.userService.UpdateUser(user); err != nil {
-		utils.InternalServerError(c, err.Error())
-		return
+	// 仅局部更新资料白名单字段，绝不覆盖 token_version / free_checks / role / status。
+	if len(profileUpdates) > 0 {
+		if err := h.userService.UpdateUserProfile(user.ID, profileUpdates); err != nil {
+			utils.ErrorResponse(c, http.StatusInternalServerError, "更新用户资料失败", err.Error())
+			return
+		}
 	}
 
 	// 返回响应
@@ -363,7 +530,7 @@ func (h *AuthHandler) GetAlipayAuthURL(c *gin.Context) {
 	alipayAuthURL, state, err := alipayService.GenerateQRCodeURL()
 
 	if err != nil {
-		utils.InternalServerError(c, "failed to generate alipay auth url: "+err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "failed to generate alipay auth url", err.Error())
 		return
 	}
 
@@ -475,7 +642,7 @@ func (h *AuthHandler) AlipayAuthCallback(c *gin.Context) {
 		return
 	}
 
-	// 第三方登录同样视为一次新登录，递增会话版本
+	// 第三方登录同样视为一次新登录，递增会话版本并显式吊销历史 refresh token
 	tokenVersion, err := h.nextTokenVersion(user.ID)
 	if err != nil {
 		if h.failAlipayQRSession(c, state, "failed to start session: "+err.Error()) {
@@ -483,6 +650,9 @@ func (h *AuthHandler) AlipayAuthCallback(c *gin.Context) {
 		}
 		utils.InternalServerError(c, "failed to start session")
 		return
+	}
+	if h.refreshTokenService != nil {
+		_ = h.refreshTokenService.RevokeUserRefreshTokens(user.ID, "superseded_by_new_login")
 	}
 
 	// 生成JWT令牌
@@ -581,7 +751,7 @@ func (h *AuthHandler) GetWechatAuthURL(c *gin.Context) {
 	wechatAuthURL, state, err := wechatService.GenerateQRCodeURL()
 	if err != nil {
 		if errors.Is(err, service.ErrWechatConfigMissing) {
-			utils.ErrorResponse(c, http.StatusServiceUnavailable, err.Error(), "wechat_config_missing")
+			utils.ErrorResponse(c, http.StatusServiceUnavailable, service.ErrWechatConfigMissing.Error(), err.Error())
 			return
 		}
 		utils.InternalServerError(c, "生成微信登录链接失败")
@@ -606,7 +776,7 @@ func (h *AuthHandler) RedirectWechatLogin(c *gin.Context) {
 	wechatAuthURL, state, err := h.wechatService.GenerateQRCodeURL()
 	if err != nil {
 		if errors.Is(err, service.ErrWechatConfigMissing) {
-			utils.ErrorResponse(c, http.StatusServiceUnavailable, err.Error(), "wechat_config_missing")
+			utils.ErrorResponse(c, http.StatusServiceUnavailable, service.ErrWechatConfigMissing.Error(), err.Error())
 			return
 		}
 		utils.InternalServerError(c, "生成微信登录链接失败")
@@ -665,11 +835,14 @@ func (h *AuthHandler) WechatAuthCallback(c *gin.Context) {
 		return
 	}
 
-	// 微信登录同样视为一次新登录，递增会话版本
+	// 微信登录同样视为一次新登录，递增会话版本并显式吊销历史 refresh token
 	tokenVersion, err := h.nextTokenVersion(user.ID)
 	if err != nil {
-		utils.InternalServerError(c, "failed to start session: "+err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "failed to start session", err.Error())
 		return
+	}
+	if h.refreshTokenService != nil {
+		_ = h.refreshTokenService.RevokeUserRefreshTokens(user.ID, "superseded_by_new_login")
 	}
 
 	tokenStr, err := middleware.GenerateToken(h.config, user.ID, user.Username, tokenVersion)
@@ -898,9 +1071,9 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	// 旧会话的 refresh token 不能用来续命：版本不一致即拒绝刷新
+	// 旧会话的 refresh token 不能用来续命：版本不一致即拒绝刷新并返回明确被挤下线错误码
 	if oldRefreshToken.TokenVersion != user.TokenVersion {
-		utils.Unauthorized(c, "登录已失效，请在当前位置重新登录")
+		utils.ErrorResponse(c, http.StatusUnauthorized, "账号已在其他位置登录，当前会话已下线", "session_kicked")
 		return
 	}
 
@@ -954,7 +1127,7 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		"refresh_token": newRefreshToken,
 		"token_type":    "Bearer",
 		"expires_in":    int64(h.config.JWT.AccessTokenExpiry.Seconds()),
-		"user":          user,
+		"user":          h.buildAuthUserPayload(c, user),
 	})
 }
 
@@ -969,7 +1142,7 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 	}
 
 	if err := h.revokeAllUserSessions(c, uid, "user logout"); err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "注销会话失败", err.Error())
 		return
 	}
 

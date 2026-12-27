@@ -47,8 +47,10 @@ func RoleStyleKey(role, text string, level ...int) string {
 	if role == "toc_entry" && len(level) > 0 && level[0] > 1 {
 		return fmt.Sprintf("toc_entry_%d", level[0])
 	}
-	if role == "abstract_en" && strings.HasPrefix(strings.TrimSpace(text), "Abstract:") && strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), "Abstract:")) != "" {
-		return "abstract_en_body"
+	if role == "abstract_en" {
+		if _, _, ok := matchEnglishAbstractInlineLabel(text); ok {
+			return "abstract_en_body"
+		}
 	}
 	return roleToProfileKey(role)
 }
@@ -76,6 +78,9 @@ func applyInlineLabel(paragraph string, profile *templateprofile.Profile, key, p
 		return paragraph
 	}
 	rule, ok := profile.Styles[key]
+	if !ok && key == "abstract_cn" {
+		rule, ok = profile.Styles["abstract_title"]
+	}
 	if !ok {
 		return paragraph
 	}

@@ -11,6 +11,8 @@ import (
 	"github.com/paper-format-checker/backend/internal/database"
 	"github.com/paper-format-checker/backend/internal/model"
 	"github.com/paper-format-checker/backend/internal/utils"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type AdminPaymentService interface {
@@ -67,75 +69,97 @@ func (s *adminPaymentService) GetPaymentSetting(provider string) (map[string]int
 	return data, nil
 }
 
-// UpdatePaymentSetting 更新支付配置
+// UpdatePaymentSetting 更新支付配置（单事务行锁 + 强制版本 CAS）
 func (s *adminPaymentService) UpdatePaymentSetting(userID uuid.UUID, provider string, settings map[string]interface{}) error {
-	// 1. 获取现有配置或创建新配置
-	var setting model.PaymentSetting
-	result := database.DB.Where("provider = ?", provider).First(&setting)
-	isNew := result.RowsAffected == 0
-
-	// 2. 准备新配置数据
-	// 如果是更新，需要合并旧配置中的加密字段（如果本次未传）
-	if !isNew {
-		var oldData map[string]interface{}
-		// 解密旧配置以进行合并
-		key := s.systemSetting.GetEncryptionKey()
-		decryptedOldSettings, _ := utils.Decrypt(setting.Settings, []byte(key))
-		json.Unmarshal([]byte(decryptedOldSettings), &oldData)
-		mergeSettings(provider, settings, oldData)
+	// 解析可选客户端传入的 version（支持 float64 / int）
+	var hasClientVersion bool
+	var clientVersion int
+	if rawV, ok := settings["version"]; ok {
+		switch v := rawV.(type) {
+		case float64:
+			hasClientVersion = true
+			clientVersion = int(v)
+		case int:
+			hasClientVersion = true
+			clientVersion = v
+		case int64:
+			hasClientVersion = true
+			clientVersion = int(v)
+		}
 	}
 
-	// 3. 序列化并保存
-	settingsJSON, _ := json.Marshal(settings)
-	// 加密存储
 	key := s.systemSetting.GetEncryptionKey()
-	encryptedSettings, err := utils.Encrypt(string(settingsJSON), []byte(key))
-	if err != nil {
-		return fmt.Errorf("failed to encrypt settings: %w", err)
-	}
 
-	tx := database.DB.Begin()
+	return database.DB.Transaction(func(tx *gorm.DB) error {
+		var setting model.PaymentSetting
+		result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("provider = ?", provider).
+			First(&setting)
+		isNew := errors.Is(result.Error, gorm.ErrRecordNotFound)
+		if result.Error != nil && !isNew {
+			return result.Error
+		}
 
-	if isNew {
-		setting = model.PaymentSetting{
+		merged := make(map[string]interface{}, len(settings))
+		for k, v := range settings {
+			merged[k] = v
+		}
+
+		if !isNew {
+			if hasClientVersion && clientVersion != setting.Version {
+				return errors.New("configuration has been modified by others")
+			}
+			var oldData map[string]interface{}
+			decryptedOldSettings, _ := utils.Decrypt(setting.Settings, []byte(key))
+			_ = json.Unmarshal([]byte(decryptedOldSettings), &oldData)
+			mergeSettings(provider, merged, oldData)
+		}
+
+		settingsJSON, err := json.Marshal(merged)
+		if err != nil {
+			return fmt.Errorf("failed to marshal settings: %w", err)
+		}
+		encryptedSettings, err := utils.Encrypt(string(settingsJSON), []byte(key))
+		if err != nil {
+			return fmt.Errorf("failed to encrypt settings: %w", err)
+		}
+
+		now := time.Now()
+		if isNew {
+			setting = model.PaymentSetting{
+				Provider: provider,
+				Settings: encryptedSettings,
+				Enabled:  false, // 默认不启用，需单独开启
+				Version:  1,
+			}
+			if err := tx.Create(&setting).Error; err != nil {
+				return err
+			}
+		} else {
+			res := tx.Model(&model.PaymentSetting{}).
+				Where("id = ? AND version = ?", setting.ID, setting.Version).
+				Updates(map[string]interface{}{
+					"settings":   encryptedSettings,
+					"version":    gorm.Expr("version + 1"),
+					"updated_at": now,
+				})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return errors.New("configuration has been modified by others")
+			}
+		}
+
+		auditLog := model.PaymentAuditLog{
+			UserID:   userID,
 			Provider: provider,
-			Settings: encryptedSettings,
-			Enabled:  false, // 默认不启用，需单独开启
-			Version:  1,
+			Action:   "update",
+			Changes:  fmt.Sprintf("Updated settings for %s", provider),
+			ClientIP: "", // 在Handler层补充
 		}
-		if err := tx.Create(&setting).Error; err != nil {
-			tx.Rollback()
-			return err
-		}
-	} else {
-		// 乐观锁检查（如果前端传了version）
-		if v, ok := settings["version"].(float64); ok && int(v) != setting.Version {
-			tx.Rollback()
-			return errors.New("configuration has been modified by others")
-		}
-
-		setting.Settings = encryptedSettings
-		setting.Version++
-		if err := tx.Save(&setting).Error; err != nil {
-			tx.Rollback()
-			return err
-		}
-	}
-
-	// 4. 记录审计日志
-	auditLog := model.PaymentAuditLog{
-		UserID:   userID,
-		Provider: provider,
-		Action:   "update",
-		Changes:  fmt.Sprintf("Updated settings for %s", provider),
-		ClientIP: "", // 在Handler层补充
-	}
-	if err := tx.Create(&auditLog).Error; err != nil {
-		tx.Rollback()
-		return err
-	}
-
-	return tx.Commit().Error
+		return tx.Create(&auditLog).Error
+	})
 }
 
 // UploadCertificate 上传证书

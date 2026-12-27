@@ -118,9 +118,9 @@ var (
 	attributePattern              = regexp.MustCompile(`\b([A-Za-z0-9_:.]+)="([^"]*)"`)
 	correctChapterPattern         = regexp.MustCompile(`^\x{7b2c}[\x{4e00}-\x{9fff}\d]+\x{7ae0}(?:\s*\S+)?$`)
 	correctChineseListPattern     = regexp.MustCompile(`^[\x{4e00}\x{4e8c}\x{4e09}\x{56db}\x{4e94}\x{516d}\x{4e03}\x{516b}\x{4e5d}\x{5341}\x{767e}]+[\x{3001}\x{3002}\x{ff0e}.]\s*\S+`)
-	correctTableCaptionPattern    = regexp.MustCompile(`^\x{8868}\d+(?:\.\d+|-?\d*)?\s*\S*`)
-	continuedTableCaptionPattern  = regexp.MustCompile(`^\x{7eed}\s*\x{8868}\s*\d+(?:\.\d+|-?\d*)?\s*\S*`)
-	correctFigureCaptionPattern   = regexp.MustCompile(`^\x{56fe}\d+(?:\.\d+|-?\d*)?\s*\S*`)
+	correctTableCaptionPattern    = regexp.MustCompile(`^(?:\x{9644})?\x{8868}\s*(?:[A-Za-z][-.\x{ff0e}]?)?\d+(?:[-.\x{ff0e}]\d+)?\s*\S*`)
+	continuedTableCaptionPattern  = regexp.MustCompile(`^\x{7eed}\s*\x{8868}\s*(?:[A-Za-z][-.\x{ff0e}]?)?\d+(?:[-.\x{ff0e}]\d+)?\s*\S*`)
+	correctFigureCaptionPattern   = regexp.MustCompile(`^(?:\x{9644})?\x{56fe}\s*(?:[A-Za-z][-.\x{ff0e}]?)?\d+(?:[-.\x{ff0e}]\d+)?\s*\S*`)
 	appendixTitlePattern          = regexp.MustCompile(`^\x{9644}\x{5f55}(?:\s*[A-Za-z0-9\x{4e00}-\x{9fff}]+)?(?:\s+\S.*)?$`)
 	tocEntryPattern               = regexp.MustCompile(`(?:\.{2,}|…)\s*\d+\s*$`)
 	paragraphPartPattern          = regexp.MustCompile(`(?s)<w:p(?:\s[^>]*)?>.*?</w:p>`)
@@ -391,7 +391,13 @@ func extractDocumentXML(documentXML string, styles map[int]templateprofile.Style
 				role, level, evidence = mathRole, 0, []string{mathEvidence}
 			}
 		}
-		if nodeType == "paragraph" && sectionID == "abstract" && role == "abstract_cn" && !strings.HasPrefix(strings.Join(strings.Fields(text), ""), "摘要：") && !strings.HasPrefix(strings.Join(strings.Fields(text), ""), "摘要:") {
+		if nodeType == "paragraph" && !translation && (sectionID == "body" || sectionID == "references" || sectionID == "acknowledgements" || sectionID == "appendix") {
+			switch role {
+			case "abstract_cn", "abstract_title", "abstract_en", "keywords_cn", "keywords_en":
+				role, level, evidence = "body_paragraph", 0, []string{"guard:non_frontmatter_abstract_like_prose"}
+			}
+		}
+		if nodeType == "paragraph" && sectionID == "abstract" && role == "abstract_cn" && !strings.HasPrefix(strings.Join(strings.Fields(text), ""), "摘要：") && !strings.HasPrefix(strings.Join(strings.Fields(text), ""), "摘要:") && !strings.HasPrefix(strings.Join(strings.Fields(text), ""), "中文摘要：") && !strings.HasPrefix(strings.Join(strings.Fields(text), ""), "中文摘要:") {
 			role, evidence = "abstract_body", []string{"state:abstract_section"}
 		}
 		if nodeType == "paragraph" && sectionID == "cover" && role == "body_paragraph" {
@@ -587,10 +593,10 @@ func extractDocumentXML(documentXML string, styles map[int]templateprofile.Style
 			evidence = append(evidence, "review:mixed_textbox_paragraph")
 		}
 		confidence := confidenceFor(role, nodeType, text, styleID, evidence)
-		if role == "abstract_en" {
+		if role == "abstract_en" && (sectionID == "cover" || sectionID == "abstract" || translation) {
 			abstractEnglish = true
 			sectionID = "abstract"
-		} else if role == "abstract_cn" || role == "abstract_title" {
+		} else if (role == "abstract_cn" || role == "abstract_title") && (sectionID == "cover" || sectionID == "abstract" || translation) {
 			abstractEnglish = false
 			sectionID = "abstract"
 		} else if role == "toc_title" {
@@ -929,15 +935,15 @@ func classify(nodeType string, text string) (string, int, float64, []string) {
 		return "originality_declaration", 0, 0.98, []string{"keyword:originality_declaration"}
 	case correctCompact == "\u76ee\u5f55" || correctCompact == "\u76ee\u6b21" || lower == "contents" || lower == "table of contents":
 		return "toc_title", 0, 0.98, []string{"keyword:toc"}
-	case correctCompact == "\u6458\u8981":
+	case correctCompact == "\u6458\u8981" || correctCompact == "中文摘要":
 		return "abstract_title", 0, 0.98, []string{"keyword:abstract_title"}
-	case strings.HasPrefix(correctCompact, "\u6458\u8981"):
+	case isAbstractCNParagraph(trimmed, correctCompact):
 		return "abstract_cn", 0, 0.96, []string{"keyword:abstract_cn"}
-	case strings.HasPrefix(correctCompact, "\u5173\u952e\u8bcd") || strings.HasPrefix(correctCompact, "关键字"):
+	case isKeywordsCNParagraph(trimmed, correctCompact):
 		return "keywords_cn", 0, 0.96, []string{"keyword:keywords_cn"}
-	case correctCompact == "\u53c2\u8003\u6587\u732e":
+	case correctCompact == "\u53c2\u8003\u6587\u732e" || correctCompact == "主要参考文献" || lower == "references" || lower == "bibliography":
 		return "references_title", 0, 0.98, []string{"keyword:references"}
-	case correctCompact == "\u81f4\u8c22":
+	case correctCompact == "\u81f4\u8c22" || correctCompact == "谢辞" || correctCompact == "致谢词" || lower == "acknowledgements" || lower == "acknowledgments":
 		return "acknowledgements_title", 0, 0.98, []string{"keyword:acknowledgements"}
 	case chineseCaptionProse.MatchString(strings.Join(strings.Fields(trimmed), "")):
 		return "body_paragraph", 0, 0.90, []string{"regex:caption_reference_prose"}
@@ -958,13 +964,13 @@ func classify(nodeType string, text string) (string, int, float64, []string) {
 		return "originality_declaration", 0, 0.98, []string{"keyword:\u539f\u521b\u6027\u58f0\u660e"}
 	case compact == "目录":
 		return "toc_title", 0, 0.98, []string{"keyword:目录"}
-	case strings.HasPrefix(compact, "摘要"):
+	case isAbstractCNParagraph(trimmed, compact):
 		return "abstract_cn", 0, 0.96, []string{"keyword:摘要"}
-	case strings.HasPrefix(lower, "abstract"):
+	case isAbstractENParagraph(trimmed, lower):
 		return "abstract_en", 0, 0.96, []string{"keyword:abstract"}
-	case strings.HasPrefix(compact, "关键词"):
+	case isKeywordsCNParagraph(trimmed, compact):
 		return "keywords_cn", 0, 0.96, []string{"keyword:关键词"}
-	case strings.HasPrefix(lower, "keywords") || strings.HasPrefix(lower, "key words"):
+	case isKeywordsENParagraph(trimmed, lower):
 		return "keywords_en", 0, 0.96, []string{"keyword:keywords"}
 	case compact == "参考文献":
 		return "references_title", 0, 0.98, []string{"keyword:参考文献"}
@@ -984,6 +990,82 @@ func classify(nodeType string, text string) (string, int, float64, []string) {
 		return "heading", level, 0.95, []string{"regex:compact_decimal_heading"}
 	}
 	return "body_paragraph", 0, 0.75, []string{"fallback:non_empty_paragraph"}
+}
+
+var (
+	abstractCNSpacedPattern   = regexp.MustCompile(`^(?:摘\s*要|中\s*文\s*摘\s*要)[\s\x{00a0}\x{3000}]+(\S.*)$`)
+	abstractENUpperPattern    = regexp.MustCompile(`^ABSTRACT[\s\x{00a0}\x{3000}]+\S`)
+	abstractENMultiSpacePat   = regexp.MustCompile(`(?i)^abstract(?:[ ]{2,}|[\t\x{00a0}\x{3000}]+)\S`)
+	keywordsCNSpacedPattern   = regexp.MustCompile(`^(?:关\s*键\s*词|关\s*键\s*字)[\s\x{00a0}\x{3000}]+(\S.*)$`)
+	keywordsENSpacedPattern   = regexp.MustCompile(`(?i)^key\s*words?[\s\x{00a0}\x{3000}]+(\S.*)$`)
+	cnAbstractDiscussionLeads = []string{"的", "是", "中", "里", "内", "部分", "内容", "要求", "格式", "页", "应", "不", "可", "被", "在", "与", "和", "及", "主要", "通常", "一般", "用来", "用于"}
+	cnKeywordsDiscussionLeads = []string{"的", "是", "在", "应", "不", "可", "与", "和", "及", "选取", "提取", "数量", "一般", "通常"}
+	enKeywordsGrammarLeads    = map[string]bool{
+		"are": true, "is": true, "was": true, "were": true,
+		"of": true, "in": true, "should": true, "must": true,
+		"can": true, "for": true, "the": true, "to": true, "and": true,
+	}
+)
+
+func hasAnyPrefix(s string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAbstractCNParagraph(trimmed, compact string) bool {
+	if strings.HasPrefix(compact, "摘要:") || strings.HasPrefix(compact, "摘要：") ||
+		strings.HasPrefix(compact, "中文摘要:") || strings.HasPrefix(compact, "中文摘要：") {
+		return true
+	}
+	if m := abstractCNSpacedPattern.FindStringSubmatch(trimmed); len(m) == 2 {
+		rest := strings.TrimSpace(m[1])
+		return rest != "" && !hasAnyPrefix(rest, cnAbstractDiscussionLeads)
+	}
+	return false
+}
+
+func isAbstractENParagraph(trimmed, lower string) bool {
+	tLower := strings.TrimSpace(lower)
+	if tLower == "abstract" ||
+		strings.HasPrefix(tLower, "abstract:") ||
+		strings.HasPrefix(tLower, "abstract：") {
+		return true
+	}
+	// 无冒号但首词全大写 ABSTRACT 后接空白，或 Abstract 后接多空格/Tab/全角空格（避免误伤 "Abstract classes in Java..."）
+	return abstractENUpperPattern.MatchString(trimmed) || abstractENMultiSpacePat.MatchString(trimmed)
+}
+
+func isKeywordsCNParagraph(trimmed, compact string) bool {
+	if compact == "关键词" || compact == "关键字" ||
+		strings.HasPrefix(compact, "关键词:") || strings.HasPrefix(compact, "关键词：") ||
+		strings.HasPrefix(compact, "关键字:") || strings.HasPrefix(compact, "关键字：") {
+		return true
+	}
+	if m := keywordsCNSpacedPattern.FindStringSubmatch(trimmed); len(m) == 2 {
+		rest := strings.TrimSpace(m[1])
+		return rest != "" && !hasAnyPrefix(rest, cnKeywordsDiscussionLeads)
+	}
+	return false
+}
+
+func isKeywordsENParagraph(trimmed, lower string) bool {
+	tLower := strings.TrimSpace(lower)
+	if tLower == "keywords" || tLower == "key words" ||
+		strings.HasPrefix(tLower, "keywords:") || strings.HasPrefix(tLower, "keywords：") ||
+		strings.HasPrefix(tLower, "key words:") || strings.HasPrefix(tLower, "key words：") {
+		return true
+	}
+	if m := keywordsENSpacedPattern.FindStringSubmatch(trimmed); len(m) == 2 {
+		fields := strings.Fields(strings.ToLower(m[1]))
+		if len(fields) > 0 && !enKeywordsGrammarLeads[fields[0]] {
+			return true
+		}
+	}
+	return false
 }
 
 func extractOutlineLevel(raw string) (int, bool) {

@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
+	"github.com/paper-format-checker/backend/internal/core/renderverify"
 	"github.com/paper-format-checker/backend/internal/core/workflow"
 	"github.com/paper-format-checker/backend/internal/database"
 	"github.com/paper-format-checker/backend/internal/service"
@@ -75,6 +76,64 @@ func (f fakePaperWorkflowService) GetJob(id string) (*service.WorkflowJobView, e
 
 func (f fakePaperWorkflowService) GetJobForUser(id string, userID uuid.UUID) (*service.WorkflowJobView, error) {
 	return f.job, f.err
+}
+
+type fakeAsyncMetaWorkflowService struct {
+	fakePaperWorkflowService
+	metaCalls  int
+	asyncCalls int
+}
+
+func (f *fakeAsyncMetaWorkflowService) GetJobMetaForUser(id string, userID uuid.UUID) (*service.WorkflowJobView, error) {
+	f.metaCalls++
+	return f.job, f.err
+}
+
+func (f *fakeAsyncMetaWorkflowService) RunJobAsync(ctx context.Context, id string, userID uuid.UUID) (*service.WorkflowJobView, error) {
+	f.asyncCalls++
+	return f.job, f.err
+}
+
+func TestPaperWorkflowHandlerAsyncRunAndMetaLoader(t *testing.T) {
+	jobID := uuid.New()
+	userID := uuid.New()
+	svc := &fakeAsyncMetaWorkflowService{
+		fakePaperWorkflowService: fakePaperWorkflowService{
+			job: &service.WorkflowJobView{
+				ID:     jobID,
+				UserID: userID,
+				Status: "running",
+				Stage:  "running",
+			},
+		},
+	}
+	h := NewPaperWorkflowHandler(svc)
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("user_id", userID)
+		c.Next()
+	})
+	router.POST("/jobs/:job_id/run", h.RunJob)
+	router.GET("/jobs/:job_id/download-status", h.GetDownloadStatus)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/jobs/"+jobID.String()+"/run?async=true", nil)
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("async run status = %d, want 202; body=%s", rec.Code, rec.Body.String())
+	}
+	if svc.asyncCalls != 1 {
+		t.Fatalf("expected RunJobAsync called once, got %d", svc.asyncCalls)
+	}
+
+	// 验证轻量下载状态接口走 GetJobMetaForUser
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/jobs/"+jobID.String()+"/download-status", nil)
+	router.ServeHTTP(rec2, req2)
+	if svc.metaCalls != 1 {
+		t.Fatalf("expected GetJobMetaForUser called once, got %d", svc.metaCalls)
+	}
 }
 
 func TestPaperWorkflowHandlerRunJobReturnsFrontendDownloadURL(t *testing.T) {
@@ -164,6 +223,7 @@ func TestPaperWorkflowHandlerDownloadJobReturnsFileForVerifiedPass(t *testing.T)
 			Status:       string(workflow.StatusVerifiedPass),
 			Stage:        workflow.StageVerified,
 			DownloadPath: "final.docx",
+			Confirmed:    true,
 		},
 	}, root), jobID.String(), userID)
 
@@ -194,6 +254,7 @@ func TestPaperWorkflowHandlerDownloadJobAllowsManualReviewArtifact(t *testing.T)
 			Status:       string(workflow.StatusManualReview),
 			Stage:        workflow.StageManualReview,
 			DownloadPath: "draft.docx",
+			Confirmed:    true,
 		},
 	}, root), jobID.String(), userID)
 
@@ -326,6 +387,86 @@ func TestPaperWorkflowHandlerDownloadJobRejectsSymlink(t *testing.T) {
 
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusConflict)
+	}
+}
+
+func TestPaperWorkflowHandlerDownloadJobRejectsUnconfirmedArtifacts(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "artifact.docx")
+	if err := os.WriteFile(path, []byte("docx bytes"), 0644); err != nil {
+		t.Fatalf("write docx: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		status string
+		stage  string
+	}{
+		{name: "verified_pass", status: string(workflow.StatusVerifiedPass), stage: workflow.StageVerified},
+		{name: "manual_review", status: string(workflow.StatusManualReview), stage: workflow.StageManualReview},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jobID := uuid.New()
+			userID := uuid.New()
+			rec := performPaperWorkflowDownloadAsUser(t, NewPaperWorkflowHandlerWithDownloadRoot(fakePaperWorkflowService{
+				job: &service.WorkflowJobView{
+					ID:           jobID,
+					UserID:       userID,
+					Status:       tc.status,
+					Stage:        tc.stage,
+					DownloadPath: "artifact.docx",
+					Confirmed:    false,
+				},
+			}, root), jobID.String(), userID)
+
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("status = %d, want %d; body = %q", rec.Code, http.StatusConflict, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "job_not_confirmed") {
+				t.Fatalf("body = %q, want job_not_confirmed detail", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestPaperWorkflowHandlerDownloadJobRejectsNonTerminalStatusEvenWhenConfirmedAndFileExists(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "artifact.docx")
+	if err := os.WriteFile(path, []byte("docx bytes"), 0644); err != nil {
+		t.Fatalf("write docx: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		status string
+		stage  string
+	}{
+		{name: "patched", status: string(workflow.StatusPatched), stage: workflow.StagePatchAttempted},
+		{name: "failed", status: string(workflow.StatusFailed), stage: workflow.StagePatchAttempted},
+		{name: "uploaded", status: string(workflow.StatusUploaded), stage: "queued"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jobID := uuid.New()
+			userID := uuid.New()
+			rec := performPaperWorkflowDownloadAsUser(t, NewPaperWorkflowHandlerWithDownloadRoot(fakePaperWorkflowService{
+				job: &service.WorkflowJobView{
+					ID:           jobID,
+					UserID:       userID,
+					Status:       tc.status,
+					Stage:        tc.stage,
+					DownloadPath: "artifact.docx",
+					Confirmed:    true,
+				},
+			}, root), jobID.String(), userID)
+
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("status = %d, want %d; body = %q", rec.Code, http.StatusConflict, rec.Body.String())
+			}
+		})
 	}
 }
 
@@ -527,7 +668,7 @@ func TestPaperWorkflowHandlerPreviewReturnsInlineNotAttachment(t *testing.T) {
 			Stage:        workflow.StageVerified,
 			DownloadPath: path,
 		},
-	}, root), jobID.String(), userID, "corrected")
+	}, root), jobID.String(), userID, "corrected&format=docx")
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body = %q", rec.Code, http.StatusOK, rec.Body.String())
@@ -1210,4 +1351,302 @@ func TestGetAndConfirmUnpublishedSchoolTemplateForAdminVsUser(t *testing.T) {
 			t.Fatalf("%s other private template as admin: status=%d body=%s, want 404 with template not found", method, rec.Code, rec.Body.String())
 		}
 	}
+}
+
+type spyConfirmWorkflowService struct {
+	fakePaperWorkflowService
+	confirmCalls int
+	lastConfirm  bool
+}
+
+func (s *spyConfirmWorkflowService) ConfirmJob(id string, userID uuid.UUID, confirmed bool) (*service.WorkflowJobView, error) {
+	s.confirmCalls++
+	s.lastConfirm = confirmed
+	if s.job != nil {
+		cp := *s.job
+		cp.Confirmed = confirmed
+		s.job = &cp
+	}
+	return s.job, s.err
+}
+
+func TestPaperWorkflowHandlerUnlockDownloadAutoConfirmsDeliverableJob(t *testing.T) {
+	oldDB := database.DB
+	database.DB = nil
+	t.Cleanup(func() { database.DB = oldDB })
+
+	root := t.TempDir()
+	path := filepath.Join(root, "artifact.docx")
+	if err := os.WriteFile(path, []byte("docx bytes"), 0644); err != nil {
+		t.Fatalf("write docx: %v", err)
+	}
+
+	jobID := uuid.New()
+	userID := uuid.New()
+	spy := &spyConfirmWorkflowService{
+		fakePaperWorkflowService: fakePaperWorkflowService{
+			job: &service.WorkflowJobView{
+				ID:            jobID,
+				UserID:        userID,
+				Status:        string(workflow.StatusManualReview),
+				Stage:         workflow.StageManualReview,
+				DownloadPath:  "artifact.docx",
+				DownloadReady: true,
+				Confirmed:     false,
+			},
+		},
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	h := NewPaperWorkflowHandlerWithDownloadRoot(spy, root)
+	r.POST("/api/v2/jobs/:job_id/unlock", func(c *gin.Context) {
+		c.Set("user_id", userID)
+		h.UnlockDownload(c)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/jobs/"+jobID.String()+"/unlock", strings.NewReader(`{"mode":"direct"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"unlocked":true`) {
+		t.Fatalf("body = %s, want unlocked:true", rec.Body.String())
+	}
+	if spy.confirmCalls != 1 || !spy.lastConfirm {
+		t.Fatalf("ConfirmJob calls=%d lastConfirm=%v, want calls=1 lastConfirm=true", spy.confirmCalls, spy.lastConfirm)
+	}
+}
+
+func TestPaperWorkflowUploadEnforcesMaxSizeLimit(t *testing.T) {
+	t.Setenv("MAX_WORKFLOW_UPLOAD_BYTES", "1024")
+	workDir := t.TempDir()
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(previous) })
+
+	gin.SetMode(gin.TestMode)
+	userID := uuid.New()
+	h := NewPaperWorkflowHandler(&fakePaperWorkflowService{})
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("user_id", userID)
+		c.Next()
+	})
+	router.POST("/api/v2/templates/compile", h.CompileTemplate)
+	router.POST("/api/v2/papers", h.CreatePaperJob)
+
+	oversized := bytes.Repeat([]byte("A"), 2048)
+	for _, tc := range []struct {
+		name  string
+		path  string
+		field string
+	}{
+		{"compile template", "/api/v2/templates/compile", "template"},
+		{"create paper job", "/api/v2/papers", "paper"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body bytes.Buffer
+			writer := multipart.NewWriter(&body)
+			part, err := writer.CreateFormFile(tc.field, "oversized.docx")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := part.Write(oversized); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, tc.path, &body)
+			req.Header.Set("Content-Type", writer.FormDataContentType())
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("status = %d, want 413; body = %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	for _, rel := range []string{
+		filepath.Join("uploads", "workflow_templates"),
+		filepath.Join("uploads", "workflow_inputs"),
+	} {
+		if _, err := os.Stat(rel); !os.IsNotExist(err) {
+			t.Fatalf("oversized upload should not create %s (stat err=%v)", rel, err)
+		}
+	}
+}
+
+func setupPreviewPaywallTestDB(t *testing.T, userID, paperID, jobID uuid.UUID, origPath, correctedPath string, withGrant bool) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		sqlDB.SetMaxOpenConns(1)
+	}
+	stmts := []string{
+		`CREATE TABLE users (id text PRIMARY KEY, role text, is_free_user numeric DEFAULT 0, free_checks integer DEFAULT 0, paper_quota integer DEFAULT 0)`,
+		`CREATE TABLE papers (id text PRIMARY KEY, user_id text, file_path text, deleted_at datetime)`,
+		`CREATE TABLE paper_workflow_jobs (id text PRIMARY KEY, paper_id text, user_id text, status text, stage text, download_path text)`,
+		`CREATE TABLE system_settings (key text PRIMARY KEY, value text, group_name text)`,
+		`CREATE TABLE download_grants (id text PRIMARY KEY, job_id text, user_id text, source text, granted_at datetime, expires_at datetime, download_count integer DEFAULT 0)`,
+		`CREATE TABLE orders (id text PRIMARY KEY, user_id text, payment_status text, used_at datetime, service_type text, paper_id text)`,
+		`CREATE TABLE members (id text PRIMARY KEY, user_id text, status text, end_date datetime, remaining_checks integer DEFAULT 0)`,
+		`CREATE TABLE user_roles (user_id text, role_id text)`,
+		`CREATE TABLE roles (id text PRIMARY KEY, name text, code text)`,
+	}
+	for _, s := range stmts {
+		if err := db.Exec(s).Error; err != nil {
+			t.Fatalf("create schema %s: %v", s, err)
+		}
+	}
+	if err := db.Exec(`INSERT INTO users (id, role, is_free_user, free_checks, paper_quota) VALUES (?, 'user', 0, 0, 0)`, userID.String()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO papers (id, user_id, file_path) VALUES (?, ?, ?)`, paperID.String(), userID.String(), origPath).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO paper_workflow_jobs (id, paper_id, user_id, status, stage, download_path) VALUES (?, ?, ?, 'verified_pass', 'verified', ?)`, jobID.String(), paperID.String(), userID.String(), correctedPath).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO system_settings (key, value, group_name) VALUES ('paper_download', '9.9', 'payment'), ('is_check_free', 'false', 'payment')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if withGrant {
+		if err := db.Exec(`INSERT INTO download_grants (id, job_id, user_id, source, granted_at, expires_at, download_count) VALUES (?, ?, ?, 'order', datetime('now'), datetime('now', '+30 minutes'), 0)`, uuid.New().String(), jobID.String(), userID.String()).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	return db
+}
+
+func TestPaperWorkflowHandlerPreviewPaywall(t *testing.T) {
+	workDir := t.TempDir()
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(previous) })
+
+	origDir := previewPDFCacheDir
+	origRenderer := previewPDFRenderer
+	origWM := previewPDFWatermarker
+	origDB := database.DB
+	t.Cleanup(func() {
+		previewPDFCacheDir = origDir
+		previewPDFRenderer = origRenderer
+		previewPDFWatermarker = origWM
+		database.DB = origDB
+	})
+
+	previewPDFCacheDir = filepath.Join(workDir, "pdf_cache")
+	previewPDFRenderer = func(ctx context.Context, docxPath, outputDir string) (renderverify.PDFArtifact, error) {
+		pdfPath := filepath.Join(outputDir, "out.pdf")
+		if err := os.WriteFile(pdfPath, []byte("%PDF-1.7 clean"), 0600); err != nil {
+			return renderverify.PDFArtifact{}, err
+		}
+		return renderverify.PDFArtifact{Path: pdfPath}, nil
+	}
+	previewPDFWatermarker = func(ctx context.Context, srcPDF, dstPDF, text string, maxPages int) error {
+		return os.WriteFile(dstPDF, []byte("%PDF-1.7 watermarked"), 0600)
+	}
+
+	inDir := filepath.Join(workDir, "uploads", "workflow_inputs")
+	outDir := filepath.Join(workDir, "uploads", "workflow_outputs")
+	if err := os.MkdirAll(inDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	origPath := filepath.Join(inDir, "orig.docx")
+	correctedPath := filepath.Join(outDir, "final.docx")
+	if err := os.WriteFile(origPath, []byte("orig-docx"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(correctedPath, []byte("corrected-docx"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	userID := uuid.New()
+	paperID := uuid.New()
+	jobID := uuid.New()
+	view := &service.WorkflowJobView{
+		ID:           jobID,
+		PaperID:      paperID,
+		UserID:       userID,
+		Status:       string(workflow.StatusVerifiedPass),
+		Stage:        workflow.StageVerified,
+		DownloadPath: correctedPath,
+	}
+
+	t.Run("unpaid corrected docx blocked and pdf watermarked", func(t *testing.T) {
+		database.DB = setupPreviewPaywallTestDB(t, userID, paperID, jobID, origPath, correctedPath, false)
+		h := NewPaperWorkflowHandlerWithDownloadRoot(fakePaperWorkflowService{job: view}, outDir)
+
+		// 未解锁请求 corrected docx 必须返回 402
+		docxRec := performPaperWorkflowPreviewAsUser(t, h, jobID.String(), userID, "corrected&format=docx")
+		if docxRec.Code != http.StatusPaymentRequired {
+			t.Fatalf("unpaid corrected docx status = %d, want 402; body = %s", docxRec.Code, docxRec.Body.String())
+		}
+		if !strings.Contains(docxRec.Body.String(), "docx_preview_requires_unlock") {
+			t.Fatalf("expected docx_preview_requires_unlock error code, got %s", docxRec.Body.String())
+		}
+
+		// 未解锁默认 side=corrected 自动返回带水印 PDF
+		pdfRec := performPaperWorkflowPreviewAsUser(t, h, jobID.String(), userID, "corrected")
+		if pdfRec.Code != http.StatusOK {
+			t.Fatalf("unpaid corrected default preview status = %d, want 200; body = %s", pdfRec.Code, pdfRec.Body.String())
+		}
+		if pdfRec.Header().Get("Content-Type") != "application/pdf" {
+			t.Fatalf("Content-Type = %q, want application/pdf", pdfRec.Header().Get("Content-Type"))
+		}
+		if pdfRec.Header().Get("X-Preview-Watermarked") != "true" || pdfRec.Body.String() != "%PDF-1.7 watermarked" {
+			t.Fatalf("expected watermarked pdf, header=%q body=%q", pdfRec.Header().Get("X-Preview-Watermarked"), pdfRec.Body.String())
+		}
+		if pdfRec.Header().Get("X-Preview-Max-Pages") != "8" {
+			t.Fatalf("X-Preview-Max-Pages = %q, want 8", pdfRec.Header().Get("X-Preview-Max-Pages"))
+		}
+
+		// 未解锁原稿 docx 仍可正常预览
+		origRec := performPaperWorkflowPreviewAsUser(t, h, jobID.String(), userID, "original")
+		if origRec.Code != http.StatusOK || origRec.Body.String() != "orig-docx" {
+			t.Fatalf("unpaid original preview status=%d body=%q, want 200 orig-docx", origRec.Code, origRec.Body.String())
+		}
+	})
+
+	t.Run("unlocked corrected docx allowed and pdf clean", func(t *testing.T) {
+		database.DB = setupPreviewPaywallTestDB(t, userID, paperID, jobID, origPath, correctedPath, true)
+		h := NewPaperWorkflowHandlerWithDownloadRoot(fakePaperWorkflowService{job: view}, outDir)
+
+		docxRec := performPaperWorkflowPreviewAsUser(t, h, jobID.String(), userID, "corrected&format=docx")
+		if docxRec.Code != http.StatusOK || docxRec.Body.String() != "corrected-docx" {
+			t.Fatalf("unlocked corrected docx status=%d body=%q, want 200 corrected-docx", docxRec.Code, docxRec.Body.String())
+		}
+		if !strings.HasPrefix(docxRec.Header().Get("Content-Disposition"), "inline;") {
+			t.Fatalf("Content-Disposition = %q, want inline", docxRec.Header().Get("Content-Disposition"))
+		}
+
+		pdfRec := performPaperWorkflowPreviewAsUser(t, h, jobID.String(), userID, "corrected&format=pdf")
+		if pdfRec.Code != http.StatusOK || pdfRec.Body.String() != "%PDF-1.7 clean" {
+			t.Fatalf("unlocked corrected pdf status=%d body=%q, want 200 clean pdf", pdfRec.Code, pdfRec.Body.String())
+		}
+		if pdfRec.Header().Get("X-Preview-Watermarked") == "true" {
+			t.Fatalf("unlocked corrected pdf must not be watermarked")
+		}
+	})
 }

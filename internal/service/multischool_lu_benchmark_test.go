@@ -68,6 +68,9 @@ type schoolBenchmarkReport struct {
 }
 
 func TestLuThesisAcrossAllUniversityTemplatesDiagnostic(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skip slow multi-school benchmark diagnostic test in -short mode")
+	}
 	repoRoot := filepath.Join("..", "..")
 	luSrc := filepath.Join(repoRoot, "uploads", "cq", "19软工9半卢堰鑫.docx")
 	if _, err := os.Stat(luSrc); err != nil {

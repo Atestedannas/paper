@@ -17,9 +17,11 @@ var (
 	sectPrHeaderFooterRefRegex = regexp.MustCompile(`<w:(?:headerReference|footerReference)\b[^>]*/>`)
 	sectPrInlineRegex          = regexp.MustCompile(`(?s)<w:sectPr\b[^>]*>.*?</w:sectPr>|<w:sectPr\b[^>]*/>`)
 	pageBreakBeforeInlineRegex = regexp.MustCompile(`<w:pageBreakBefore\b[^>]*/>`)
-	headerPlaceholderYearRegex = regexp.MustCompile(`(?:202X|XXX|×××)\s*届`)
-	headerPlaceholderMajorRegex = regexp.MustCompile(`(?:XXX|×××)\s*专业`)
-	coverDatePlaceholderRegex   = regexp.MustCompile(`202X\s*年\s*(?:\d{0,2}\s*)?月`)
+	headerPlaceholderYearRegex          = regexp.MustCompile(`(?:20(?:2[Xx×]|[Xx×]{2})|[Xx×]{3,4})\s*届`)
+	headerPlaceholderMajorRegex         = regexp.MustCompile(`(?:[Xx×]{2,4}|某某|请填写)\s*专业`)
+	coverDatePlaceholderRegex           = regexp.MustCompile(`(?:20(?:2[Xx×]|[Xx×]{2})|二[〇○零O]二[Xx×]|[Xx×]{4})\s*年\s*(?:[Xx×]{1,2}|\d{0,2})?\s*月(?:\s*(?:[Xx×]{1,2}|\d{0,2})?\s*日)?`)
+	coverGenericPromptPlaceholderRegex  = regexp.MustCompile(`^(?:[（(\[【]\s*(?:请在此填写|请填写|此处填写|填写)[^）)\]】]{0,30}[）)\]】]|[Xx×]{4,})$`)
+	coverTextBoxContentRegex            = regexp.MustCompile(`(?s)<w:txbxContent\b[^>]*>.*?</w:txbxContent>`)
 	bookmarkStartTagRegex       = regexp.MustCompile(`<w:bookmarkStart\b[^>]*/>`)
 	bookmarkEndTagRegex         = regexp.MustCompile(`<w:bookmarkEnd\b[^>]*/>`)
 	bookmarkIDAttrRegex         = regexp.MustCompile(`\bw:id="(-?\d+)"`)
@@ -414,6 +416,12 @@ func fillCoverElements(coverElems []string, skel *TemplateSkeleton, fields map[s
 			missing = appendUniqueList(missing, tblMissing...)
 			continue
 		}
+		if strings.Contains(elem, "<w:txbxContent") {
+			tbxElem, tbxMissing := fillCoverTextBoxElement(elem, fields)
+			filled = append(filled, tbxElem)
+			missing = appendUniqueList(missing, tbxMissing...)
+			continue
+		}
 		if elementHasVisualDrawing(elem) {
 			filled = append(filled, elem)
 			continue
@@ -482,9 +490,50 @@ func fillCoverElements(coverElems []string, skel *TemplateSkeleton, fields map[s
 			}
 		}
 
+		// 清洗纯占位提示段落（如“[请在此填写题目]”、“××××”）
+		if coverGenericPromptPlaceholderRegex.MatchString(strings.TrimSpace(txt)) {
+			filled = append(filled, replaceParagraphContentKeepingStyle(elem, "", true))
+			continue
+		}
+
 		filled = append(filled, elem)
 	}
 	return filled, missing
+}
+
+func fillCoverTextBoxElement(elem string, fields map[string]string) (string, []string) {
+	var missing []string
+	updated := coverTextBoxContentRegex.ReplaceAllStringFunc(elem, func(box string) string {
+		return paraSplitPattern.ReplaceAllStringFunc(box, func(p string) string {
+			txt := strings.TrimSpace(extractPlainText(p))
+			if txt == "" {
+				return p
+			}
+			if coverDatePlaceholderRegex.MatchString(txt) {
+				if d := strings.TrimSpace(fields["date"]); d != "" {
+					return replaceParagraphContentKeepingStyle(p, d, true)
+				}
+				missing = appendUniqueList(missing, "日期")
+				return replaceParagraphContentKeepingStyle(p, "    年   月", true)
+			}
+			if m := studentFieldColonRegex.FindStringSubmatch(txt); len(m) == 3 {
+				if k, disp := CanonicalCoverFieldKey(m[1]); k != "" {
+					if val := strings.TrimSpace(fields[k]); val != "" {
+						return replaceParagraphContentKeepingStyle(p, m[1]+"："+val, true)
+					}
+					if k != "subtitle" {
+						missing = appendUniqueList(missing, disp)
+					}
+					return replaceParagraphContentKeepingStyle(p, m[1]+"：", true)
+				}
+			}
+			if coverGenericPromptPlaceholderRegex.MatchString(txt) {
+				return replaceParagraphContentKeepingStyle(p, "", true)
+			}
+			return p
+		})
+	})
+	return updated, missing
 }
 
 func fillCoverTableElement(tblXML string, fields map[string]string) (string, []string) {

@@ -365,3 +365,314 @@ func TestRolePlanAppliesBlankParagraphsBeforeSection(t *testing.T) {
 		t.Fatalf("second pass changed=%d, want idempotent 0", changed)
 	}
 }
+
+func TestActiveListNumberingPreservesIndentWhileFormattingTypography(t *testing.T) {
+	bodyXML := "" +
+		`<w:p w14:paraId="LIST1"><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="5"/></w:numPr><w:ind w:left="420" w:hanging="420"/></w:pPr><w:r><w:t>第一条列表项内容。</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="NOLIST"><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="0"/></w:numPr></w:pPr><w:r><w:t>取消编号后的普通正文段落。</w:t></w:r></w:p>`
+
+	path := writeCQRWSTDocx(t, bodyXML)
+	profile := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"body": {
+				Label:          "body",
+				FontEastAsia:   "宋体",
+				FontASCII:      "Times New Roman",
+				FontSizeHalfPt: "24",
+				Line:           "360",
+				LineRule:       "auto",
+				FirstLineChars: "200",
+				PropertyEvidence: map[string]templateprofile.PropertyEvidence{
+					"FontEastAsia":   {Value: "宋体", State: "resolved", Source: "explicit_requirement:宋体"},
+					"FontASCII":      {Value: "Times New Roman", State: "resolved", Source: "explicit_requirement:TNR"},
+					"FontSizeHalfPt": {Value: "24", State: "resolved", Source: "explicit_requirement:小四"},
+					"Line":           {Value: "360", State: "resolved", Source: "explicit_requirement:1.5倍"},
+					"LineRule":       {Value: "auto", State: "resolved", Source: "explicit_requirement:1.5倍"},
+					"FirstLineChars": {Value: "200", State: "resolved", Source: "explicit_requirement:首行缩进2字符"},
+				},
+			},
+		},
+	}
+	assignments := []roleclassify.Assignment{
+		{NodeID: "p:LIST1", Role: "body", Index: 0, Trusted: true, Confidence: 0.95},
+		{NodeID: "p:NOLIST", Role: "body", Index: 1, Trusted: true, Confidence: 0.95},
+	}
+
+	if _, err := ApplyRoleFormatPlan(context.Background(), path, profile, assignments); err != nil {
+		t.Fatalf("ApplyRoleFormatPlan() error = %v", err)
+	}
+	got := readCQRWSTDocumentXML(t, path)
+	listPara := paragraphContaining(got, "第一条列表项内容。")
+	if !strings.Contains(listPara, `w:left="420"`) || !strings.Contains(listPara, `w:hanging="420"`) || strings.Contains(listPara, `w:firstLineChars="200"`) {
+		t.Errorf("active list paragraph indent was corrupted: %s", listPara)
+	}
+	if !strings.Contains(listPara, `w:eastAsia="宋体"`) || !strings.Contains(listPara, `w:val="24"`) || !strings.Contains(listPara, `w:line="360"`) {
+		t.Errorf("active list paragraph did not receive body typography: %s", listPara)
+	}
+	noListPara := paragraphContaining(got, "取消编号后的普通正文段落。")
+	if !strings.Contains(noListPara, `w:firstLineChars="200"`) {
+		t.Errorf("paragraph with numId=0 should receive firstLineChars=200: %s", noListPara)
+	}
+	if pending, err := CheckRoleFormatPlan(context.Background(), path, profile, assignments); err != nil || pending != 0 {
+		t.Fatalf("CheckRoleFormatPlan() = %d, %v, want 0/nil", pending, err)
+	}
+	if issues, err := ValidateRoleFormatPlan(context.Background(), path, profile, assignments); err != nil || len(issues) != 0 {
+		t.Fatalf("ValidateRoleFormatPlan() = %v, %v, want clean", issues, err)
+	}
+}
+
+func TestRoleFormatPlanProtectsStyleInheritedListNumberingIndent(t *testing.T) {
+	stylesXML := `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` +
+		`<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>` +
+		`<w:style w:type="paragraph" w:styleId="ListBulletCustom"><w:name w:val="List Bullet Custom"/>` +
+		`<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr><w:ind w:left="420" w:hanging="420"/></w:pPr></w:style>` +
+		`<w:style w:type="paragraph" w:styleId="ListBulletSub"><w:name w:val="List Bullet Sub"/>` +
+		`<w:basedOn w:val="ListBulletCustom"/></w:style>` +
+		`</w:styles>`
+	bodyXML := "" +
+		`<w:p w14:paraId="SLIST"><w:pPr><w:pStyle w:val="ListBulletSub"/></w:pPr><w:r><w:t>样式链继承编号的列表项。</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="SDIS"><w:pPr><w:pStyle w:val="ListBulletCustom"/><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr><w:r><w:t>显式取消编号的普通段。</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="PLAIN"><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>普通无编号正文段。</w:t></w:r></w:p>`
+
+	path := writeCQRWSTDocxWithEntries(t, bodyXML, map[string]string{
+		"word/styles.xml": stylesXML,
+	})
+	profile := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"body": {
+				Label:          "body",
+				FontEastAsia:   "宋体",
+				FontASCII:      "Times New Roman",
+				FontSizeHalfPt: "24",
+				Line:           "360",
+				LineRule:       "auto",
+				FirstLineChars: "200",
+				PropertyEvidence: map[string]templateprofile.PropertyEvidence{
+					"FontEastAsia":   {Value: "宋体", State: "resolved", Source: "explicit_requirement:宋体"},
+					"FontASCII":      {Value: "Times New Roman", State: "resolved", Source: "explicit_requirement:TNR"},
+					"FontSizeHalfPt": {Value: "24", State: "resolved", Source: "explicit_requirement:小四"},
+					"Line":           {Value: "360", State: "resolved", Source: "explicit_requirement:1.5倍"},
+					"LineRule":       {Value: "auto", State: "resolved", Source: "explicit_requirement:1.5倍"},
+					"FirstLineChars": {Value: "200", State: "resolved", Source: "explicit_requirement:首行缩进2字符"},
+				},
+			},
+		},
+	}
+	assignments := []roleclassify.Assignment{
+		{NodeID: "p:SLIST", Role: "body", Index: 0, Trusted: true, Confidence: 0.95},
+		{NodeID: "p:SDIS", Role: "body", Index: 1, Trusted: true, Confidence: 0.95},
+		{NodeID: "p:PLAIN", Role: "body", Index: 2, Trusted: true, Confidence: 0.95},
+	}
+
+	if _, err := ApplyRoleFormatPlan(context.Background(), path, profile, assignments); err != nil {
+		t.Fatalf("ApplyRoleFormatPlan() error = %v", err)
+	}
+	got := readCQRWSTDocumentXML(t, path)
+
+	sListPara := paragraphContaining(got, "样式链继承编号的列表项。")
+	if strings.Contains(sListPara, `w:firstLineChars="200"`) {
+		t.Errorf("style-inherited list paragraph must NOT receive firstLineChars=200: %s", sListPara)
+	}
+	if !strings.Contains(sListPara, `w:eastAsia="宋体"`) || !strings.Contains(sListPara, `w:val="24"`) {
+		t.Errorf("style-inherited list paragraph should still receive body typography: %s", sListPara)
+	}
+
+	sDisPara := paragraphContaining(got, "显式取消编号的普通段。")
+	if !strings.Contains(sDisPara, `w:firstLineChars="200"`) {
+		t.Errorf("paragraph explicitly disabling numbering (numId=0) should receive firstLineChars=200: %s", sDisPara)
+	}
+
+	plainPara := paragraphContaining(got, "普通无编号正文段。")
+	if !strings.Contains(plainPara, `w:firstLineChars="200"`) {
+		t.Errorf("plain body paragraph should receive firstLineChars=200: %s", plainPara)
+	}
+
+	if pending, err := CheckRoleFormatPlan(context.Background(), path, profile, assignments); err != nil || pending != 0 {
+		t.Fatalf("CheckRoleFormatPlan() = %d, %v, want 0/nil", pending, err)
+	}
+	if issues, err := ValidateRoleFormatPlan(context.Background(), path, profile, assignments); err != nil || len(issues) != 0 {
+		t.Fatalf("ValidateRoleFormatPlan() = %v, %v, want clean", issues, err)
+	}
+}
+
+func TestInlineLabelVariantsApplyAndValidateSymmetry(t *testing.T) {
+	ev := func(v, src string) templateprofile.PropertyEvidence {
+		return templateprofile.PropertyEvidence{Value: v, State: "resolved", Source: src}
+	}
+	boldRule := func(ea, ascii, sz string) templateprofile.StyleRule {
+		return templateprofile.StyleRule{
+			FontEastAsia:   ea,
+			FontASCII:      ascii,
+			FontSizeHalfPt: sz,
+			Bold:           true,
+			BoldSet:        true,
+			BoldEvidence:   "explicit_requirement",
+			PropertyEvidence: map[string]templateprofile.PropertyEvidence{
+				"FontEastAsia":   ev(ea, "explicit_requirement"),
+				"FontASCII":      ev(ascii, "explicit_requirement"),
+				"FontSizeHalfPt": ev(sz, "explicit_requirement"),
+				"Bold":           ev("true", "explicit_requirement"),
+			},
+		}
+	}
+	bodyRule := func(ea, ascii, sz string) templateprofile.StyleRule {
+		return templateprofile.StyleRule{
+			FontEastAsia:   ea,
+			FontASCII:      ascii,
+			FontSizeHalfPt: sz,
+			Bold:           false,
+			BoldSet:        true,
+			BoldEvidence:   "explicit_requirement",
+			PropertyEvidence: map[string]templateprofile.PropertyEvidence{
+				"FontEastAsia":   ev(ea, "explicit_requirement"),
+				"FontASCII":      ev(ascii, "explicit_requirement"),
+				"FontSizeHalfPt": ev(sz, "explicit_requirement"),
+				"Bold":           ev("false", "explicit_requirement"),
+			},
+		}
+	}
+	profile := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"abstract_cn":      boldRule("黑体", "Times New Roman", "24"),
+			"abstract_body":    bodyRule("宋体", "Times New Roman", "24"),
+			"keywords_cn":      boldRule("黑体", "Times New Roman", "24"),
+			"keywords_cn_body": bodyRule("宋体", "Times New Roman", "24"),
+			"keywords_en":      boldRule("Times New Roman", "Times New Roman", "24"),
+			"keywords_en_body": bodyRule("Times New Roman", "Times New Roman", "24"),
+			"abstract_en":      boldRule("Times New Roman", "Times New Roman", "32"),
+			"abstract_en_body": bodyRule("Times New Roman", "Times New Roman", "24"),
+		},
+	}
+
+	cases := []struct {
+		id    string
+		role  string
+		text  string
+		label string
+		body  string
+	}{
+		{"CN1", "abstract_cn", "中文摘要：本文研究文档排版。", "中文摘要：", "本文研究文档排版。"},
+		{"KW1", "keywords_cn", "关键字：深度学习；格式检查", "关键字：", "深度学习；格式检查"},
+		{"KE1", "keywords_en", "KEY WORDS: Deep Learning, Format Check", "KEY WORDS:", " Deep Learning, Format Check"},
+		{"KE2", "keywords_en", "Keywords：Machine Learning; NLP", "Keywords：", "Machine Learning; NLP"},
+		{"EN1", "abstract_en", "ABSTRACT  This thesis studies automated formatting.", "ABSTRACT", "  This thesis studies automated formatting."},
+		{"EN2", "abstract_en", "Abstract：With the rapid development of AI...", "Abstract：", "With the rapid development of AI..."},
+	}
+
+	var bodyXML strings.Builder
+	assignments := make([]roleclassify.Assignment, 0, len(cases))
+	for i, tc := range cases {
+		bodyXML.WriteString(`<w:p w14:paraId="` + tc.id + `"><w:r><w:t>` + tc.text + `</w:t></w:r></w:p>`)
+		assignments = append(assignments, roleclassify.Assignment{
+			NodeID: "p:" + tc.id, Role: tc.role, Text: tc.text, Index: i, Trusted: true, Confidence: 0.95,
+		})
+	}
+	// 非内联变体（独立标题、讨论词开头）不得触发误拆分。
+	negativeCases := []struct {
+		role string
+		text string
+	}{
+		{"abstract_cn", "摘 要"},
+		{"abstract_cn", "摘要："},
+		{"abstract_cn", "摘要 的格式要求如下"},
+		{"keywords_cn", "关键词 数量一般为3至5个"},
+		{"keywords_en", "Keywords are separated by semicolons"},
+		{"abstract_en", "Abstract classes in Java cannot be instantiated."},
+	}
+	for _, neg := range negativeCases {
+		if label, ok := matchInlineLabelForRole(neg.role, neg.text); ok {
+			t.Errorf("matchInlineLabelForRole(%q, %q) = (%q, true), want false", neg.role, neg.text, label)
+		}
+	}
+
+	path := writeCQRWSTDocxWithEntries(t, bodyXML.String(), nil)
+	if _, err := ApplyRoleFormatPlan(context.Background(), path, profile, assignments); err != nil {
+		t.Fatalf("ApplyRoleFormatPlan() error = %v", err)
+	}
+	got := readCQRWSTDocumentXML(t, path)
+	for _, tc := range cases {
+		para := paragraphContaining(got, tc.label)
+		if para == "" {
+			t.Fatalf("case %s: missing paragraph for label %q", tc.id, tc.label)
+		}
+		runs := runPattern.FindAllString(para, -1)
+		if len(runs) != 2 {
+			t.Fatalf("case %s: got %d runs, want 2 (label + body): %s", tc.id, len(runs), para)
+		}
+		if !strings.Contains(runs[0], tc.label) || !strings.Contains(runs[0], "<w:b/>") {
+			t.Errorf("case %s: label run should contain %q and be bold: %s", tc.id, tc.label, runs[0])
+		}
+		if !strings.Contains(runs[1], strings.TrimSpace(tc.body)) || strings.Contains(runs[1], "<w:b/>") {
+			t.Errorf("case %s: body run should contain %q and not be bold: %s", tc.id, strings.TrimSpace(tc.body), runs[1])
+		}
+	}
+
+	if pending, err := CheckRoleFormatPlan(context.Background(), path, profile, assignments); err != nil || pending != 0 {
+		t.Fatalf("CheckRoleFormatPlan() = %d, %v, want 0/nil", pending, err)
+	}
+	if issues, err := ValidateRoleFormatPlan(context.Background(), path, profile, assignments); err != nil || len(issues) != 0 {
+		t.Fatalf("ValidateRoleFormatPlan() = %v, %v, want clean", issues, err)
+	}
+}
+
+func TestInlineLabelAbstractTitleFallbackSymmetry(t *testing.T) {
+	ev := func(v, src string) templateprofile.PropertyEvidence {
+		return templateprofile.PropertyEvidence{Value: v, State: "resolved", Source: src}
+	}
+	profile := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			// 刻意只提供 abstract_title，不提供 abstract_cn，验证写入端与校验端回退完全对称
+			"abstract_title": {
+				FontEastAsia:   "黑体",
+				FontASCII:      "Times New Roman",
+				FontSizeHalfPt: "24",
+				Bold:           true,
+				BoldSet:        true,
+				BoldEvidence:   "explicit_requirement",
+				PropertyEvidence: map[string]templateprofile.PropertyEvidence{
+					"FontEastAsia":   ev("黑体", "explicit_requirement"),
+					"FontASCII":      ev("Times New Roman", "explicit_requirement"),
+					"FontSizeHalfPt": ev("24", "explicit_requirement"),
+					"Bold":           ev("true", "explicit_requirement"),
+				},
+			},
+			"abstract_body": {
+				FontEastAsia:   "宋体",
+				FontASCII:      "Times New Roman",
+				FontSizeHalfPt: "24",
+				Bold:           false,
+				BoldSet:        true,
+				BoldEvidence:   "explicit_requirement",
+				PropertyEvidence: map[string]templateprofile.PropertyEvidence{
+					"FontEastAsia":   ev("宋体", "explicit_requirement"),
+					"FontASCII":      ev("Times New Roman", "explicit_requirement"),
+					"FontSizeHalfPt": ev("24", "explicit_requirement"),
+					"Bold":           ev("false", "explicit_requirement"),
+				},
+			},
+		},
+	}
+	bodyXML := `<w:p w14:paraId="ABSFB"><w:r><w:t>摘要：验证仅有 abstract_title 规则时的回退对称性。</w:t></w:r></w:p>`
+	assignments := []roleclassify.Assignment{
+		{NodeID: "p:ABSFB", Role: "abstract_cn", Text: "摘要：验证仅有 abstract_title 规则时的回退对称性。", Index: 0, Trusted: true, Confidence: 0.95},
+	}
+	path := writeCQRWSTDocxWithEntries(t, bodyXML, nil)
+	if _, err := ApplyRoleFormatPlan(context.Background(), path, profile, assignments); err != nil {
+		t.Fatalf("ApplyRoleFormatPlan() error = %v", err)
+	}
+	got := readCQRWSTDocumentXML(t, path)
+	para := paragraphContaining(got, "摘要：")
+	runs := runPattern.FindAllString(para, -1)
+	if len(runs) != 2 {
+		t.Fatalf("expected label/body split into 2 runs, got %d: %s", len(runs), para)
+	}
+	if !strings.Contains(runs[0], "<w:b/>") || strings.Contains(runs[1], "<w:b/>") {
+		t.Fatalf("expected bold label run and non-bold body run, got: %s", para)
+	}
+	if pending, err := CheckRoleFormatPlan(context.Background(), path, profile, assignments); err != nil || pending != 0 {
+		t.Fatalf("CheckRoleFormatPlan() = %d, %v, want 0/nil", pending, err)
+	}
+	if issues, err := ValidateRoleFormatPlan(context.Background(), path, profile, assignments); err != nil || len(issues) != 0 {
+		t.Fatalf("ValidateRoleFormatPlan() = %v, %v, want clean", issues, err)
+	}
+}

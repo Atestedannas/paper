@@ -13,6 +13,7 @@ import (
 	"github.com/paper-format-checker/backend/internal/model"
 	"github.com/paper-format-checker/backend/pkg/fileprocessor"
 	"github.com/paper-format-checker/backend/pkg/formatchecker"
+	"gorm.io/gorm"
 )
 
 // FormatComparisonService 格式对比服务接口
@@ -592,17 +593,29 @@ func (s *formatComparisonService) ApplyCorrections(checkResultID uuid.UUID, corr
 		return nil, fmt.Errorf("获取修正建议失败: %w", err)
 	}
 
-	// 应用修正
+	// 应用修正（单事务内批量幂等更新，避免循环逐条 Update）
 	appliedCount := 0
 	failedCount := 0
-
-	for _, correction := range corrections {
-		// 这里应该调用文件处理器应用具体的修正
-		// 简化实现，直接标记为已应用
-		if err := database.DB.Model(&correction).Update("is_applied", true).Error; err != nil {
-			failedCount++
-		} else {
-			appliedCount++
+	if len(corrections) > 0 {
+		ids := make([]uuid.UUID, 0, len(corrections))
+		for _, correction := range corrections {
+			ids = append(ids, correction.ID)
+		}
+		if err := database.DB.Transaction(func(tx *gorm.DB) error {
+			res := tx.Model(&model.FormatCorrection{}).
+				Where("id IN ? AND check_result_id = ? AND is_applied = ?", ids, checkResultID, false).
+				Update("is_applied", true)
+			if res.Error != nil {
+				return res.Error
+			}
+			appliedCount = int(res.RowsAffected)
+			return tx.Model(&model.Paper{}).Where("id = ?", checkResult.Paper.ID).Update("status", "corrected").Error
+		}); err != nil {
+			return nil, fmt.Errorf("应用修正建议失败: %w", err)
+		}
+	} else {
+		if err := database.DB.Model(&model.Paper{}).Where("id = ?", checkResult.Paper.ID).Update("status", "corrected").Error; err != nil {
+			return nil, fmt.Errorf("更新论文状态失败: %w", err)
 		}
 	}
 
@@ -610,9 +623,6 @@ func (s *formatComparisonService) ApplyCorrections(checkResultID uuid.UUID, corr
 	correctedFilePath := fmt.Sprintf("%s_corrected.%s",
 		checkResult.Paper.FilePath[:len(checkResult.Paper.FilePath)-len(checkResult.Paper.FileType)-1],
 		checkResult.Paper.FileType)
-
-	// 更新论文状态
-	database.DB.Model(&checkResult.Paper).Update("status", "corrected")
 
 	result := &CorrectionResult{
 		CheckResultID:     checkResultID,

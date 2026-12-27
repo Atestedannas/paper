@@ -420,9 +420,9 @@ func footerXML(page PageNumberingPolicySpec) string {
 		runPr := `<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体" w:hAnsi="Times New Roman"/><w:sz w:val="` + szStr + `"/><w:szCs w:val="` + szStr + `"/></w:rPr>`
 		return `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/>` + runPr + `</w:pPr>` +
 			`<w:r>` + runPr + `<w:t xml:space="preserve">第 </w:t></w:r>` +
-			`<w:r>` + runPr + `<w:fldChar w:fldCharType="begin"/></w:r><w:r>` + runPr + `<w:instrText xml:space="preserve"> PAGE \* MERGEFORMAT </w:instrText></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="separate"/></w:r><w:r>` + runPr + `<w:t>1</w:t></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="end"/></w:r>` +
+			`<w:r>` + runPr + `<w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r>` + runPr + `<w:instrText xml:space="preserve"> PAGE \* MERGEFORMAT </w:instrText></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="separate"/></w:r><w:r>` + runPr + `<w:t>1</w:t></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="end"/></w:r>` +
 			`<w:r>` + runPr + `<w:t xml:space="preserve"> 页 共 </w:t></w:r>` +
-			`<w:r>` + runPr + `<w:fldChar w:fldCharType="begin"/></w:r><w:r>` + runPr + `<w:instrText xml:space="preserve"> SECTIONPAGES \* MERGEFORMAT </w:instrText></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="separate"/></w:r><w:r>` + runPr + `<w:t>1</w:t></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="end"/></w:r>` +
+			`<w:r>` + runPr + `<w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r>` + runPr + `<w:instrText xml:space="preserve"> SECTIONPAGES \* MERGEFORMAT </w:instrText></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="separate"/></w:r><w:r>` + runPr + `<w:t>1</w:t></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="end"/></w:r>` +
 			`<w:r>` + runPr + `<w:t xml:space="preserve"> 页</w:t></w:r>` +
 			`</w:p></w:ftr>`
 	}

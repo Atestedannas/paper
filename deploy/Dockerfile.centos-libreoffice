@@ -10,19 +10,21 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/paper-migrate ./cmd/migrate
 
 FROM rockylinux:9
-ENV LANG=en_US.UTF-8 \
-    LC_ALL=en_US.UTF-8 \
+ENV LANG=zh_CN.UTF-8 \
+    LC_ALL=zh_CN.UTF-8 \
+    SAL_USE_VCLPLUGIN=svp \
     TZ=Asia/Shanghai \
     LIBREOFFICE_BIN=/usr/bin/soffice \
     PDF_TEXT_PYTHON=/usr/bin/python3 \
     LOCAL_TOC_REFRESH_ENABLED=true \
     LOCAL_TOC_BOOKMARK_PDF_ENABLED=true
 
-# 安装无头 LibreOffice Writer、Python3 与字体配置组件（不安装桌面 GUI，保持生产容器精简稳定）
+# 安装无头 LibreOffice Writer、Python3 与字体配置组件（支持可选 unoserver 常驻转换服务）
 RUN dnf install -y epel-release && \
     dnf install -y \
       libreoffice-writer \
       libreoffice-langpack-zh-Hans \
+      glibc-langpack-zh \
       fontconfig \
       dejavu-serif-fonts \
       dejavu-sans-fonts \
@@ -32,7 +34,7 @@ RUN dnf install -y epel-release && \
       python3-pip \
       ca-certificates \
       tzdata && \
-    pip3 install --no-cache-dir pypdf && \
+    pip3 install --no-cache-dir pypdf unoserver && \
     mkdir -p /usr/share/fonts/chinese /app/uploads && \
     dnf clean all && rm -rf /var/cache/dnf
 

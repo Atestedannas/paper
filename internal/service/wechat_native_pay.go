@@ -312,12 +312,20 @@ func (s *WechatNativeService) QueryOrder(orderNo string) (*WechatNativeQueryResu
 }
 
 func (s *WechatNativeService) RefundOrder(order *model.Order, refundAmount float64, transactionID string) (*WechatNativeRefundResult, error) {
+	return s.RefundOrderWithNo(order, "", refundAmount, transactionID)
+}
+
+// RefundOrderWithNo 使用指定的幂等退款单号发起微信 v2 退款；refundNo 为空时生成默认单号。
+func (s *WechatNativeService) RefundOrderWithNo(order *model.Order, refundNo string, refundAmount float64, transactionID string) (*WechatNativeRefundResult, error) {
 	if s.config.Wechat.AppID == "" || s.config.Wechat.MchID == "" || s.config.Wechat.ApiKey == "" {
 		return nil, fmt.Errorf("wechat payment config is incomplete")
 	}
 
 	nonceStr := s.GenerateNonceStr()
-	refundNo := fmt.Sprintf("refund_%s_%d", order.OrderNo, time.Now().UnixNano())
+	refundNo = strings.TrimSpace(refundNo)
+	if refundNo == "" {
+		refundNo = fmt.Sprintf("refund_%s_%d", order.OrderNo, time.Now().UnixNano())
+	}
 
 	params := map[string]string{
 		"appid":           s.config.Wechat.AppID,

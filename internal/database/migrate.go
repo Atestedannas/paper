@@ -3,10 +3,8 @@ package database
 import (
 	"encoding/json"
 	"log"
-	"time"
 
 	"github.com/paper-format-checker/backend/internal/model"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // AutoMigrate 自动迁移数据库表结构
@@ -34,6 +32,10 @@ func AutoMigrate() {
 		&model.PaymentRecord{},
 		&model.PromoCode{},
 		&model.PromoCodeGrant{},
+		&model.QuotaPackage{},
+		&model.UserQuotaLedger{},
+		&model.PaperBatchJob{},
+		&model.PaperBatchItem{},
 
 		// 计费服务定价与支付设置审计表
 		&model.ServicePricing{},
@@ -78,71 +80,6 @@ func insertInitialData() {
 
 	// 初始化RBAC数据
 	InitRBACData()
-}
-
-// resetSpecificAdminPassword 重置指定管理员账号密码
-func resetSpecificAdminPassword() {
-	targetEmail := ""
-	newPassword := ""
-
-	var user model.User
-	if err := DB.Where("email = ?", targetEmail).First(&user).Error; err == nil {
-		// 生成新密码哈希
-		hashedPassword, err := bcrypt.GenerateFromPassword([]byte(newPassword), 12)
-		if err != nil {
-			log.Printf("生成密码哈希失败: %v", err)
-			return
-		}
-
-		// 更新密码
-		if err := DB.Model(&user).Update("password_hash", string(hashedPassword)).Error; err != nil {
-			log.Printf("重置管理员密码失败: %v", err)
-		} else {
-			log.Printf("管理员密码已重置 - 账号: %s, 新密码: %s", targetEmail, newPassword)
-		}
-	} else {
-		log.Printf("未找到目标管理员账号: %s", targetEmail)
-	}
-}
-
-// insertSuperAdmin 插入超级管理员
-func insertSuperAdmin() {
-	username := ""
-	email := ""
-	password := ""
-
-	var count int64
-	DB.Model(&model.User{}).Where("username = ? OR email = ?", username, email).Count(&count)
-	if count == 0 {
-		hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), 12)
-		if err != nil {
-			log.Printf("生成管理员密码失败: %v", err)
-			return
-		}
-
-		admin := model.User{
-			Username:     username,
-			Email:        email,
-			PasswordHash: string(hashedPassword),
-			Role:         "admin",
-			Status:       "active",
-			FreeChecks:   9999,
-			CreatedAt:    time.Now(),
-			UpdatedAt:    time.Now(),
-		}
-
-		if err := DB.Create(&admin).Error; err != nil {
-			log.Printf("插入超级管理员失败: %v", err)
-		} else {
-			log.Printf("超级管理员已创建 - 账号: %s / %s, 密码: %s", username, email, password)
-		}
-	} else {
-		// 确保现有管理员权限正确
-		DB.Model(&model.User{}).Where("username = ?", username).Updates(map[string]interface{}{
-			"role": "admin",
-		})
-		log.Println("超级管理员账号已存在 (已确保权限为 admin)")
-	}
 }
 
 // insertDefaultUniversities 插入默认高校

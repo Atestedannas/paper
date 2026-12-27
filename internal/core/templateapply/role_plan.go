@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/paper-format-checker/backend/internal/core/documentrole"
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpatch"
@@ -178,6 +179,13 @@ func BuildRoleFormatPlanWithCalibration(profile *templateprofile.Profile, assign
 			item.Flow.KeepNext = true
 			item.Flow.Evidence = append(item.Flow.Evidence, "context:trusted_toc_title_followed_by_first_entry")
 		}
+		if shouldDefaultHeadingKeepNext(profile, assignments, assignmentIndex, item) {
+			if item.Flow == nil {
+				item.Flow = &FlowPlan{RuleKey: "heading_keep_next"}
+			}
+			item.Flow.KeepNext = true
+			item.Flow.Evidence = append(item.Flow.Evidence, "policy:heading_keep_next")
+		}
 		if !item.Apply {
 			item.Reason = "template_rule_missing_preserve_original"
 		}
@@ -204,7 +212,8 @@ func ApplyRoleFormatPlan(ctx context.Context, path string, profile *templateprof
 	if !ok {
 		return 0, fmt.Errorf("missing %s", documentTarget)
 	}
-	updated, count := applyRoleFormatPlanToDocumentXML(string(content), profile, assignments, figureEffectiveImageStyles(path, string(content)))
+	styleBytes, _ := pkg.Get("word/styles.xml")
+	updated, count := applyRoleFormatPlanToDocumentXMLWithStyles(string(content), string(styleBytes), profile, assignments, figureEffectiveImageStyles(path, string(content)))
 	updated, styleCount := normalizeInheritedIndentUnitsInPackage(pkg, updated, profile, assignments, true)
 	count += styleCount
 	pkg.Set(documentTarget, []byte(updated))
@@ -240,7 +249,8 @@ func CheckRoleFormatPlan(ctx context.Context, path string, profile *templateprof
 	if !ok {
 		return 0, fmt.Errorf("missing %s", documentTarget)
 	}
-	updated, count := applyRoleFormatPlanToDocumentXML(string(content), profile, assignments, figureEffectiveImageStyles(path, string(content)))
+	styleBytes, _ := pkg.Get("word/styles.xml")
+	updated, count := applyRoleFormatPlanToDocumentXMLWithStyles(string(content), string(styleBytes), profile, assignments, figureEffectiveImageStyles(path, string(content)))
 	_, styleCount := normalizeInheritedIndentUnitsInPackage(pkg, updated, profile, assignments, false)
 	return count + styleCount, nil
 }
@@ -271,6 +281,7 @@ func ValidateRoleFormatPlan(ctx context.Context, path string, profile *templatep
 		return nil, fmt.Errorf("missing %s", documentTarget)
 	}
 	styleContent, _ := pkg.Get("word/styles.xml")
+	styleNumIdx := parseStyleNumberingIndex(string(styleContent))
 	logicalAlignmentIsLTR := !possibleRTLParagraph(string(content)) && !possibleRTLParagraph(string(styleContent))
 	paragraphs, indexByID := map[int]string{}, map[string]int{}
 	assignments = remapRoleAssignments(string(content), assignments)
@@ -287,6 +298,7 @@ func ValidateRoleFormatPlan(ctx context.Context, path string, profile *templatep
 	})
 	paragraphs[index+1] = terminalSectionProperties(string(content))
 	captionBindings := tableCaptionBindingObservations(string(content), profile, assignments)
+	microKinds := detectMicroStructureKinds(string(content), assignments)
 	plan := BuildRoleFormatPlan(profile, assignments)
 	issues := []RolePlanValidationIssue{}
 	for i, assignment := range assignments {
@@ -302,6 +314,9 @@ func ValidateRoleFormatPlan(ctx context.Context, path string, profile *templatep
 		if stable, found := indexByID[strings.ToUpper(assignment.NodeID)]; found {
 			actualIndex = stable
 		}
+		if microKinds[actualIndex] == microStructureCodeBlock || microKinds[actualIndex] == microStructureCaptionNote {
+			continue
+		}
 		binding, hasBinding := captionBindings[actualIndex]
 		if hasBinding && !binding.KeepNext {
 			issues = append(issues, validationIssue(item, "keepNext", "true", "missing_direct_keep_next"))
@@ -310,6 +325,8 @@ func ValidateRoleFormatPlan(ctx context.Context, path string, profile *templatep
 			property := "tocTitleKeepNext"
 			if item.ChapterGroup != nil {
 				property = "chapterGroupKeepNext"
+			} else if item.Flow.RuleKey == "heading_keep_next" || isHeadingKeepNextRole(item.Role) {
+				property = "headingKeepNext"
 			}
 			issues = append(issues, validationIssue(item, property, "true", "false"))
 		}
@@ -327,6 +344,12 @@ func ValidateRoleFormatPlan(ctx context.Context, path string, profile *templatep
 				}
 				if item.PreserveRunSemantics {
 					expected = mixedBodyRule(expected)
+				}
+				if expected.LineRule == "exact" && hasTallMathElement(paragraphs[actualIndex]) {
+					expected.LineRule = "atLeast"
+				}
+				if isListIndentProtectedRole(item.Role) && styleNumIdx.hasActiveListNumbering(paragraphs[actualIndex]) {
+					expected = stripIndentFieldsForListParagraph(expected)
 				}
 				actual := styles[actualIndex]
 				if hasBinding || (item.Flow != nil && item.Flow.KeepNext) {
@@ -471,6 +494,11 @@ func validationIssue(item FormatPlanItem, property, expected, actual string) Rol
 }
 
 func applyRoleFormatPlanToDocumentXML(documentXML string, profile *templateprofile.Profile, assignments []roleclassify.Assignment, figureStyles ...figureLayoutStyles) (string, int) {
+	return applyRoleFormatPlanToDocumentXMLWithStyles(documentXML, "", profile, assignments, figureStyles...)
+}
+
+func applyRoleFormatPlanToDocumentXMLWithStyles(documentXML string, stylesXML string, profile *templateprofile.Profile, assignments []roleclassify.Assignment, figureStyles ...figureLayoutStyles) (string, int) {
+	styleNumIdx := parseStyleNumberingIndex(stylesXML)
 	originalXML := documentXML
 	// Establish the target section before checking pagination, so an odd/next
 	// page start is not followed by an unnecessary direct paragraph page break.
@@ -499,6 +527,7 @@ func applyRoleFormatPlanToDocumentXML(documentXML string, profile *templateprofi
 	}
 	paragraphs[len(elements)] = terminalSectionProperties(documentXML)
 	captionBindings := tableCaptionBindingObservations(documentXML, profile, assignments)
+	microKinds := detectMicroStructureKinds(documentXML, assignments)
 	updated := templateProfileDocElementPattern.ReplaceAllStringFunc(documentXML, func(paragraph string) string {
 		elementIndex++
 		if strings.HasPrefix(paragraph, "<w:tbl") {
@@ -512,6 +541,18 @@ func applyRoleFormatPlanToDocumentXML(documentXML string, profile *templateprofi
 			if stable, found := byID["P:"+strings.ToUpper(id)]; found {
 				item, ok = stable, true
 			}
+		}
+		if microKind := microKinds[elementIndex]; microKind == microStructureCodeBlock {
+			return paragraph
+		} else if microKind == microStructureCaptionNote {
+			next := applyCaptionNoteStyle(paragraph, profile)
+			if _, hasBinding := captionBindings[elementIndex]; hasBinding || (item.Flow != nil && item.Flow.KeepNext) {
+				next, _ = applyLegacyParagraphSpec(next, ooxmlpatch.ParagraphPropertiesSpec{KeepNext: true, KeepNextSet: true})
+			}
+			if next != paragraph {
+				count++
+			}
+			return next
 		}
 		if !ok || !item.Apply {
 			// A proven table association is independent of missing or disputed
@@ -529,11 +570,14 @@ func applyRoleFormatPlanToDocumentXML(documentXML string, profile *templateprofi
 		// Preserve the student's style reference and inherited numbering. A
 		// template's style ID is not necessarily defined in the target package.
 		// Direct properties implement the known rule; outline records the role.
-		if item.Role == "heading_1" && item.Trusted {
-			// The target package may not define Heading1 (or may define it
-			// without an outline). Preserve the recognized structural role
-			// explicitly so unnumbered chapters survive the next parse.
-			next, _ = applyLegacyParagraphSpec(next, ooxmlpatch.ParagraphPropertiesSpec{OutlineLevel: 0, OutlineLevelSet: true})
+		if item.Trusted {
+			if lvl, ok := desiredOutlineLevelForRole(item.Role); ok {
+				// 补齐 1-4 级标题与后置大标题的显式大纲级别，确保 Word 更新目录完整收录。
+				next, _ = applyLegacyParagraphSpec(next, ooxmlpatch.ParagraphPropertiesSpec{OutlineLevel: lvl, OutlineLevelSet: true})
+			} else if isNonHeadingBodyLikeRole(item.Role) && paragraphHasHeadingOutlineLeak(next) {
+				// 清理误继承标题大纲级别的正文/题注段，防止更新目录时正文误入目录。
+				next, _ = applyLegacyParagraphSpec(next, ooxmlpatch.ParagraphPropertiesSpec{OutlineLevel: 9, OutlineLevelSet: true})
+			}
 		}
 		if item.RuleKey != "" {
 			if rule, found := rolePlanStyleRule(profile, item.Role, item.RuleKey); found {
@@ -542,6 +586,14 @@ func applyRoleFormatPlanToDocumentXML(documentXML string, profile *templateprofi
 				}
 				if item.PreserveRunSemantics {
 					rule = mixedBodyRule(rule)
+				}
+				if rule.LineRule == "exact" && hasTallMathElement(next) {
+					// 含分式/根号/上下标等复杂 OMML 的段落放宽为最小值行距，防止固定行距裁切公式。
+					rule.LineRule = "atLeast"
+				}
+				if isListIndentProtectedRole(item.Role) && styleNumIdx.hasActiveListNumbering(next) {
+					// 正文原生自动编号/项目符号列表（含样式继承编号）保留原有左/悬挂缩进，防止首行缩进冲乱序号与正文对齐。
+					rule = stripIndentFieldsForListParagraph(rule)
 				}
 				if style, valid := paragraphStyleFromTemplateProfile(rule); valid {
 					if item.PreserveRunSemantics {
@@ -568,17 +620,14 @@ func applyRoleFormatPlanToDocumentXML(documentXML string, profile *templateprofi
 				next = split
 			}
 		}
-		if item.Role == "abstract_cn" || item.Role == "abstract_body" {
-			next = applyInlineLabel(next, profile, "abstract_cn", "摘要：")
-			next = applyInlineLabel(next, profile, "abstract_cn", "摘要:")
-		}
-		if item.Role == "keywords_cn" {
-			next = applyInlineLabel(next, profile, "keywords_cn", "关键词：")
-			next = applyInlineLabel(next, profile, "keywords_cn", "关键词:")
-		}
-		if item.Role == "keywords_en" {
-			next = applyInlineLabel(next, profile, "keywords_en", "Key words:")
-			next = applyInlineLabel(next, profile, "keywords_en", "Keywords:")
+		if item.Role == "abstract_cn" || item.Role == "abstract_body" || item.Role == "keywords_cn" || item.Role == "keywords_en" {
+			if label, ok := matchInlineLabelForRole(item.Role, extractParagraphText(next)); ok {
+				labelRole := item.Role
+				if item.Role == "abstract_body" {
+					labelRole = "abstract_cn"
+				}
+				next = applyInlineLabel(next, profile, labelRole, label)
+			}
 		}
 		if item.Flow != nil && item.Flow.PageBreakBefore && !hasRolePageBoundary(paragraphs, elementIndex) {
 			next, _ = applyLegacyParagraphSpec(next, ooxmlpatch.ParagraphPropertiesSpec{PageBreakBefore: true})
@@ -621,6 +670,61 @@ func rolePlanStyleRule(profile *templateprofile.Profile, role, key string) (temp
 		rule = templateprofile.FormulaParagraphStyle(rule)
 	}
 	return rule, found
+}
+
+var rolePlanNumPrBlockPattern = regexp.MustCompile(`(?s)<w:numPr\b[^>]*>.*?</w:numPr>`)
+
+// hasActiveListNumbering 检测段落直接 <w:pPr> 中是否启用了有效的 Word 原生列表编号（numId != "0"）。
+// 需要解析样式继承链的调用方请使用 styleNumberingIndex.hasActiveListNumbering。
+func hasActiveListNumbering(paraXML string) bool {
+	return (styleNumberingIndex{}).hasActiveListNumbering(paraXML)
+}
+
+func isHeadingKeepNextRole(role string) bool {
+	switch role {
+	case "heading_1", "heading_2", "heading_3", "heading_4":
+		return true
+	default:
+		return false
+	}
+}
+
+func shouldDefaultHeadingKeepNext(profile *templateprofile.Profile, assignments []roleclassify.Assignment, index int, item FormatPlanItem) bool {
+	if !item.Trusted || !item.Apply || !isHeadingKeepNextRole(item.Role) {
+		return false
+	}
+	if item.RuleKey != "" && profile != nil {
+		if rule, found := rolePlanStyleRule(profile, item.Role, item.RuleKey); found && rule.KeepNextSet && !rule.KeepNext {
+			return false
+		}
+	}
+	for j := index + 1; j < len(assignments); j++ {
+		if strings.TrimSpace(assignments[j].Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isListIndentProtectedRole(role string) bool {
+	switch role {
+	case "body", "abstract_body", "abstract_en_body", "acknowledgements", "appendix":
+		return true
+	default:
+		return false
+	}
+}
+
+func stripIndentFieldsForListParagraph(rule templateprofile.StyleRule) templateprofile.StyleRule {
+	rule.FirstLineChars = ""
+	rule.FirstLineTwips = ""
+	rule.LeftChars = ""
+	rule.LeftTwips = ""
+	rule.RightChars = ""
+	rule.RightTwips = ""
+	rule.HangingChars = ""
+	rule.HangingTwips = ""
+	return rule
 }
 
 func applyHeading1Style(paragraph string) string {
@@ -719,7 +823,132 @@ func roleToProfileKey(role string) string {
 	}
 }
 
-var rolePlanRunTextPattern = regexp.MustCompile(`(?s)<w:t\b[^>]*>(.*?)</w:t>`)
+var (
+	rolePlanRunTextPattern           = regexp.MustCompile(`(?s)<w:t\b[^>]*>(.*?)</w:t>`)
+	englishAbstractColonPattern      = regexp.MustCompile(`(?i)^abstract\s*[:：]`)
+	englishAbstractUpperSpacePattern = regexp.MustCompile(`^ABSTRACT[\s\x{00a0}\x{3000}]+`)
+	englishAbstractMultiSpacePattern = regexp.MustCompile(`(?i)^abstract(?:[ ]{2,}|[\t\x{00a0}\x{3000}]+)`)
+	abstractCNColonLabelPattern      = regexp.MustCompile(`^(?:中\s*文\s*摘\s*要|摘\s*要)\s*[:：]`)
+	abstractCNSpacedLabelPattern     = regexp.MustCompile(`^(中\s*文\s*摘\s*要|摘\s*要)[\s\x{00a0}\x{3000}]+`)
+	keywordsCNColonLabelPattern      = regexp.MustCompile(`^(?:关\s*键\s*词|关\s*键\s*字)\s*[:：]`)
+	keywordsCNSpacedLabelPattern     = regexp.MustCompile(`^(关\s*键\s*词|关\s*键\s*字)[\s\x{00a0}\x{3000}]+`)
+	keywordsENColonLabelPattern      = regexp.MustCompile(`(?i)^key\s*words?\s*[:：]`)
+	keywordsENSpacedLabelPattern     = regexp.MustCompile(`(?i)^(key\s*words?)[\s\x{00a0}\x{3000}]+`)
+	inlineCNAbstractDiscussionLeads  = []string{"的", "是", "中", "里", "内", "部分", "内容", "要求", "格式", "页", "应", "不", "可", "被", "在", "与", "和", "及", "主要", "通常", "一般", "用来", "用于"}
+	inlineCNKeywordsDiscussionLeads  = []string{"的", "是", "在", "应", "不", "可", "与", "和", "及", "选取", "提取", "数量", "一般", "通常"}
+	inlineENKeywordsGrammarLeads     = map[string]bool{
+		"are": true, "is": true, "was": true, "were": true,
+		"of": true, "in": true, "should": true, "must": true,
+		"can": true, "for": true, "the": true, "to": true, "and": true,
+	}
+)
+
+func hasAnyLeadingPrefix(s string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchInlineLabelForRole 对齐 paperast 的摘要/关键词识别口径，保留原文标签大小写、
+// 空格与冒号形态，且要求标签后存在非空正文；写入端与校验端共用此函数确保对称。
+func matchInlineLabelForRole(role, text string) (label string, ok bool) {
+	trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
+	if trimmed == "" {
+		return "", false
+	}
+	switch role {
+	case "abstract_en":
+		label, _, ok = matchEnglishAbstractInlineLabel(trimmed)
+		return label, ok
+	case "abstract_cn", "abstract_body":
+		if loc := abstractCNColonLabelPattern.FindStringIndex(trimmed); loc != nil && loc[0] == 0 {
+			if strings.TrimSpace(trimmed[loc[1]:]) == "" {
+				return "", false
+			}
+			return trimmed[:loc[1]], true
+		}
+		if loc := abstractCNSpacedLabelPattern.FindStringSubmatchIndex(trimmed); loc != nil && loc[0] == 0 {
+			rest := strings.TrimSpace(trimmed[loc[1]:])
+			if rest == "" || hasAnyLeadingPrefix(rest, inlineCNAbstractDiscussionLeads) {
+				return "", false
+			}
+			return trimmed[loc[2]:loc[3]], true
+		}
+		return "", false
+	case "keywords_cn":
+		if loc := keywordsCNColonLabelPattern.FindStringIndex(trimmed); loc != nil && loc[0] == 0 {
+			if strings.TrimSpace(trimmed[loc[1]:]) == "" {
+				return "", false
+			}
+			return trimmed[:loc[1]], true
+		}
+		if loc := keywordsCNSpacedLabelPattern.FindStringSubmatchIndex(trimmed); loc != nil && loc[0] == 0 {
+			rest := strings.TrimSpace(trimmed[loc[1]:])
+			if rest == "" || hasAnyLeadingPrefix(rest, inlineCNKeywordsDiscussionLeads) {
+				return "", false
+			}
+			return trimmed[loc[2]:loc[3]], true
+		}
+		return "", false
+	case "keywords_en":
+		if loc := keywordsENColonLabelPattern.FindStringIndex(trimmed); loc != nil && loc[0] == 0 {
+			if strings.TrimSpace(trimmed[loc[1]:]) == "" {
+				return "", false
+			}
+			return trimmed[:loc[1]], true
+		}
+		if loc := keywordsENSpacedLabelPattern.FindStringSubmatchIndex(trimmed); loc != nil && loc[0] == 0 {
+			rest := strings.TrimSpace(trimmed[loc[1]:])
+			fields := strings.Fields(strings.ToLower(rest))
+			if len(fields) == 0 || inlineENKeywordsGrammarLeads[fields[0]] {
+				return "", false
+			}
+			return trimmed[loc[2]:loc[3]], true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+// matchEnglishAbstractInlineLabel aligns English abstract label splitting with
+// paperast.isAbstractENParagraph while preserving the original label casing and
+// punctuation from the paragraph. Single-space sentences like
+// "Abstract classes in Java..." and standalone title lines return ok=false.
+func matchEnglishAbstractInlineLabel(text string) (label, body string, ok bool) {
+	trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
+	if trimmed == "" {
+		return "", "", false
+	}
+	if loc := englishAbstractColonPattern.FindStringIndex(trimmed); loc != nil && loc[0] == 0 {
+		label = trimmed[:loc[1]]
+		body = strings.TrimSpace(trimmed[loc[1]:])
+		if body == "" {
+			return "", "", false
+		}
+		return label, body, true
+	}
+	if loc := englishAbstractUpperSpacePattern.FindStringIndex(trimmed); loc != nil && loc[0] == 0 {
+		label = trimmed[:len("ABSTRACT")]
+		body = strings.TrimSpace(trimmed[loc[1]:])
+		if body == "" {
+			return "", "", false
+		}
+		return label, body, true
+	}
+	if loc := englishAbstractMultiSpacePattern.FindStringIndex(trimmed); loc != nil && loc[0] == 0 {
+		label = trimmed[:len("abstract")]
+		body = strings.TrimSpace(trimmed[loc[1]:])
+		if body == "" {
+			return "", "", false
+		}
+		return label, body, true
+	}
+	return "", "", false
+}
 
 func paragraphPlainText(xml string) string {
 	var b strings.Builder
@@ -729,21 +958,18 @@ func paragraphPlainText(xml string) string {
 	return b.String()
 }
 
-// splitEnglishAbstractLabel rewrites a merged "Abstract: <body>" paragraph
-// (role=abstract_en) so the label run keeps the template abstract_en title
-// emphasis (bold 16pt) while the remaining body runs follow the
-// abstract_en_body rule (12pt, not bold, justified) and the paragraph-level
-// alignment switches from centered to justified. It is idempotent: a paragraph
-// already laid out this way is returned unchanged (repair gate safe).
+// splitEnglishAbstractLabel rewrites a merged English abstract paragraph
+// (role=abstract_en) so the matched label run keeps the template abstract_en
+// title emphasis while the remaining body runs follow the abstract_en_body
+// rule and paragraph-level alignment. It is idempotent (repair gate safe).
 func splitEnglishAbstractLabel(paragraph string, profile *templateprofile.Profile, ruleKey string) (string, bool) {
 	if profile == nil {
 		return paragraph, false
 	}
-	trimmed := strings.TrimSpace(paragraphPlainText(paragraph))
-	body := strings.TrimSpace(strings.TrimPrefix(trimmed, "Abstract:"))
-	if !strings.HasPrefix(trimmed, "Abstract:") || body == "" {
-		// Standalone "Abstract:" label or a non-abstract paragraph: keep the
-		// whole-paragraph abstract_en title rule.
+	label, _, ok := matchEnglishAbstractInlineLabel(extractParagraphText(paragraph))
+	if !ok {
+		// Standalone "Abstract:" / "ABSTRACT" label or a non-abstract paragraph:
+		// keep the whole-paragraph abstract_en title rule.
 		return paragraph, false
 	}
 	bodyRule, bodyOK := rolePlanStyleRule(profile, "abstract_en_body", "abstract_en_body")
@@ -755,6 +981,6 @@ func splitEnglishAbstractLabel(paragraph string, profile *templateprofile.Profil
 		return paragraph, false
 	}
 	next := applyParagraphStyle(paragraph, bodyStyle)
-	next = applyInlineLabel(next, profile, "abstract_en", "Abstract:")
+	next = applyInlineLabel(next, profile, "abstract_en", label)
 	return next, next != paragraph
 }

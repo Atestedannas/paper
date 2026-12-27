@@ -100,6 +100,9 @@ func TestProductionRunJobPersistsFailedStatusOnExecutionError(t *testing.T) {
 }
 
 func TestProductionRunJob_CQRWST_UserDocxMatchesTemplate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skip slow real-document diagnostic test in -short mode")
+	}
 	t.Setenv("DEEPSEEK_ENABLED", "false")
 	repoRoot := filepath.Join("..", "..")
 	userDocx := filepath.Join(repoRoot, "uploads", "user.docx")
@@ -421,6 +424,9 @@ print(json.dumps(res))
 }
 
 func TestProductionRunJob_CQIE_UserDocxPassesStructurePreservation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skip slow real-document diagnostic test in -short mode")
+	}
 	t.Setenv("DEEPSEEK_ENABLED", "false")
 	repoRoot := filepath.Join("..", "..")
 	userDocx := filepath.Join(repoRoot, "uploads", "user.docx")

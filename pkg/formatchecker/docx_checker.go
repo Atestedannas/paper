@@ -2558,11 +2558,6 @@ func (c *DOCXChecker) FixDocumentDirectly(ctx context.Context, docPath string, s
 	return savePath, nil
 }
 
-// checkPageSetup 检查页面设置 (占位符，避免Check方法报错)
-func (c *DOCXChecker) checkPageSetup(docPath string, standard *FormatStandard) {
-	// TODO: 实现真正的检查逻辑，而不是修复
-}
-
 // checkHeadings 检查标题格式
 func (c *DOCXChecker) checkHeadings(ctx context.Context, docPath string, result *CheckResult, standard *FormatStandard) {
 	// 如果没有设置格式标准，使用默认标准

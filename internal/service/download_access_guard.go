@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strconv"
 	"strings"
@@ -55,10 +56,12 @@ type DownloadStatusResult struct {
 	Source             string     `json:"source,omitempty"`
 	ExpiresAt          *time.Time `json:"expires_at,omitempty"`
 	RemainingSeconds   int64      `json:"remaining_seconds"`
-	IsFreeService      bool       `json:"is_free_service"`
-	IsPrivileged       bool       `json:"is_privileged"`
-	FreeQuotaRemaining int        `json:"free_quota_remaining"`
-	Price              float64    `json:"price"`
+	IsFreeService       bool       `json:"is_free_service"`
+	IsPrivileged        bool       `json:"is_privileged"`
+	FreeQuotaRemaining  int        `json:"free_quota_remaining"`
+	PaperQuotaRemaining int        `json:"paper_quota_remaining"`
+	Price               float64    `json:"price"`
+	HasUnusedPaidOrder  bool       `json:"has_unused_paid_order"`
 }
 
 // DownloadAccessGuard 是下载收费的唯一判定入口。
@@ -95,6 +98,8 @@ func (g *DownloadAccessGuard) Authorize(ctx context.Context, jobID, userID uuid.
 	}
 
 	// ① 幂等：这个 job 在 30 分钟防断网有效期内已授权过，直接放行且不产生任何扣费。
+	// 若订单已支付解锁但从未成功下载完成（download_count == 0），即使超过 30 分钟也自动顺延刷新窗口，
+	// 防止用户因首次网络中断或下载失败被迫二次付费。
 	now := time.Now()
 	var existing model.DownloadGrant
 	if err := g.db.WithContext(ctx).
@@ -108,6 +113,18 @@ func (g *DownloadAccessGuard) Authorize(ctx context.Context, jobID, userID uuid.
 				Idempotent: true,
 				ExpiresAt:  &exp,
 			}, nil
+		}
+		if existing.Source == model.DownloadSourceOrder && existing.DownloadCount == 0 {
+			exp, renewErr := g.grant(ctx, job, existing.Source, existing.RefID)
+			if renewErr == nil {
+				return DownloadAccessResult{
+					Granted:    true,
+					Source:     existing.Source,
+					RefID:      existing.RefID,
+					Idempotent: true,
+					ExpiresAt:  &exp,
+				}, nil
+			}
 		}
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return DownloadAccessResult{}, err
@@ -446,7 +463,7 @@ func (g *DownloadAccessGuard) tryFreeQuota(ctx context.Context, userID uuid.UUID
 	return granted, exp, nil
 }
 
-// tryOrder 查找该用户已支付但尚未使用的订单。
+// tryOrder 查找该用户已支付但尚未使用的订单（优先匹配当前论文，其次通用未绑定订单，禁止跨论文串单）。
 // 订单认领与 download_grants 写入在同一事务内，失败自动回滚。
 func (g *DownloadAccessGuard) tryOrder(ctx context.Context, userID uuid.UUID, job model.PaperWorkflowJob) (bool, *uuid.UUID, time.Time, error) {
 	var claimedOrderID *uuid.UUID
@@ -458,10 +475,25 @@ func (g *DownloadAccessGuard) tryOrder(ctx context.Context, userID uuid.UUID, jo
 			Order("created_at ASC").Find(&orders).Error; err != nil {
 			return err
 		}
+
+		var candidates []model.Order
+		var generic []model.Order
 		for _, order := range orders {
 			if order.ServiceType != "" && order.ServiceType != "check_and_fix" && order.ServiceType != "paper_download" {
 				continue
 			}
+			if order.PaperID != nil && *order.PaperID != uuid.Nil {
+				if *order.PaperID == job.PaperID {
+					candidates = append(candidates, order)
+				}
+				// 跳过已绑定到其他论文的订单，防止跨论文串单
+				continue
+			}
+			generic = append(generic, order)
+		}
+		candidates = append(candidates, generic...)
+
+		for _, order := range candidates {
 			now := time.Now()
 			claim := tx.WithContext(ctx).Model(&model.Order{}).
 				Where("id = ? AND used_at IS NULL", order.ID).
@@ -525,31 +557,56 @@ func (g *DownloadAccessGuard) GetDownloadStatus(ctx context.Context, jobID, user
 
 	price, serviceFree := g.downloadPrice(ctx)
 	var user model.User
-	if err := g.db.WithContext(ctx).Select("id", "role", "is_free_user", "free_checks").
+	if err := g.db.WithContext(ctx).Select("id", "role", "is_free_user", "free_checks", "paper_quota").
 		First(&user, "id = ?", userID).Error; err != nil {
 		return nil, err
 	}
 
 	isPrivileged := user.IsFreeUser || UserHasAdminRole(ctx, g.db, userID, user.Role) || g.hasActiveMemberDownload(ctx, userID)
+	paperQuota := user.PaperQuota
+	if paperQuota < 0 {
+		paperQuota = 0
+	}
 
 	status := &DownloadStatusResult{
-		IsFreeService:      serviceFree,
-		IsPrivileged:       isPrivileged,
-		FreeQuotaRemaining: g.effectiveFreeQuotaRemainingWithDB(ctx, g.db, userID, user.FreeChecks),
-		Price:              price,
+		IsFreeService:       serviceFree,
+		IsPrivileged:        isPrivileged,
+		FreeQuotaRemaining:  g.effectiveFreeQuotaRemainingWithDB(ctx, g.db, userID, user.FreeChecks),
+		PaperQuotaRemaining: paperQuota,
+		Price:               price,
 	}
 
 	now := time.Now()
-	if existing, ok := g.lookupActiveGrant(ctx, jobID, userID); ok {
-		exp := grantEffectiveExpiry(existing)
-		rem := int64(exp.Sub(now).Seconds())
-		if rem < 0 {
-			rem = 0
+	var existing model.DownloadGrant
+	if err := g.db.WithContext(ctx).
+		Where("job_id = ? AND user_id = ?", jobID, userID).First(&existing).Error; err == nil {
+		if isDownloadGrantActive(existing, now) {
+			exp := grantEffectiveExpiry(existing)
+			rem := int64(exp.Sub(now).Seconds())
+			if rem < 0 {
+				rem = 0
+			}
+			status.Unlocked = true
+			status.Source = existing.Source
+			status.ExpiresAt = &exp
+			status.RemainingSeconds = rem
+		} else if existing.Source == model.DownloadSourceOrder && existing.DownloadCount == 0 {
+			// 已支付订单若从未完成过下载（download_count == 0），即使超过 30 分钟也保持 Unlocked=true，
+			// 避免前端误弹收费弹窗；实际下载时 Authorize 会自动续期刷新 30 分钟窗口。
+			status.Unlocked = true
+			status.Source = existing.Source
+			status.RemainingSeconds = int64(model.DownloadGrantTTL.Seconds())
 		}
-		status.Unlocked = true
-		status.Source = existing.Source
-		status.ExpiresAt = &exp
-		status.RemainingSeconds = rem
+	}
+
+	if !status.Unlocked && g.db.Migrator().HasTable(&model.Order{}) {
+		var count int64
+		if err := g.db.WithContext(ctx).Model(&model.Order{}).
+			Where("user_id = ? AND payment_status = ? AND used_at IS NULL AND (service_type IN (?, ?, ?) OR service_type IS NULL) AND (paper_id IS NULL OR paper_id = ?)",
+				userID, "paid", "", "check_and_fix", "paper_download", job.PaperID).
+			Count(&count).Error; err == nil && count > 0 {
+			status.HasUnusedPaidOrder = true
+		}
 	}
 	return status, nil
 }
@@ -628,8 +685,56 @@ func (g *DownloadAccessGuard) UnlockWithFreeQuota(ctx context.Context, jobID, us
 	return DownloadAccessResult{
 		Granted: false,
 		Price:   price,
-		Reason:  "免费下载次数已用完，请选择扫码支付或输入推广卡密",
+		Reason:  "免费下载次数已用完，请选择账户次数余额抵扣、扫码支付或输入推广卡密",
 	}, nil
+}
+
+// UnlockWithQuotaBalance 使用 1 次永久账户次数余额（次卡包/充值卡密）解锁 30 分钟下载。
+func (g *DownloadAccessGuard) UnlockWithQuotaBalance(ctx context.Context, jobID, userID uuid.UUID) (DownloadAccessResult, error) {
+	if g == nil || g.db == nil {
+		return DownloadAccessResult{}, fmt.Errorf("download access guard is not ready")
+	}
+	var job model.PaperWorkflowJob
+	if err := g.db.WithContext(ctx).Select("id", "paper_id", "user_id").
+		First(&job, "id = ? AND user_id = ?", jobID, userID).Error; err != nil {
+		return DownloadAccessResult{}, err
+	}
+	if existing, ok := g.lookupActiveGrant(ctx, jobID, userID); ok {
+		exp := grantEffectiveExpiry(existing)
+		return DownloadAccessResult{Granted: true, Source: existing.Source, RefID: existing.RefID, Idempotent: true, ExpiresAt: &exp}, nil
+	}
+
+	var exp time.Time
+	err := g.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		jid := job.ID
+		if _, err := adjustQuotaInTx(
+			ctx, tx, userID, -1,
+			model.QuotaChangeSingleDownload, "workflow_job", &jid,
+			"单篇论文下载抵扣 1 次",
+			nil,
+		); err != nil {
+			return err
+		}
+		now := time.Now()
+		exp = now.Add(model.DownloadGrantTTL)
+		return g.grantInTxWithTime(ctx, tx, job, model.DownloadSourceQuotaBalance, nil, now, exp)
+	})
+	if err != nil {
+		if existing, ok := g.lookupActiveGrant(ctx, jobID, userID); ok {
+			expVal := grantEffectiveExpiry(existing)
+			return DownloadAccessResult{Granted: true, Source: existing.Source, RefID: existing.RefID, Idempotent: true, ExpiresAt: &expVal}, nil
+		}
+		if errors.Is(err, ErrInsufficientQuota) {
+			price, _ := g.downloadPrice(ctx)
+			return DownloadAccessResult{
+				Granted: false,
+				Price:   price,
+				Reason:  ErrInsufficientQuota.Error(),
+			}, nil
+		}
+		return DownloadAccessResult{}, err
+	}
+	return DownloadAccessResult{Granted: true, Source: model.DownloadSourceQuotaBalance, ExpiresAt: &exp}, nil
 }
 
 // UnlockWithOrder 显式使用已支付订单（可指定 orderID，为空时匹配最早未使用订单）解锁 30 分钟下载。
@@ -646,6 +751,14 @@ func (g *DownloadAccessGuard) UnlockWithOrder(ctx context.Context, jobID, userID
 	if existing, ok := g.lookupActiveGrant(ctx, jobID, userID); ok {
 		exp := grantEffectiveExpiry(existing)
 		return DownloadAccessResult{Granted: true, Source: existing.Source, RefID: existing.RefID, Idempotent: true, ExpiresAt: &exp}, nil
+	}
+	var expiredOrderGrant model.DownloadGrant
+	if err := g.db.WithContext(ctx).
+		Where("job_id = ? AND user_id = ? AND source = ? AND download_count = 0", jobID, userID, model.DownloadSourceOrder).
+		First(&expiredOrderGrant).Error; err == nil {
+		if exp, renewErr := g.grant(ctx, job, expiredOrderGrant.Source, expiredOrderGrant.RefID); renewErr == nil {
+			return DownloadAccessResult{Granted: true, Source: expiredOrderGrant.Source, RefID: expiredOrderGrant.RefID, Idempotent: true, ExpiresAt: &exp}, nil
+		}
 	}
 
 	if orderID == uuid.Nil {
@@ -875,6 +988,125 @@ func jsonUnmarshalFeatures(raw string, target interface{}) error {
 		return fmt.Errorf("empty json")
 	}
 	return json.Unmarshal([]byte(trimmed), target)
+}
+
+// AdminReissueGrant 供管理员处理异常订单申诉时重新签发 30 分钟下载权限。
+// 会校验任务是否已产生可交付修正稿；若尚未勾选确认，则自动标记为已确认避免用户回来卡在 job_not_confirmed。
+func (g *DownloadAccessGuard) AdminReissueGrant(ctx context.Context, jobID, userID uuid.UUID, orderID *uuid.UUID) (time.Time, error) {
+	if g == nil || g.db == nil {
+		return time.Time{}, fmt.Errorf("download access guard is not ready")
+	}
+	var job model.PaperWorkflowJob
+	if err := g.db.WithContext(ctx).Select("id", "paper_id", "user_id", "status", "stage", "download_path", "confirmed").
+		First(&job, "id = ? AND user_id = ?", jobID, userID).Error; err != nil {
+		return time.Time{}, err
+	}
+	if !WorkflowJobHasDeliverableArtifact(job.Status, job.Stage, job.DownloadPath) {
+		return time.Time{}, errors.New("任务尚未生成可交付的修正稿，无法补发下载权限")
+	}
+	if !job.Confirmed {
+		if err := g.db.WithContext(ctx).Model(&model.PaperWorkflowJob{}).
+			Where("id = ? AND user_id = ?", job.ID, userID).
+			Update("confirmed", true).Error; err != nil {
+			return time.Time{}, err
+		}
+	}
+	return g.grant(ctx, job, model.DownloadSourceOrder, orderID)
+}
+
+// AdminResetOrderForReupload 重置已支付订单的使用状态与绑定论文，允许用户在文件超期清理后重新上传论文并免费解锁一次。
+func (g *DownloadAccessGuard) AdminResetOrderForReupload(ctx context.Context, orderID, userID uuid.UUID) error {
+	if g == nil || g.db == nil {
+		return fmt.Errorf("download access guard is not ready")
+	}
+	if orderID == uuid.Nil || userID == uuid.Nil {
+		return errors.New("无效的订单或用户 ID")
+	}
+	return g.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var order model.Order
+		if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND user_id = ?", orderID, userID).
+			First(&order).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrOrderNotFound
+			}
+			return err
+		}
+		if order.PaymentStatus != "paid" {
+			return errors.New("仅已支付订单支持重置重传权益")
+		}
+		if err := tx.WithContext(ctx).Model(&model.Order{}).
+			Where("id = ?", order.ID).
+			Updates(map[string]interface{}{
+				"used_at":    nil,
+				"paper_id":   nil,
+				"updated_at": time.Now(),
+			}).Error; err != nil {
+			return err
+		}
+		if tx.Migrator().HasTable(&model.DownloadGrant{}) {
+			if err := tx.WithContext(ctx).
+				Where("ref_id = ? AND source = ?", order.ID, model.DownloadSourceOrder).
+				Delete(&model.DownloadGrant{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// UserCanAccessAdmin 判断用户是否具备后台 /admin 准入资格：
+// 1) 主角色或绑定角色为 admin / super_admin；
+// 2) 或者其任意绑定角色已分配后台菜单（role_menus）；
+// 3) 或者拥有任意 RBAC 权限（role_permissions / user_permissions）。
+func UserCanAccessAdmin(ctx context.Context, db *gorm.DB, userID uuid.UUID, primaryRole string) bool {
+	if UserHasAdminRole(ctx, db, userID, primaryRole) {
+		return true
+	}
+	if db == nil || userID == uuid.Nil {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var roleIDs []uuid.UUID
+	if db.Migrator().HasTable("user_roles") {
+		if err := db.WithContext(ctx).Table("user_roles").
+			Where("user_id = ?", userID).
+			Pluck("role_id", &roleIDs).Error; err != nil {
+			log.Printf("[RBAC] query user_roles failed user=%s err=%v", userID, err)
+		}
+	}
+
+	if len(roleIDs) > 0 && db.Migrator().HasTable("role_menus") {
+		var menuCount int64
+		if err := db.WithContext(ctx).Table("role_menus").
+			Where("role_id IN ?", roleIDs).
+			Count(&menuCount).Error; err == nil && menuCount > 0 {
+			return true
+		}
+	}
+
+	if len(roleIDs) > 0 && db.Migrator().HasTable("role_permissions") {
+		var rpCount int64
+		if err := db.WithContext(ctx).Table("role_permissions").
+			Where("role_id IN ?", roleIDs).
+			Count(&rpCount).Error; err == nil && rpCount > 0 {
+			return true
+		}
+	}
+
+	if db.Migrator().HasTable("user_permissions") {
+		var upCount int64
+		if err := db.WithContext(ctx).Table("user_permissions").
+			Where("user_id = ?", userID).
+			Count(&upCount).Error; err == nil && upCount > 0 {
+			return true
+		}
+	}
+
+	return false
 }
 
 // IsAdminRole 统一判定角色字符串是否属于管理员（admin / super_admin，大小写与空白不敏感）。

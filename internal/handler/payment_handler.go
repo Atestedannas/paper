@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -77,6 +78,10 @@ func (h *PaymentHandler) CreatePayment(c *gin.Context) {
 
 	payment, paymentParams, err := h.paymentService.CreatePayment(req.OrderID, req.PaymentMethod, req.PaymentType, clientIP)
 	if err != nil {
+		if errors.Is(err, service.ErrInvalidOrderAmount) {
+			utils.BadRequest(c, "订单金额无效，无法发起支付")
+			return
+		}
 		msg := err.Error()
 		// 统一返回清晰中文，避免把底层英文网关错误信息直接甩给用户
 		switch {
@@ -267,23 +272,4 @@ func isAdminRequest(c *gin.Context) bool {
 		}
 	}
 	return false
-}
-
-// GetPayQrCode 获取支付二维码
-func (h *PaymentHandler) GetPayQrCode(c *gin.Context) {
-	// 解析订单ID
-	_, err := uuid.Parse(c.Param("id"))
-	if err != nil {
-		utils.BadRequest(c, "invalid order id")
-		return
-	}
-
-	// 获取支付类型
-	payType := c.DefaultQuery("pay_type", "alipay")
-	if payType != "wechat" && payType != "alipay" {
-		utils.BadRequest(c, "invalid pay_type")
-		return
-	}
-
-	utils.InternalServerError(c, "GetPayQrCode not implemented yet")
 }

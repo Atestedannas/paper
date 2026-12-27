@@ -138,3 +138,86 @@ func TestRuleAuditResolvesBlankParagraphsBefore(t *testing.T) {
 		t.Fatalf("resolved blank-paragraph requirement still forced review: %#v", audit)
 	}
 }
+
+func TestRuleAuditCompactSerializationAvoidsExplosionAndSummarizesLog(t *testing.T) {
+	// 模拟 300 个正文段落 × 多条样本来源与编译器证据，验证不再在每条 entry 中重复深拷贝导致数十 MB 膨胀
+	sources := make([]templateprofile.StyleSource, 0, 40)
+	for i := 0; i < 40; i++ {
+		sources = append(sources, templateprofile.StyleSource{
+			Part: "word/document.xml",
+			Text: strings.Repeat("示例段落文本用于模拟真实高校模板长证据链条", 8),
+		})
+	}
+	profile := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"body": {
+				FontEastAsia:   "宋体",
+				FontASCII:      "Times New Roman",
+				FontSizeHalfPt: "24",
+				Line:           "360",
+				LineRule:       "auto",
+				Alignment:      "both",
+				FirstLineChars: "200",
+				Sources:        sources,
+			},
+		},
+		Requirements: []string{"正文宋体小四号1.5倍行距"},
+	}
+	rules := templatecontract.Build(profile)
+	assigns := make([]roleclassify.Assignment, 0, 300)
+	nodes := make([]paperast.Node, 0, 300)
+	for i := 0; i < 300; i++ {
+		id := "P:NODE" + strings.Repeat("A", 1) + string(rune('0'+(i%10))) + "_" + strings.Repeat("0", 3)
+		nodeID := id + string(rune('A'+(i%26)))
+		assigns = append(assigns, roleclassify.Assignment{NodeID: nodeID, Role: "body", Index: i, Trusted: true})
+		nodes = append(nodes, paperast.Node{
+			NodeID:       nodeID,
+			Text:         "正文内容示例",
+			SourcePart:   "word/document.xml",
+			SemanticRole: "body_paragraph",
+			EffectiveStyle: &templateprofile.StyleRule{
+				FontEastAsia:   "宋体",
+				FontASCII:      "Times New Roman",
+				FontSizeHalfPt: "24",
+				Line:           "360",
+				LineRule:       "auto",
+				Alignment:      "both",
+				FirstLineChars: "200",
+			},
+		})
+	}
+	snap := paperast.Snapshot{Nodes: nodes}
+	plan := templateapply.BuildRoleFormatPlan(profile, assigns)
+	audit := buildWorkflowRuleAudit(profile, rules, plan, snap, snap, snap, "final", "final", &PythonVisualReport{VisualVerdict: "pass"})
+	if len(audit.Entries) == 0 {
+		t.Fatal("expected audit entries")
+	}
+	for _, e := range audit.Entries {
+		if m, ok := e.Source.(map[string]any); ok {
+			if _, hasSamples := m["samples"]; hasSamples {
+				t.Fatal("entry.Source must not duplicate full samples slice")
+			}
+			if _, hasCompilerEv := m["compiler_evidence"]; hasCompilerEv {
+				t.Fatal("entry.Source must not duplicate full compiler_evidence")
+			}
+		}
+	}
+	raw, err := json.Marshal(audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) >= 2*1024*1024 {
+		t.Fatalf("compact RuleAudit JSON unexpectedly large: %d bytes (want < 2MB)", len(raw))
+	}
+	// 顶层仍保留完整样本来源
+	if len(audit.Rules.Styles["body"].Sources) != 40 {
+		t.Fatalf("top-level audit.Rules.Styles[body].Sources lost: got %d", len(audit.Rules.Styles["body"].Sources))
+	}
+	summaryLog := summarizeRuleAuditForLog(audit)
+	if len(summaryLog) >= 4096 {
+		t.Fatalf("log summary too large: %d bytes", len(summaryLog))
+	}
+	if !strings.Contains(summaryLog, `"entry_total"`) {
+		t.Fatalf("log summary missing entry_total: %s", summaryLog)
+	}
+}

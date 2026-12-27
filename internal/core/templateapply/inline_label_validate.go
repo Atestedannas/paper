@@ -3,7 +3,6 @@ package templateapply
 import (
 	"html"
 	"strings"
-	"unicode"
 
 	"github.com/paper-format-checker/backend/internal/core/templateprofile"
 )
@@ -11,17 +10,11 @@ import (
 // compareInlineLabelStyle verifies character formatting on each side of the
 // same prefix boundary the writer uses. Paragraph properties remain separate.
 func compareInlineLabelStyle(item FormatPlanItem, profile *templateprofile.Profile, raw string, bodyRule, actual templateprofile.StyleRule) ([]RolePlanValidationIssue, bool) {
-	var prefixes []string
 	labelRole := item.Role
 	switch item.Role {
-	case "keywords_en":
-		prefixes = []string{"Key words:", "Keywords:"}
-	case "keywords_cn":
-		prefixes = []string{"关键词：", "关键词:"}
-	case "abstract_en":
-		prefixes = []string{"Abstract:"}
-	case "abstract_cn", "abstract_body":
-		prefixes = []string{"摘要：", "摘要:"}
+	case "keywords_en", "keywords_cn", "abstract_en", "abstract_cn":
+		// 统一复用 matchInlineLabelForRole，确保写入端与校验端对变体标签与独立标题完全对称。
+	case "abstract_body":
 		labelRole = "abstract_cn"
 	default:
 		return nil, false
@@ -33,15 +26,8 @@ func compareInlineLabelStyle(item FormatPlanItem, profile *templateprofile.Profi
 	if !exists {
 		return nil, false
 	}
-	text := strings.TrimLeftFunc(extractParagraphText(raw), unicode.IsSpace)
-	prefix := ""
-	for _, candidate := range prefixes {
-		if strings.HasPrefix(text, candidate) {
-			prefix = candidate
-			break
-		}
-	}
-	if prefix == "" {
+	prefix, ok := matchInlineLabelForRole(item.Role, extractParagraphText(raw))
+	if !ok || prefix == "" {
 		return nil, false
 	}
 	_, boundary := inlineLabelPrefix(raw, prefix)

@@ -158,6 +158,56 @@ func (s *EmailService) SendTestEmail(ctx context.Context, toEmail string) error 
 	return s.sendRaw(ctx, cfg, recipient, mimeBytes)
 }
 
+// SendNotificationEmail 发送纯文本通知邮件（用于订单退款、申诉处理结果、客服留言回复）。
+func (s *EmailService) SendNotificationEmail(ctx context.Context, toEmail, subject, body string) error {
+	recipient, err := ValidateRecipientEmail(toEmail)
+	if err != nil {
+		return err
+	}
+	if s == nil || s.settingService == nil {
+		return errors.New("邮箱服务未就绪")
+	}
+	cfg, err := s.settingService.GetRawEmailSettings()
+	if err != nil {
+		return fmt.Errorf("读取邮箱配置失败: %w", err)
+	}
+	if cfg == nil || !cfg.Enabled {
+		return errors.New("后台尚未启用邮箱投递功能")
+	}
+	if strings.TrimSpace(cfg.Host) == "" || cfg.Port <= 0 ||
+		strings.TrimSpace(cfg.Username) == "" || strings.TrimSpace(cfg.Password) == "" {
+		return errors.New("邮箱 SMTP 配置不完整")
+	}
+	cleanSubject := strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(subject))
+	mimeBytes := BuildAttachmentMIME(cfg.FromName, cfg.Username, recipient, cleanSubject, body, "", nil)
+	return s.sendRaw(ctx, cfg, recipient, mimeBytes)
+}
+
+// NotifyUserEmailAsync 在 SMTP 已启用且邮箱有效时异步发送通知邮件，避免阻塞主业务请求。
+// 返回 true 表示已排队发送，false 表示跳过（未配置 SMTP 或邮箱无效/占位邮箱）。
+func NotifyUserEmailAsync(component, toEmail, subject, body string) bool {
+	recipient, err := ValidateRecipientEmail(toEmail)
+	if err != nil {
+		return false
+	}
+	if strings.HasSuffix(strings.ToLower(recipient), "@example.com") {
+		return false
+	}
+	svc := NewEmailService()
+	if !svc.IsEnabled() {
+		return false
+	}
+	go runWithPanicRecovery(component, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if sendErr := svc.SendNotificationEmail(ctx, recipient, subject, body); sendErr != nil {
+			// 只记录错误原因与收件域/组件，避免污染主流程
+			fmt.Printf("[%s] send notification email failed to=%s err=%v\n", component, recipient, sendErr)
+		}
+	})
+	return true
+}
+
 // BuildAttachmentMIME 构建带可选 `.docx` 附件的标准 MIME 邮件字节流。
 func BuildAttachmentMIME(fromName, fromAddr, toAddr, subject, bodyText, fileName string, attachment []byte) []byte {
 	var buf bytes.Buffer

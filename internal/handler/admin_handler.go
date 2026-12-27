@@ -2,6 +2,7 @@ package handler
 
 import (
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -37,7 +38,7 @@ func NewAdminHandler(config *config.Config) *AdminHandler {
 	}
 }
 
-// GetDashboard 获取管理员控制台数据
+// GetDashboard 获取管理员控制台数据（合并区间聚合查询，消除循环 Count 并记录错误日志）
 func (h *AdminHandler) GetDashboard(c *gin.Context) {
 	now := time.Now()
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
@@ -46,44 +47,110 @@ func (h *AdminHandler) GetDashboard(c *gin.Context) {
 	thisMonthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 	lastMonthStart := thisMonthStart.AddDate(0, -1, 0)
 
-	var totalUsers, lastMonthNewUsers, thisMonthNewUsers int64
-	database.DB.Model(&model.User{}).Count(&totalUsers)
-	database.DB.Model(&model.User{}).Where("created_at >= ? AND created_at < ?", lastMonthStart, thisMonthStart).Count(&lastMonthNewUsers)
-	database.DB.Model(&model.User{}).Where("created_at >= ?", thisMonthStart).Count(&thisMonthNewUsers)
+	type periodSummary struct {
+		Total     int64 `gorm:"column:total"`
+		LastMonth int64 `gorm:"column:last_month"`
+		ThisMonth int64 `gorm:"column:this_month"`
+	}
 
-	var totalPapers, lastMonthNewPapers, thisMonthNewPapers int64
-	database.DB.Model(&model.Paper{}).Count(&totalPapers)
-	database.DB.Model(&model.Paper{}).Where("created_at >= ? AND created_at < ?", lastMonthStart, thisMonthStart).Count(&lastMonthNewPapers)
-	database.DB.Model(&model.Paper{}).Where("created_at >= ?", thisMonthStart).Count(&thisMonthNewPapers)
+	var userSummary periodSummary
+	if err := database.DB.Model(&model.User{}).
+		Select(
+			"COUNT(*) AS total, "+
+				"COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END), 0) AS last_month, "+
+				"COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS this_month",
+			lastMonthStart, thisMonthStart, thisMonthStart,
+		).Scan(&userSummary).Error; err != nil {
+		log.Printf("[ADMIN_DASHBOARD] query user summary failed: %v", err)
+	}
+	totalUsers, lastMonthNewUsers, thisMonthNewUsers := userSummary.Total, userSummary.LastMonth, userSummary.ThisMonth
 
-	var todayChecks, yesterdayChecks int64
-	database.DB.Model(&model.CheckResult{}).Where("created_at >= ?", todayStart).Count(&todayChecks)
-	database.DB.Model(&model.CheckResult{}).Where("created_at >= ? AND created_at < ?", yesterdayStart, todayStart).Count(&yesterdayChecks)
+	var paperSummary periodSummary
+	if err := database.DB.Model(&model.Paper{}).
+		Select(
+			"COUNT(*) AS total, "+
+				"COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END), 0) AS last_month, "+
+				"COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS this_month",
+			lastMonthStart, thisMonthStart, thisMonthStart,
+		).Scan(&paperSummary).Error; err != nil {
+		log.Printf("[ADMIN_DASHBOARD] query paper summary failed: %v", err)
+	}
+	totalPapers, lastMonthNewPapers, thisMonthNewPapers := paperSummary.Total, paperSummary.LastMonth, paperSummary.ThisMonth
 
+	type checkSummaryRow struct {
+		Today     int64 `gorm:"column:today"`
+		Yesterday int64 `gorm:"column:yesterday"`
+	}
+	var checkSummary checkSummaryRow
+	if err := database.DB.Model(&model.CheckResult{}).
+		Select(
+			"COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS today, "+
+				"COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END), 0) AS yesterday",
+			todayStart, yesterdayStart, todayStart,
+		).
+		Where("created_at >= ?", yesterdayStart).
+		Scan(&checkSummary).Error; err != nil {
+		log.Printf("[ADMIN_DASHBOARD] query check summary failed: %v", err)
+	}
+	todayChecks, yesterdayChecks := checkSummary.Today, checkSummary.Yesterday
+
+	// 近 7 天用户增长合并为单条条件聚合 SQL，消除循环内 7 次 Count
+	sevenDayStart := todayStart.AddDate(0, 0, -6)
+	type sevenDayGrowthRow struct {
+		D0 int64 `gorm:"column:d0"`
+		D1 int64 `gorm:"column:d1"`
+		D2 int64 `gorm:"column:d2"`
+		D3 int64 `gorm:"column:d3"`
+		D4 int64 `gorm:"column:d4"`
+		D5 int64 `gorm:"column:d5"`
+		D6 int64 `gorm:"column:d6"`
+	}
+	var growthRow sevenDayGrowthRow
+	dayArgs := make([]interface{}, 0, 14)
+	for i := 0; i < 7; i++ {
+		day := sevenDayStart.AddDate(0, 0, i)
+		dayArgs = append(dayArgs, day, day.AddDate(0, 0, 1))
+	}
+	growthSelect := "COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END), 0) AS d0, " +
+		"COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END), 0) AS d1, " +
+		"COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END), 0) AS d2, " +
+		"COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END), 0) AS d3, " +
+		"COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END), 0) AS d4, " +
+		"COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END), 0) AS d5, " +
+		"COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN 1 ELSE 0 END), 0) AS d6"
+	if err := database.DB.Model(&model.User{}).
+		Select(growthSelect, dayArgs...).
+		Where("created_at >= ? AND created_at < ?", sevenDayStart, todayEnd).
+		Scan(&growthRow).Error; err != nil {
+		log.Printf("[ADMIN_DASHBOARD] query 7d user growth failed: %v", err)
+	}
+	dayCounts := [7]int64{growthRow.D0, growthRow.D1, growthRow.D2, growthRow.D3, growthRow.D4, growthRow.D5, growthRow.D6}
 	growthData := make([]map[string]interface{}, 7)
-	for i := 6; i >= 0; i-- {
-		day := todayStart.AddDate(0, 0, -i)
-		nextDay := day.AddDate(0, 0, 1)
-		var cnt int64
-		database.DB.Model(&model.User{}).Where("created_at >= ? AND created_at < ?", day, nextDay).Count(&cnt)
-		growthData[6-i] = map[string]interface{}{
+	for i := 0; i < 7; i++ {
+		day := sevenDayStart.AddDate(0, 0, i)
+		growthData[i] = map[string]interface{}{
 			"date":  day.Format("01-02"),
-			"count": cnt,
+			"count": dayCounts[i],
 		}
 	}
 
 	var recentUserList []model.User
-	database.DB.Order("created_at DESC").Limit(5).Find(&recentUserList)
+	if err := database.DB.Omit("password_hash").
+		Order("created_at DESC").Limit(5).Find(&recentUserList).Error; err != nil {
+		log.Printf("[ADMIN_DASHBOARD] query recent users failed: %v", err)
+	}
 
 	// 仪表盘只需展示论文列表概要，排除 parsed_info/auto_detected_templates 等大 JSONB 字段，
 	// 否则每条论文可达数 MB，导致响应体膨胀、外网传输数十秒。
 	var recentPapers []model.Paper
-	database.DB.
+	if err := database.DB.
 		Select("papers.id, papers.user_id, papers.title, papers.description, papers.file_path, papers.file_name, papers.file_size, papers.file_type, papers.selected_template_id, papers.corrected_file_path, papers.latest_job_id, papers.status, papers.deleted_at, papers.created_at, papers.updated_at").
 		Preload("User", func(tx *gorm.DB) *gorm.DB {
 			return tx.Select("id, username, email, full_name")
 		}).
-		Order("papers.created_at DESC").Limit(5).Find(&recentPapers)
+		Order("papers.created_at DESC").Limit(5).Find(&recentPapers).Error; err != nil {
+		log.Printf("[ADMIN_DASHBOARD] query recent papers failed: %v", err)
+	}
 
 	var usersIncrease, papersIncrease float64
 	if lastMonthNewUsers > 0 {
@@ -97,7 +164,7 @@ func (h *AdminHandler) GetDashboard(c *gin.Context) {
 		checksChange = float64(todayChecks-yesterdayChecks) / float64(yesterdayChecks) * 100
 	}
 
-	// 今日各支付渠道成功收款统计（按 payment_time 归属今日；兼容历史空时间回退 created_at）
+	// 今日各支付渠道成功收款统计（拆开 GROUP BY 避免 LOWER 函数阻断索引；按 payment_time 归属今日并兼容历史空时间回退 created_at）
 	type channelPaySummary struct {
 		PaymentMethod string  `gorm:"column:payment_method"`
 		TotalAmount   float64 `gorm:"column:total_amount"`
@@ -105,26 +172,27 @@ func (h *AdminHandler) GetDashboard(c *gin.Context) {
 	}
 	var channelSummaries []channelPaySummary
 	zeroTimeFloor := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
-	database.DB.Model(&model.PaymentRecord{}).
-		Select("LOWER(payment_method) AS payment_method, COALESCE(SUM(payment_amount), 0) AS total_amount, COUNT(*) AS pay_count").
+	if err := database.DB.Model(&model.PaymentRecord{}).
+		Select("payment_method AS payment_method, COALESCE(SUM(payment_amount), 0) AS total_amount, COUNT(*) AS pay_count").
 		Where(
 			"payment_status = ? AND ((payment_time >= ? AND payment_time < ?) OR ((payment_time IS NULL OR payment_time < ?) AND created_at >= ? AND created_at < ?))",
 			"success", todayStart, todayEnd, zeroTimeFloor, todayStart, todayEnd,
 		).
-		Group("LOWER(payment_method)").
-		Scan(&channelSummaries)
+		Group("payment_method").
+		Scan(&channelSummaries).Error; err != nil {
+		log.Printf("[ADMIN_DASHBOARD] query channel payment summary failed: %v", err)
+	}
 
 	var todayWechatAmount, todayAlipayAmount float64
 	var todayWechatCount, todayAlipayCount int64
 	for _, s := range channelSummaries {
-		rounded := math.Round(s.TotalAmount*100) / 100
 		switch strings.ToLower(strings.TrimSpace(s.PaymentMethod)) {
 		case "wechat":
-			todayWechatAmount = rounded
-			todayWechatCount = s.PayCount
+			todayWechatAmount = math.Round((todayWechatAmount+s.TotalAmount)*100) / 100
+			todayWechatCount += s.PayCount
 		case "alipay":
-			todayAlipayAmount = rounded
-			todayAlipayCount = s.PayCount
+			todayAlipayAmount = math.Round((todayAlipayAmount+s.TotalAmount)*100) / 100
+			todayAlipayCount += s.PayCount
 		}
 	}
 
@@ -273,8 +341,14 @@ func (h *AdminHandler) GetPapers(c *gin.Context) {
 		query = query.Where("papers.deleted_at IS NULL")
 	}
 	if q != "" {
-		like := "%" + q + "%"
-		query = query.Where("(papers.title ILIKE ? OR EXISTS (SELECT 1 FROM users WHERE users.id = papers.user_id AND users.username ILIKE ?))", like, like)
+		userCond, userArgs := database.BuildMultiColSearch(database.DB, []string{"users.username"}, q)
+		titleCond, titleArgs := database.BuildMultiColSearch(database.DB, []string{"papers.title"}, q)
+		if titleCond != "" && userCond != "" {
+			args := make([]interface{}, 0, len(titleArgs)+len(userArgs))
+			args = append(args, titleArgs...)
+			args = append(args, userArgs...)
+			query = query.Where("("+titleCond+" OR EXISTS (SELECT 1 FROM users WHERE users.id = papers.user_id AND "+userCond+"))", args...)
+		}
 	}
 	if status != "" {
 		query = query.Where("papers.status = ?", status)
@@ -522,10 +596,13 @@ func (h *AdminHandler) CreateUser(c *gin.Context) {
 		return
 	}
 
-	// 设置免费用户标记
+	// 设置免费用户标记（原子单列更新，不覆盖其他字段）
 	if req.IsFreeUser != nil && *req.IsFreeUser {
+		if err := h.userService.SetUserFreeFlag(user.ID, true); err != nil {
+			utils.ErrorResponse(c, http.StatusInternalServerError, "设置免费用户标记失败", err.Error())
+			return
+		}
 		user.IsFreeUser = true
-		_ = h.userService.UpdateUser(user)
 	}
 
 	for _, roleID := range resolvedRoleIDs {
@@ -597,33 +674,37 @@ func (h *AdminHandler) UpdateUser(c *gin.Context) {
 		return
 	}
 
+	updates := make(map[string]interface{})
+	if req.Username != nil {
+		updates["username"] = *req.Username
+	}
+	if req.Email != nil {
+		updates["email"] = strings.ToLower(strings.TrimSpace(*req.Email))
+	}
+	if req.FullName != nil {
+		updates["full_name"] = *req.FullName
+	}
+	if req.Role != nil {
+		updates["role"] = *req.Role
+	}
+	if req.Status != nil {
+		updates["status"] = *req.Status
+	}
+	if req.IsFreeUser != nil {
+		updates["is_free_user"] = *req.IsFreeUser
+	}
+
+	if len(updates) > 0 {
+		updates["updated_at"] = time.Now()
+		if err := database.DB.Model(&model.User{}).Where("id = ?", userID).Updates(updates).Error; err != nil {
+			utils.ErrorResponse(c, http.StatusInternalServerError, "更新用户失败", err.Error())
+			return
+		}
+	}
+
 	user, err := h.userService.GetUserByID(userID)
 	if err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "用户不存在", err.Error())
-		return
-	}
-
-	if req.Username != nil {
-		user.Username = *req.Username
-	}
-	if req.Email != nil {
-		user.Email = *req.Email
-	}
-	if req.FullName != nil {
-		user.FullName = *req.FullName
-	}
-	if req.Role != nil {
-		user.Role = *req.Role
-	}
-	if req.Status != nil {
-		user.Status = *req.Status
-	}
-	if req.IsFreeUser != nil {
-		user.IsFreeUser = *req.IsFreeUser
-	}
-
-	if err := h.userService.UpdateUser(user); err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "更新用户失败", err.Error())
 		return
 	}
 
@@ -786,7 +867,7 @@ func (h *AdminHandler) BatchForceDeletePapers(c *gin.Context) {
 		return nil
 	})
 	if err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "永久删除失败: "+err.Error(), "")
+		utils.ErrorResponse(c, http.StatusInternalServerError, "永久删除失败", err.Error())
 		return
 	}
 

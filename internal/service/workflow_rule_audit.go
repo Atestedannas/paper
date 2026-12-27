@@ -90,6 +90,10 @@ func buildWorkflowRuleAuditWithTOCRepairs(profile *templateprofile.Profile, rule
 		if item.RuleKey != "" {
 			auditPlan.RuleCandidates = strings.Split(item.RuleKey, "\x00")
 		}
+		if item.Apply && len(item.ReviewProperties) == 0 {
+			// 常规已执行节点不再逐属性重复拷贝大段证据切片，完整证据保留在顶层 audit.Rules
+			auditPlan.Evidence = nil
+		}
 		old := auditNode(before, before, item.NodeID)
 		mid := auditNode(written, before, item.NodeID)
 		now := auditNodeWithTOCRepairs(final, before, item.NodeID, tocTitleRepairs)
@@ -160,7 +164,12 @@ func buildWorkflowRuleAuditWithTOCRepairs(profile *templateprofile.Profile, rule
 				if !reflect.DeepEqual(auditStyleProperties(&baseRule)[key], want[key]) {
 					origin = "built_in_role_override"
 				}
-				source := map[string]any{"origin": origin, "template_sha": rules.TemplateSHA, "samples": rule.Sources, "compiler_evidence": rules.Evidence}
+				source := map[string]any{
+					"origin":       origin,
+					"template_sha": rules.TemplateSHA,
+					"style_key":    selectedKey,
+					"sample_count": len(rule.Sources),
+				}
 				entry := workflowRuleTrace{RuleID: "style." + selectedKey + "." + key, NodeID: item.NodeID,
 					Source: source, Expected: want[key], Before: auditNodeProperty(old, key), Written: auditNodeProperty(mid, key), Actual: auditNodeProperty(now, key), Plan: &auditPlan}
 				auditTraceOutcome(&entry, item.Apply, item.Reason)
@@ -548,4 +557,43 @@ func attachWorkflowRuleAudit(result *workflow.RunResult, audit workflowRuleAudit
 		result.VerifyResult.Warnings = append(result.VerifyResult.Warnings, verify.Issue{Kind: "rule_audit_review", Severity: "warning", Message: result.VerifyResult.ComplianceReason})
 	}
 	return nil
+}
+
+// summarizeRuleAuditForLog 输出精简的规则审计状态汇总与前 20 条异常摘要，
+// 避免每次 RunJob 同步序列化并刷写数十 MB 完整 JSON 到磁盘日志。
+func summarizeRuleAuditForLog(audit workflowRuleAudit) string {
+	counts := map[string]int{}
+	type compactIssue struct {
+		RuleID       string `json:"rule_id"`
+		NodeID       string `json:"node_id,omitempty"`
+		Verification string `json:"verification"`
+		Reason       string `json:"reason,omitempty"`
+	}
+	issues := make([]compactIssue, 0, 20)
+	for _, e := range audit.Entries {
+		counts[e.Verification]++
+		if e.Verification != "pass" && e.Verification != "not_applicable" && e.Verification != "not_assessed" && len(issues) < 20 {
+			issues = append(issues, compactIssue{
+				RuleID:       e.RuleID,
+				NodeID:       e.NodeID,
+				Verification: e.Verification,
+				Reason:       e.Reason,
+			})
+		}
+	}
+	payload := map[string]any{
+		"version":       audit.Version,
+		"writer":        audit.Writer,
+		"output_sha256": audit.OutputSHA,
+		"visual_status": audit.VisualStatus,
+		"needs_review":  audit.NeedsReview,
+		"entry_total":   len(audit.Entries),
+		"counts":        counts,
+		"sample_issues": issues,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Sprintf(`{"entry_total":%d,"needs_review":%t}`, len(audit.Entries), audit.NeedsReview)
+	}
+	return string(raw)
 }

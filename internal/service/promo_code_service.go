@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/paper-format-checker/backend/internal/database"
 	"github.com/paper-format-checker/backend/internal/model"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -25,6 +26,8 @@ var (
 type GeneratePromoCodesInput struct {
 	CampaignName string
 	CustomCode   string
+	CodeKind     string
+	QuotaAmount  int
 	Quantity     int
 	ServiceType  string
 	MaxUses      int
@@ -67,8 +70,27 @@ func normalizeCustomPromoCode(raw string) (string, error) {
 
 func (s *PromoCodeService) Generate(ctx context.Context, adminID uuid.UUID, input GeneratePromoCodesInput) ([]model.PromoCode, []string, error) {
 	input.CampaignName = strings.TrimSpace(input.CampaignName)
-	if strings.TrimSpace(input.ServiceType) == "" {
-		input.ServiceType = "paper_download"
+	input.CodeKind = strings.TrimSpace(input.CodeKind)
+	if input.CodeKind == "" {
+		if strings.TrimSpace(input.ServiceType) == model.PromoCodeKindQuotaPack {
+			input.CodeKind = model.PromoCodeKindQuotaPack
+		} else {
+			input.CodeKind = model.PromoCodeKindSingleGrant
+		}
+	}
+	if input.CodeKind != model.PromoCodeKindSingleGrant && input.CodeKind != model.PromoCodeKindQuotaPack {
+		return nil, nil, errors.New("不支持的卡密类型")
+	}
+	if input.CodeKind == model.PromoCodeKindQuotaPack {
+		input.ServiceType = model.PromoCodeKindQuotaPack
+		if input.QuotaAmount < 1 || input.QuotaAmount > 10000 {
+			return nil, nil, errors.New("次数充值卡密的单卡面值需在 1 至 10000 之间")
+		}
+	} else {
+		input.QuotaAmount = 0
+		if strings.TrimSpace(input.ServiceType) == "" {
+			input.ServiceType = "paper_download"
+		}
 	}
 	customDisplay, err := normalizeCustomPromoCode(input.CustomCode)
 	if err != nil {
@@ -98,7 +120,8 @@ func (s *PromoCodeService) Generate(ctx context.Context, adminID uuid.UUID, inpu
 			}
 			code := model.PromoCode{
 				ID: uuid.New(), CampaignName: input.CampaignName, CodeHash: hash,
-				CodeMask: customDisplay, ServiceType: input.ServiceType, MaxUses: input.MaxUses,
+				CodeMask: customDisplay, CodeKind: input.CodeKind, QuotaAmount: input.QuotaAmount,
+				ServiceType: input.ServiceType, MaxUses: input.MaxUses,
 				PerUserLimit: input.PerUserLimit, ExpiresAt: input.ExpiresAt, IsActive: true, CreatedBy: adminID,
 			}
 			if err := tx.Create(&code).Error; err != nil {
@@ -116,7 +139,8 @@ func (s *PromoCodeService) Generate(ctx context.Context, adminID uuid.UUID, inpu
 			}
 			code := model.PromoCode{
 				ID: uuid.New(), CampaignName: input.CampaignName, CodeHash: promoCodeHash(value),
-				CodeMask: maskPromoCode(value), ServiceType: input.ServiceType, MaxUses: input.MaxUses,
+				CodeMask: maskPromoCode(value), CodeKind: input.CodeKind, QuotaAmount: input.QuotaAmount,
+				ServiceType: input.ServiceType, MaxUses: input.MaxUses,
 				PerUserLimit: input.PerUserLimit, ExpiresAt: input.ExpiresAt, IsActive: true, CreatedBy: adminID,
 			}
 			if err := tx.Create(&code).Error; err != nil {
@@ -128,6 +152,99 @@ func (s *PromoCodeService) Generate(ctx context.Context, adminID uuid.UUID, inpu
 		return nil
 	})
 	return codes, plain, err
+}
+
+// RedeemQuotaCodeResult 描述兑换次数充值卡密的结果。
+type RedeemQuotaCodeResult struct {
+	GrantID       uuid.UUID  `json:"grant_id"`
+	CodeMask      string     `json:"code_mask"`
+	QuotaAdded    int        `json:"quota_added"`
+	PaperQuota    int        `json:"paper_quota"`
+	RemainingUses int        `json:"remaining_uses"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+}
+
+// LookupCodeKind 探测卡密属于单次推广码还是次数充值卡密（不消耗次数）。
+func (s *PromoCodeService) LookupCodeKind(ctx context.Context, rawCode string) (string, bool) {
+	if strings.TrimSpace(rawCode) == "" {
+		return "", false
+	}
+	var code model.PromoCode
+	if err := s.db.WithContext(ctx).Select("code_kind", "service_type").Where("code_hash = ?", promoCodeHash(rawCode)).First(&code).Error; err != nil {
+		return "", false
+	}
+	if code.CodeKind == model.PromoCodeKindQuotaPack || code.ServiceType == model.PromoCodeKindQuotaPack {
+		return model.PromoCodeKindQuotaPack, true
+	}
+	return model.PromoCodeKindSingleGrant, true
+}
+
+// RedeemQuotaCode 在单事务内核销次数充值卡密并将面值充入用户永久次数余额。
+func (s *PromoCodeService) RedeemQuotaCode(ctx context.Context, userID uuid.UUID, rawCode string) (*RedeemQuotaCodeResult, error) {
+	if userID == uuid.Nil || strings.TrimSpace(rawCode) == "" {
+		return nil, ErrPromoCodeInvalid
+	}
+	var result RedeemQuotaCodeResult
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var code model.PromoCode
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("code_hash = ?", promoCodeHash(rawCode)).First(&code).Error; err != nil {
+			return ErrPromoCodeInvalid
+		}
+		if code.CodeKind != model.PromoCodeKindQuotaPack && code.ServiceType != model.PromoCodeKindQuotaPack {
+			return errors.New("该卡密为单篇体验卡密，请在单篇论文下载弹窗中使用")
+		}
+		if !code.IsActive || code.UsedCount >= code.MaxUses || (code.ExpiresAt != nil && !code.ExpiresAt.After(time.Now())) || code.QuotaAmount <= 0 {
+			return ErrPromoCodeInvalid
+		}
+		var userUses int64
+		if err := tx.Model(&model.PromoCodeGrant{}).Where("promo_code_id = ? AND user_id = ?", code.ID, userID).Count(&userUses).Error; err != nil {
+			return err
+		}
+		if userUses >= int64(code.PerUserLimit) {
+			return ErrPromoCodeLimit
+		}
+
+		now := time.Now()
+		grant := model.PromoCodeGrant{
+			ID:          uuid.New(),
+			PromoCodeID: code.ID,
+			UserID:      userID,
+			ServiceType: model.PromoCodeKindQuotaPack,
+			Status:      model.PromoGrantConsumed,
+			ExpiresAt:   code.ExpiresAt,
+			ConsumedAt:  &now,
+		}
+		if err := tx.Create(&grant).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&code).UpdateColumn("used_count", gorm.Expr("used_count + 1")).Error; err != nil {
+			return err
+		}
+
+		gid := grant.ID
+		newBalance, err := adjustQuotaInTx(
+			ctx, tx, userID, code.QuotaAmount,
+			model.QuotaChangePromoRedeem, "promo_code", &gid,
+			fmt.Sprintf("兑换充值卡密 %s (+%d次)", code.CodeMask, code.QuotaAmount),
+			nil,
+		)
+		if err != nil {
+			return err
+		}
+		result = RedeemQuotaCodeResult{
+			GrantID:       grant.ID,
+			CodeMask:      code.CodeMask,
+			QuotaAdded:    code.QuotaAmount,
+			PaperQuota:    newBalance,
+			RemainingUses: code.MaxUses - code.UsedCount - 1,
+			ExpiresAt:     code.ExpiresAt,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &result, nil
 }
 
 func (s *PromoCodeService) Redeem(ctx context.Context, userID uuid.UUID, rawCode, serviceType string) (*model.PromoCodeGrant, int, error) {
@@ -208,7 +325,9 @@ func (s *PromoCodeService) List(ctx context.Context, page, pageSize int, query s
 	}
 	db := s.db.WithContext(ctx).Model(&model.PromoCode{})
 	if query = strings.TrimSpace(query); query != "" {
-		db = db.Where("campaign_name ILIKE ? OR code_mask ILIKE ?", "%"+query+"%", "%"+query+"%")
+		if cond, args := database.BuildMultiColSearch(s.db, []string{"campaign_name", "code_mask"}, query); cond != "" {
+			db = db.Where(cond, args...)
+		}
 	}
 	var total int64
 	if err := db.Count(&total).Error; err != nil {
@@ -237,7 +356,7 @@ func (s *PromoCodeService) ListGrants(ctx context.Context, codeID uuid.UUID) ([]
 // 两种卡密共用同一张表，靠 service_type 区分，避免开第二套核销逻辑。
 func validPromoService(value string) bool {
 	switch value {
-	case "check_and_fix", "paper_download":
+	case "check_and_fix", "paper_download", model.PromoCodeKindQuotaPack:
 		return true
 	default:
 		return false

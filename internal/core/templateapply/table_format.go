@@ -46,6 +46,13 @@ var (
 	tblAttrTypePattern     = regexp.MustCompile(`\bw:type="([^"]+)"`)
 	tblCaptionCheckPattern = regexp.MustCompile(`^\s*表\s*\d+(?:[-.．]\d+)?\b`)
 	figCaptionCheckPattern = regexp.MustCompile(`(?i)^\s*(?:图\s*\d+(?:[-.．]\d+)?(?:\s|[^\d]|$)|(?:figure|fig\.?)\s*\d+(?:[-.．]\d+)?(?:\s|[:：.]|$))`)
+	tblVMergeRestartPat    = regexp.MustCompile(`<w:vMerge\b[^>]*\bw:val="restart"`)
+	tblVMergeContinuePat   = regexp.MustCompile(`<w:vMerge\s*/>|<w:vMerge\b[^>]*\bw:val="continue"`)
+	tblShortNumericCellPat = regexp.MustCompile(`^[-+]?\d+(?:[.,]\d+)?%?$`)
+	bodyChapterCNPattern   = regexp.MustCompile(`^第[一二三四五六七八九十百零\d]+章`)
+	bodyChapterDecPattern  = regexp.MustCompile(`^[1-9]\d*(?:\.\d+)*\s+\S`)
+	bodyChapterHanPattern  = regexp.MustCompile(`^[一二三四五六七八九十]+、\S`)
+	bodyTOCStylePattern    = regexp.MustCompile(`(?i)<w:pStyle\b[^>]*\bw:val="TOC\d*"`)
 )
 
 // ApplyTableFormatting 按模板动态提取规范格式化文档中的表格与图表防断页关系：
@@ -91,25 +98,39 @@ func ApplyTableFormattingToDocumentXML(documentXML string, profile *templateprof
 	cellStyle, hasCellStyle := resolveTableCellParagraphStyle(profile)
 	headerStyle, hasHeaderStyle := resolveTableHeaderParagraphStyle(profile, cellStyle, hasCellStyle)
 
+	firstBodyOffset := findFirstBodyHeadingOffset(documentXML)
+	tblLocs := tblElementPattern.FindAllStringIndex(documentXML, -1)
 	count := 0
-	updated := tblElementPattern.ReplaceAllStringFunc(documentXML, func(tableXML string) string {
-		if isProtectedCoverOrFormulaTable(tableXML) {
-			return tableXML
-		}
-		if isCodeBoxTable(tableXML) {
+	var out strings.Builder
+	out.Grow(len(documentXML))
+	cursor := 0
+	for _, loc := range tblLocs {
+		start, end := loc[0], loc[1]
+		out.WriteString(documentXML[cursor:start])
+		tableXML := documentXML[start:end]
+		inBody := firstBodyOffset >= 0 && start >= firstBodyOffset
+		hasCaptionBefore := prevNonBlankTopParaIsTableCaption(documentXML[:start])
+		protected := isProtectedFormulaOrApprovalTable(tableXML) || (!hasCaptionBefore && isProtectedCoverOrFormulaTableAt(tableXML, inBody))
+		if protected {
+			out.WriteString(tableXML)
+		} else if isCodeBoxTable(tableXML) {
 			// 1x1 代码框/算法框表：仅约束总宽不超出页面版心，100% 保护原有四周边框、底纹与代码缩进左对齐
 			fitted := fitCodeBoxTableWidthOnly(tableXML, maxWidth)
 			if fitted != tableXML {
 				count++
 			}
-			return fitted
+			out.WriteString(fitted)
+		} else {
+			next := normalizeSingleTableWithSpec(tableXML, maxWidth, threeLine, borderSpec, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
+			if next != tableXML {
+				count++
+			}
+			out.WriteString(next)
 		}
-		next := normalizeSingleTableWithSpec(tableXML, maxWidth, threeLine, borderSpec, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
-		if next != tableXML {
-			count++
-		}
-		return next
-	})
+		cursor = end
+	}
+	out.WriteString(documentXML[cursor:])
+	updated := out.String()
 
 	// 将正文纯位图浮动锚点安全归一化为嵌入式，再绑定图表与题注防断页属性
 	inlinedXML, anchorCount := normalizeBodyFloatingBitmapAnchors(updated)
@@ -155,19 +176,97 @@ func tablePrintableWidthTwips(page templateprofile.PageSetupRule) int {
 	return available
 }
 
-func isProtectedCoverOrFormulaTable(tableXML string) bool {
+// findFirstBodyHeadingOffset 定位正文首个非目录章标题段落的起始字节偏移；无章标题时返回 -1。
+func findFirstBodyHeadingOffset(documentXML string) int {
+	locs := templateProfileDocElementPattern.FindAllStringIndex(documentXML, -1)
+	for _, loc := range locs {
+		elem := documentXML[loc[0]:loc[1]]
+		if !strings.HasPrefix(elem, "<w:p") {
+			continue
+		}
+		if strings.Contains(elem, "<w:sectPr") && !strings.Contains(elem, "<w:t") {
+			continue
+		}
+		if strings.Contains(elem, "PAGEREF") || strings.Contains(elem, "TOC ") || bodyTOCStylePattern.MatchString(elem) {
+			continue
+		}
+		txt := strings.TrimSpace(paragraphPlainText(elem))
+		if txt == "" || strings.Contains(txt, "……") || strings.Contains(txt, "...") {
+			continue
+		}
+		compact := strings.Join(strings.Fields(txt), "")
+		runes := len([]rune(txt))
+		if bodyChapterCNPattern.MatchString(txt) && runes <= 60 && !strings.HasSuffix(txt, "。") {
+			return loc[0]
+		}
+		if bodyChapterDecPattern.MatchString(txt) && runes <= 60 && !strings.HasSuffix(txt, "。") {
+			return loc[0]
+		}
+		if bodyChapterHanPattern.MatchString(txt) && runes <= 40 && !strings.HasSuffix(txt, "。") {
+			return loc[0]
+		}
+		if compact == "绪论" || compact == "引言" || compact == "概述" {
+			return loc[0]
+		}
+	}
+	return -1
+}
+
+func prevNonBlankTopParaIsTableCaption(prefixXML string) bool {
+	locs := templateProfileDocElementPattern.FindAllStringIndex(prefixXML, -1)
+	for i := len(locs) - 1; i >= 0; i-- {
+		elem := prefixXML[locs[i][0]:locs[i][1]]
+		if !strings.HasPrefix(elem, "<w:p") {
+			return false
+		}
+		txt := strings.TrimSpace(paragraphPlainText(elem))
+		if txt == "" {
+			continue
+		}
+		return tblCaptionCheckPattern.MatchString(txt) && len([]rune(txt)) <= 80
+	}
+	return false
+}
+
+func isProtectedFormulaOrApprovalTable(tableXML string) bool {
 	if strings.Contains(tableXML, "<m:oMath") || strings.Contains(tableXML, "<m:oMathPara") {
 		return true
 	}
 	text := paragraphPlainText(tableXML)
-	for _, strong := range []string{"题目", "指导教师评语", "评阅教师评语", "答辩委员会", "答辩情况", "课题论证", "开题报告"} {
+	for _, strong := range []string{"指导教师评语", "评阅教师评语", "答辩委员会", "答辩情况", "课题论证", "开题报告"} {
 		if strings.Contains(text, strong) || strings.Contains(tableXML, ">"+strong+"<") {
 			return true
 		}
 	}
+	return false
+}
+
+func isProtectedCoverOrFormulaTable(tableXML string) bool {
+	return isProtectedCoverOrFormulaTableAt(tableXML, false)
+}
+
+func isProtectedCoverOrFormulaTableAt(tableXML string, inBodySection bool) bool {
+	if isProtectedFormulaOrApprovalTable(tableXML) {
+		return true
+	}
+	text := paragraphPlainText(tableXML)
+	containsMarker := func(marker string) bool {
+		return strings.Contains(text, marker) || strings.Contains(tableXML, ">"+marker+"<")
+	}
+	if inBodySection {
+		// 正文区避免因“姓名/专业/学号”或“Author/Title”等常规业务表头误判为封面表；
+		// 仅当同时包含封面强组合（导师 + 学号 + 学院）时视为误置入正文的封面审批表。
+		hasAdvisor := containsMarker("指导教师") || containsMarker("导师")
+		hasStudentID := containsMarker("学号")
+		hasCollege := containsMarker("学院") || containsMarker("院系") || containsMarker("系别")
+		return hasAdvisor && hasStudentID && hasCollege
+	}
+	if containsMarker("题目") {
+		return true
+	}
 	matches := 0
 	for _, marker := range []string{"学院", "院系", "系别", "专业", "班级", "学号", "姓名", "作者", "指导教师", "导师", "签名", "评阅教师", "Title", "College", "Major", "Author", "Student ID"} {
-		if strings.Contains(text, marker) || strings.Contains(tableXML, ">"+marker+"<") {
+		if containsMarker(marker) {
 			matches++
 		}
 	}
@@ -473,11 +572,63 @@ func enforceMinColumnWidths(widths []int, targetWidth, minColWidth int) []int {
 	return out
 }
 
-func isUseCaseOrLongTextTable(rows []string) bool {
+func detectTableHeaderRowCount(rows []string) int {
+	if len(rows) <= 1 {
+		return 0
+	}
+	headerRows := 1
+	// 情况 A：首行发起纵向合并（vMerge restart），向后追踪续接的 continue 行（最多 4 行表头：首行 + 最多 3 行 continue）
+	if tblVMergeRestartPat.MatchString(rows[0]) {
+		limit := len(rows) - 1
+		if limit > 3 {
+			limit = 3
+		}
+		for r := 1; r <= limit; r++ {
+			if tblVMergeContinuePat.MatchString(rows[r]) {
+				headerRows = r + 1
+			} else {
+				break
+			}
+		}
+	}
+	// 情况 B：首行横向 gridSpan 分组大类表头，第 2 行列数更多且全为短列名（非纯数字/句子）
+	if headerRows == 1 && len(rows) >= 3 && strings.Contains(rows[0], "<w:gridSpan") {
+		cells0 := tblCellPattern.FindAllString(rows[0], -1)
+		cells1 := tblCellPattern.FindAllString(rows[1], -1)
+		if len(cells0) > 0 && len(cells0) < len(cells1) {
+			allShortHeaders := true
+			nonEmpty := 0
+			for _, cell := range cells1 {
+				txt := strings.TrimSpace(paragraphPlainText(cell))
+				if txt == "" {
+					continue
+				}
+				nonEmpty++
+				if len([]rune(txt)) > 12 || strings.ContainsAny(txt, "。！？；") || tblShortNumericCellPat.MatchString(txt) {
+					allShortHeaders = false
+					break
+				}
+			}
+			if allShortHeaders && nonEmpty > 0 {
+				headerRows = 2
+			}
+		}
+	}
+	if headerRows >= len(rows) {
+		return 1
+	}
+	return headerRows
+}
+
+func isUseCaseOrLongTextTable(rows []string, headerRows int) bool {
 	if len(rows) < 2 {
 		return false
 	}
-	for i := 1; i < len(rows); i++ {
+	start := headerRows
+	if start < 1 {
+		start = 1
+	}
+	for i := start; i < len(rows); i++ {
 		if strings.Contains(rows[i], "<w:vMerge") {
 			return true
 		}
@@ -489,14 +640,6 @@ func isUseCaseOrLongTextTable(rows []string) bool {
 		}
 	}
 	return false
-}
-
-func headerRowSafeToRepeat(firstRow string, secondRow string) bool {
-	// 若首行发起纵向合并（vMerge restart）且第 2 行继续合并（vMerge 无 restart），单绑第 0 行会破坏合并头
-	if strings.Contains(firstRow, `vMerge w:val="restart"`) && (strings.Contains(secondRow, `<w:vMerge/>`) || strings.Contains(secondRow, `<w:vMerge w:val="continue"`)) {
-		return false
-	}
-	return true
 }
 
 func rowExceedsSafeCantSplitHeight(rowXML string) bool {
@@ -527,19 +670,17 @@ func normalizeTableRowsAndCellsWithSpec(
 		return tableXML
 	}
 	multiRow := len(rows) > 1
-	isUseCase := isUseCaseOrLongTextTable(rows)
-	secondRow := ""
-	if len(rows) > 1 {
-		secondRow = rows[1]
-	}
-	allowRepeatFirst := multiRow && headerRowSafeToRepeat(rows[0], secondRow)
+	headerRows := detectTableHeaderRowCount(rows)
+	isUseCase := isUseCaseOrLongTextTable(rows, headerRows)
 	keepSinglePage := multiRow && len(rows) <= 15 && !isUseCase
 
 	rowIdx := -1
 	return tblRowPattern.ReplaceAllStringFunc(tableXML, func(rowXML string) string {
 		rowIdx++
-		isHeader := rowIdx == 0 && multiRow
-		repeating := rowIdx == 0 && allowRepeatFirst
+		isHeader := rowIdx < headerRows
+		isFirstHeader := headerRows > 0 && rowIdx == 0
+		isLastHeader := headerRows > 0 && rowIdx == headerRows-1
+		repeating := isHeader
 		cantSplit := !rowExceedsSafeCantSplitHeight(rowXML)
 		nextRow := ensureRowProperties(rowXML, repeating, cantSplit)
 		keepRowWithNext := keepSinglePage && rowIdx < len(rows)-1
@@ -562,7 +703,7 @@ func normalizeTableRowsAndCellsWithSpec(
 				}
 			}
 			colCursor += span
-			return normalizeSingleCellWithSpec(cellXML, cellWidth, threeLine, borderSpec, isHeader, isUseCase, keepRowWithNext, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
+			return normalizeSingleCellWithSpec(cellXML, cellWidth, threeLine, borderSpec, isHeader, headerRows, isFirstHeader, isLastHeader, isUseCase, keepRowWithNext, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
 		})
 		return nextRow
 	})
@@ -599,6 +740,9 @@ func normalizeSingleCellWithSpec(
 	threeLine bool,
 	borderSpec ooxmlpatch.TableBordersSpec,
 	isHeaderRow bool,
+	headerRows int,
+	isFirstHeader bool,
+	isLastHeader bool,
 	isUseCaseTable bool,
 	keepRowWithNext bool,
 	cellStyle paragraphStyle,
@@ -625,15 +769,32 @@ func normalizeSingleCellWithSpec(
 			// 数据行绝不写 <w:bottom w:val="nil"/>，从而使表级 <w:tblBorders><w:bottom/> 在跨页拆分页底自动画封底线！
 			body = tblCellBordersPattern.ReplaceAllString(body, "")
 			if isHeaderRow {
-				body += fmt.Sprintf(
-					`<w:tcBorders>`+
-						`<w:top w:val="single" w:sz="%d" w:space="0" w:color="000000"/>`+
-						`<w:left w:val="nil"/>`+
-						`<w:bottom w:val="single" w:sz="%d" w:space="0" w:color="000000"/>`+
-						`<w:right w:val="nil"/>`+
-						`</w:tcBorders>`,
-					borderSpec.TopSize, borderSpec.HeaderSize,
-				)
+				if headerRows <= 1 {
+					body += fmt.Sprintf(
+						`<w:tcBorders>`+
+							`<w:top w:val="single" w:sz="%d" w:space="0" w:color="000000"/>`+
+							`<w:left w:val="nil"/>`+
+							`<w:bottom w:val="single" w:sz="%d" w:space="0" w:color="000000"/>`+
+							`<w:right w:val="nil"/>`+
+							`</w:tcBorders>`,
+						borderSpec.TopSize, borderSpec.HeaderSize,
+					)
+				} else {
+					var bdr strings.Builder
+					bdr.WriteString(`<w:tcBorders>`)
+					if isFirstHeader {
+						fmt.Fprintf(&bdr, `<w:top w:val="single" w:sz="%d" w:space="0" w:color="000000"/>`, borderSpec.TopSize)
+					}
+					bdr.WriteString(`<w:left w:val="nil"/>`)
+					if isLastHeader {
+						fmt.Fprintf(&bdr, `<w:bottom w:val="single" w:sz="%d" w:space="0" w:color="000000"/>`, borderSpec.HeaderSize)
+					} else if !strings.Contains(body, "<w:vMerge") {
+						bdr.WriteString(`<w:bottom w:val="single" w:sz="4" w:space="0" w:color="000000"/>`)
+					}
+					bdr.WriteString(`<w:right w:val="nil"/>`)
+					bdr.WriteString(`</w:tcBorders>`)
+					body += bdr.String()
+				}
 			}
 		}
 		updatedTcPr := `<w:tcPr>` + body + `</w:tcPr>`
@@ -736,7 +897,8 @@ func syncTableParagraphMarkRPr(paraXML string, style paragraphStyle) string {
 	return paraXML[:loc[0]] + newPPr + paraXML[loc[1]:]
 }
 
-// bindCaptionAndFigureKeepNext 自动为紧邻表格上方的表题段补齐五号居中与 <w:keepNext/>、为紧邻图题上方的单图段补齐 <w:keepNext/>、
+// bindCaptionAndFigureKeepNext 自动为紧邻表格上方的表题段注入 <w:keepNext/>（仅应用模板显式声明的 table_caption 属性，
+// 不硬编码未声明的字体、字号、对齐或段前段后间距）、为紧邻图题上方的单图段补齐 <w:keepNext/>、
 // 并为紧随业务表之后的首个正文段补齐段前 1 行空距，确保图表与前后正文空 1 行。
 func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.Profile) (string, int) {
 	elemPattern := regexp.MustCompile(`(?s)<w:p\b[^>]*/>|<w:p(?:\s[^>]*)?>.*?</w:p>|<w:tbl(?:\s[^>]*)?>.*?</w:tbl>`)
@@ -744,40 +906,26 @@ func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.P
 	if len(locs) < 2 {
 		return documentXML, 0
 	}
+	firstBodyOffset := findFirstBodyHeadingOffset(documentXML)
 	var capStyle paragraphStyle
-	zero := 0
-	oneLine := 100
+	hasCapStyle := false
+	allowKeepNext := true
 	if profile != nil {
 		if r, ok := profile.Styles["table_caption"]; ok {
-			if st, valid := paragraphStyleFromTemplateProfile(r); valid {
+			if r.KeepNextSet && !r.KeepNext {
+				allowKeepNext = false
+			}
+			executable, _ := templateprofile.ExecutableStyle(r)
+			if st, valid := paragraphStyleFromTemplateProfile(executable); valid {
 				capStyle = st
+				hasCapStyle = true
 			}
 		}
 	}
-	if capStyle.eastAsiaFont == "" {
-		capStyle.eastAsiaFont = "宋体"
+	if allowKeepNext {
+		capStyle.keepNext = true
+		capStyle.keepNextSet = true
 	}
-	if capStyle.asciiFont == "" {
-		capStyle.asciiFont = "Times New Roman"
-		capStyle.hAnsiFont = "Times New Roman"
-	}
-	if capStyle.fontSize == "" {
-		capStyle.fontSize = "21"
-	}
-	capStyle.complexSize = capStyle.fontSize
-	if capStyle.alignment == "" {
-		capStyle.alignment = "center"
-	}
-	if !capStyle.boldSet {
-		capStyle.bold, capStyle.boldSet = false, true
-	}
-	capStyle.firstLineChars = &zero
-	capStyle.firstLineTwips = &zero
-	capStyle.beforeLines = &oneLine
-	capStyle.afterTwips = &zero
-	capStyle.afterLines = &zero
-	capStyle.keepNext = true
-	capStyle.keepNextSet = true
 
 	editsByIdx := map[int]string{}
 	markKeepNext := func(idx int) {
@@ -814,7 +962,7 @@ func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.P
 	for i := 0; i+1 < len(locs); i++ {
 		cur := documentXML[locs[i][0]:locs[i][1]]
 		nxt := documentXML[locs[i+1][0]:locs[i+1][1]]
-		if strings.HasPrefix(cur, "<w:tbl") && !isProtectedCoverOrFormulaTable(cur) && strings.HasPrefix(nxt, "<w:p") && !strings.Contains(nxt, "<w:sectPr") {
+		if strings.HasPrefix(cur, "<w:tbl") && !isProtectedCoverOrFormulaTableAt(cur, firstBodyOffset >= 0 && locs[i][0] >= firstBodyOffset) && strings.HasPrefix(nxt, "<w:p") && !strings.Contains(nxt, "<w:sectPr") {
 			nxtTxt := strings.TrimSpace(paragraphPlainText(nxt))
 			if nxtTxt != "" && !tblCaptionCheckPattern.MatchString(nxtTxt) && !strings.Contains(nxt, "w:beforeLines=") && !strings.Contains(nxt, `w:before="`) {
 				patchedAfterTbl, _ := applyLegacyParagraphSpec(nxt, ooxmlpatch.ParagraphPropertiesSpec{BeforeLines: 100, BeforeLinesSet: true})
@@ -830,7 +978,14 @@ func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.P
 		curTxt := strings.TrimSpace(paragraphPlainText(cur))
 		// 情况 A：当前段为表题（表X.X ...），紧邻下一个块为表格 <w:tbl>
 		if strings.HasPrefix(nxt, "<w:tbl") && tblCaptionCheckPattern.MatchString(curTxt) && len([]rune(curTxt)) <= 60 {
-			patched := applyParagraphStyle(cur, capStyle)
+			var patched string
+			if hasCapStyle {
+				patched = applyParagraphStyle(cur, capStyle)
+			} else if allowKeepNext {
+				patched, _ = ensureParagraphKeepNextXML(cur)
+			} else {
+				patched = cur
+			}
 			if patched != cur {
 				editsByIdx[i] = patched
 			}

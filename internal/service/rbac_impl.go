@@ -145,7 +145,8 @@ func (s *rbacService) HasPermission(userID uuid.UUID, resource, action string) (
 	normalizedAction := normalizeAction(action)
 
 	for _, perm := range permissions {
-		if perm.ResourceType != "" && strings.ToLower(perm.ResourceType) != "api" {
+		rt := strings.ToLower(strings.TrimSpace(perm.ResourceType))
+		if rt != "" && rt != "api" && rt != "menu" {
 			continue
 		}
 
@@ -408,7 +409,7 @@ func (s *rbacService) DeleteRoleForUser(userID, roleID string) (bool, error) {
 func normalizeAction(action string) string {
 	a := strings.TrimSpace(strings.ToUpper(action))
 	switch a {
-	case "READ", "LIST", "GET":
+	case "READ", "LIST", "GET", "VIEW":
 		return "GET"
 	case "CREATE", "POST":
 		return "POST"
@@ -418,7 +419,7 @@ func normalizeAction(action string) string {
 		return "DELETE"
 	case "PATCH":
 		return "PATCH"
-	case "*":
+	case "*", "MANAGE", "ALL", "ADMIN":
 		return "*"
 	default:
 		return a
@@ -470,9 +471,9 @@ func permissionMatchesAction(perm model.Permission, action string) bool {
 	}
 
 	parts := strings.Split(strings.ToLower(strings.TrimSpace(perm.Code)), ":")
-	if len(parts) >= 2 {
-		last := strings.ToUpper(parts[len(parts)-1])
-		if normalizeAction(last) == action {
+	for i := len(parts) - 1; i >= 1; i-- {
+		seg := normalizeAction(parts[i])
+		if seg == "*" || seg == action {
 			return true
 		}
 	}

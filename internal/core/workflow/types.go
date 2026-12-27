@@ -10,10 +10,12 @@ type Status string
 
 const (
 	StatusUploaded      Status = "uploaded"
+	StatusRunning       Status = "running"
 	StatusPatched       Status = "patched"
 	StatusVerifiedPass  Status = "verified_pass"
 	StatusManualReview  Status = "manual_review"
 	StatusFailed        Status = "failed"
+	StageRunning        string = "running"
 	StageVerified       string = "verified"
 	StageManualReview   string = "manual_review"
 	StagePatchAttempted string = "patch_attempted"

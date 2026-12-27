@@ -307,7 +307,7 @@ func (h *PaperHandler) uploadPaperPaymentGateAllows(c *gin.Context) bool {
 	// 读取系统「是否免费检查」等支付相关配置
 	paymentConfig, err := h.settingService.GetPaymentConfig()
 	if err != nil {
-		utils.InternalServerError(c, fmt.Sprintf("获取支付配置失败: %v", err))
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取支付配置失败", err.Error())
 		return false
 	}
 	// 配置项可能缺失或非 bool，缺省视为免费
@@ -477,6 +477,12 @@ func (h *PaperHandler) parseAndValidateUploadFile(c *gin.Context) (*multipart.Fi
 		utils.BadRequest(c, "file is required")
 		return nil, "", err
 	}
+	safeName, err := sanitizeUploadedFilename(file.Filename)
+	if err != nil {
+		utils.BadRequest(c, "invalid file name")
+		return nil, "", err
+	}
+	file.Filename = safeName
 	// 统一小写扩展名便于分支判断
 	fileExt := strings.ToLower(filepath.Ext(file.Filename))
 	if fileExt != ".docx" {
@@ -546,7 +552,7 @@ func (h *PaperHandler) performFileUpload(c *gin.Context, userID interface{}, req
 		c, // 传递context用于保存文件
 	)
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "上传论文失败", err.Error())
 		return nil, err
 	}
 
@@ -712,7 +718,7 @@ func (h *PaperHandler) GetPapers(c *gin.Context) {
 	// 获取论文列表与统计
 	papers, total, stats, err := h.paperService.GetPaperHistoryByUserID(userID.(uuid.UUID), page, pageSize, queryText)
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取论文历史失败", err.Error())
 		return
 	}
 
@@ -747,7 +753,7 @@ func (h *PaperHandler) GetPaper(c *gin.Context) {
 			utils.NotFound(c, "论文不存在")
 			return
 		}
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取论文详情失败", err.Error())
 		return
 	}
 
@@ -769,7 +775,7 @@ func (h *PaperHandler) DeletePaper(c *gin.Context) {
 
 	// 删除论文
 	if err := h.paperService.DeletePaper(userID.(uuid.UUID), paperID); err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "删除论文失败", err.Error())
 		return
 	}
 
@@ -806,7 +812,7 @@ func (h *PaperHandler) CheckFormat(c *gin.Context) {
 	// 检查论文格式
 	checkResult, err := h.paperService.CheckPaperFormat(userID.(uuid.UUID), req.PaperID, req.FormatStandardID)
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "格式检查失败", err.Error())
 		return
 	}
 
@@ -856,7 +862,7 @@ func (h *PaperHandler) FixFormat(c *gin.Context) {
 			utils.BadRequest(c, err.Error())
 			return
 		}
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "格式修复失败", err.Error())
 		return
 	}
 
@@ -982,11 +988,9 @@ func applyFormatStandardsFilters(c *gin.Context, query *gorm.DB) (*gorm.DB, bool
 		query = query.Where("is_public = ?", isPublic)
 	}
 	if keyword := strings.TrimSpace(c.Query("keyword")); keyword != "" {
-		like := "%" + keyword + "%"
-		query = query.Where(
-			"name ILIKE ? OR description ILIKE ? OR template_id ILIKE ?",
-			like, like, like,
-		)
+		if cond, args := database.BuildMultiColSearch(database.DB, []string{"name", "description", "template_id"}, keyword); cond != "" {
+			query = query.Where(cond, args...)
+		}
 	}
 	return query, true
 }
@@ -1055,7 +1059,7 @@ func (h *PaperHandler) GetPaperCheckResults(c *gin.Context) {
 	// 获取检查结果列表
 	results, err := h.paperService.GetPaperCheckResults(userID.(uuid.UUID), paperID)
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取检查结果失败", err.Error())
 		return
 	}
 
@@ -1104,7 +1108,7 @@ func (h *PaperHandler) GetPaperFile(c *gin.Context) {
 	}
 	paper, err := h.paperService.GetPaperByID(userID.(uuid.UUID), paperID)
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取论文信息失败", err.Error())
 		return
 	}
 	cleanPath := filepath.Clean(paper.FilePath)
@@ -1138,7 +1142,7 @@ func (h *PaperHandler) GetCorrectedPaperFile(c *gin.Context) {
 			utils.ErrorResponse(c, http.StatusNotFound, "修正后的文件在服务器上不存在", err.Error())
 			return
 		}
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取修正稿失败", err.Error())
 		return
 	}
 	cleanPath := filepath.Clean(filePath)
@@ -1168,7 +1172,7 @@ func (h *PaperHandler) ComparePaperFormats(c *gin.Context) {
 	// 对比论文格式
 	comparison, err := h.formatComparisonService.GenerateFormatDifferences(checkResultID)
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "生成格式对比失败", err.Error())
 		return
 	}
 
@@ -1196,7 +1200,7 @@ func (h *PaperHandler) ExportCorrectedPaper(c *gin.Context) {
 	// 导出修正后的论文
 	filePath, err := h.paperService.ExportCorrectedPaper(userID.(uuid.UUID), paperID)
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "导出修正稿失败", err.Error())
 		return
 	}
 
@@ -1238,7 +1242,7 @@ func (h *PaperHandler) ExportCheckReport(c *gin.Context) {
 		report, err = h.paperService.ExportCheckReport(userID.(uuid.UUID), checkResultID)
 	}
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "导出检查报告失败", err.Error())
 		return
 	}
 
@@ -1269,7 +1273,7 @@ func (h *PaperHandler) DownloadCheckReport(c *gin.Context) {
 		return
 	}
 	if err := h.streamCheckReportAsAttachment(c, userID.(uuid.UUID), checkResultID, format, reportType); err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "导出检查报告失败", err.Error())
 	}
 }
 
@@ -1297,7 +1301,7 @@ func (h *PaperHandler) DownloadCheckReportHTML(c *gin.Context) {
 	}
 	report, err := h.paperService.ExportCheckReportHTML(userID.(uuid.UUID), checkResultID, reportType)
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "导出HTML报告失败", err.Error())
 		return
 	}
 
@@ -1460,7 +1464,7 @@ func (h *PaperHandler) HandleCQCECFormat(c *gin.Context) {
 	// 保存上传的文件
 	filePath, err := h.saveUploadedFile(c, req.File, tempPaperID.String())
 	if err != nil {
-		utils.InternalServerError(c, "文件保存失败: "+err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "文件保存失败", err.Error())
 		return
 	}
 
@@ -1482,21 +1486,21 @@ func (h *PaperHandler) HandleCQCECFormat(c *gin.Context) {
 
 	// 保存论文记录到数据库
 	if err := database.DB.Create(paper).Error; err != nil {
-		utils.InternalServerError(c, "论文记录创建失败: "+err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "论文记录创建失败", err.Error())
 		return
 	}
 
 	// 使用paperService进行格式检查
 	checkResult, err := h.paperService.CheckPaperFormat(userID.(uuid.UUID), tempPaperID, uuid.Nil)
 	if err != nil {
-		utils.InternalServerError(c, "格式检查失败: "+err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "格式检查失败", err.Error())
 		return
 	}
 
 	// 解析检查结果中的问题列表
 	var issues []formatchecker.FormatIssue
 	if err := json.Unmarshal([]byte(checkResult.Issues), &issues); err != nil {
-		utils.InternalServerError(c, "检查结果解析失败: "+err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "检查结果解析失败", err.Error())
 		return
 	}
 

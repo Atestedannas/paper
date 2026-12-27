@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
@@ -754,6 +755,42 @@ func TestRepairRenderedPageFooterTotalUpdatesMaterializedBodyTotal(t *testing.T)
 	footerXML := readWorkflowDocxEntry(t, docxPath, "word/footer3.xml")
 	if !strings.Contains(footerXML, ">19<") || strings.Contains(footerXML, ">18<") {
 		t.Fatalf("footer should update materialized body total to 19: %s", footerXML)
+	}
+}
+
+func TestUpdateFooterSectionPagesCachePreservesDynamicFieldAndRPr(t *testing.T) {
+	tmpDir := t.TempDir()
+	docxPath := filepath.Join(tmpDir, "paper.docx")
+	rPr := `<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体" w:hAnsi="Times New Roman"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>`
+	writeWorkflowDocxPackage(t, docxPath, map[string]string{
+		"[Content_Types].xml": `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`,
+		"word/footer13.xml": `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/>` + rPr + `</w:pPr>` +
+			`<w:r>` + rPr + `<w:t xml:space="preserve">第 </w:t></w:r>` +
+			`<w:r>` + rPr + `<w:fldChar w:fldCharType="begin"/></w:r><w:r>` + rPr + `<w:instrText xml:space="preserve"> PAGE \* MERGEFORMAT </w:instrText></w:r><w:r>` + rPr + `<w:fldChar w:fldCharType="separate"/></w:r><w:r>` + rPr + `<w:t>1</w:t></w:r><w:r>` + rPr + `<w:fldChar w:fldCharType="end"/></w:r>` +
+			`<w:r>` + rPr + `<w:t xml:space="preserve"> 页 共 </w:t></w:r>` +
+			`<w:r>` + rPr + `<w:fldChar w:fldCharType="begin"/></w:r><w:r>` + rPr + `<w:instrText xml:space="preserve"> SECTIONPAGES \* MERGEFORMAT </w:instrText></w:r><w:r>` + rPr + `<w:fldChar w:fldCharType="separate"/></w:r><w:r>` + rPr + `<w:t>1</w:t></w:r><w:r>` + rPr + `<w:fldChar w:fldCharType="end"/></w:r>` +
+			`<w:r>` + rPr + `<w:t xml:space="preserve"> 页</w:t></w:r></w:p></w:ftr>`,
+	})
+
+	changed, err := updateFooterSectionPagesCache(docxPath, 18)
+	if err != nil {
+		t.Fatalf("updateFooterSectionPagesCache() error = %v", err)
+	}
+	if !changed {
+		t.Fatal("expected changed = true")
+	}
+	got := readWorkflowDocxEntry(t, docxPath, "word/footer13.xml")
+	if !strings.Contains(got, `SECTIONPAGES \* MERGEFORMAT`) {
+		t.Fatalf("dynamic SECTIONPAGES field was stripped: %s", got)
+	}
+	if !strings.Contains(got, `w:fldCharType="begin" w:dirty="true"`) {
+		t.Fatalf("expected dirty=true on SECTIONPAGES begin fldChar: %s", got)
+	}
+	if !strings.Contains(got, `<w:t>18</w:t>`) {
+		t.Fatalf("expected cached total 18 in SECTIONPAGES field: %s", got)
+	}
+	if !strings.Contains(got, `<w:sz w:val="18"/>`) {
+		t.Fatalf("expected run properties preserved: %s", got)
 	}
 }
 
@@ -1974,4 +2011,230 @@ func workflowDocumentText(documentXML string) string {
 		}
 	}
 	return builder.String()
+}
+
+func TestRunJobAsyncMarksFailedWhenPreflightFails(t *testing.T) {
+	t.Setenv("DEEPSEEK_ENABLED", "false")
+	db := openPaperWorkflowServiceTestDB(t)
+	if sqlDB, err := db.DB(); err == nil {
+		// :memory: SQLite 必须限制单连接，避免后台 goroutine 拿到全新空库
+		sqlDB.SetMaxOpenConns(1)
+	}
+	tmpDir := t.TempDir()
+	missingPaper := filepath.Join(tmpDir, "missing-paper.docx")
+
+	svc := NewPaperWorkflowServiceWithOutputRoot(db, filepath.Join(tmpDir, "outputs")).(*paperWorkflowService)
+	userID := uuid.New()
+	paperID := uuid.New()
+	tplID := uuid.New()
+	jobID := uuid.New()
+
+	if err := db.Create(&model.Paper{
+		ID:       paperID,
+		UserID:   userID,
+		Title:    "缺失原稿异步失败测试",
+		FilePath: missingPaper,
+		FileName: "missing-paper.docx",
+		FileType: "docx",
+		Status:   "pending",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.CompiledTemplate{
+		ID:             tplID,
+		SourceFilePath: filepath.Join(tmpDir, "missing-template.docx"),
+		TemplateName:   "测试模板",
+		Status:         "compiled",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.PaperWorkflowJob{
+		ID:                 jobID,
+		PaperID:            paperID,
+		UserID:             userID,
+		CompiledTemplateID: tplID,
+		Status:             string(workflow.StatusUploaded),
+		Stage:              string(workflow.StatusUploaded),
+		// 注入损坏 JSON 使 preflightWorkflowFormatCompliance 在落盘前即返回错误，
+		// 验证 RunJobAsync 后台兜底会把 running 原子收敛到 failed，而非永久卡死。
+		VerifyResultJSON: "{broken-json",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := svc.RunJobAsync(context.Background(), jobID.String(), userID)
+	if err != nil {
+		t.Fatalf("RunJobAsync() error = %v", err)
+	}
+	if view.Status != string(workflow.StatusRunning) {
+		t.Fatalf("RunJobAsync() initial status = %q, want running", view.Status)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var stored model.PaperWorkflowJob
+		if err := db.First(&stored, "id = ?", jobID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if stored.Status == string(workflow.StatusFailed) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	var finalJob model.PaperWorkflowJob
+	_ = db.First(&finalJob, "id = ?", jobID).Error
+	t.Fatalf("expected async job to transition to failed instead of staying %q (stage=%q)", finalJob.Status, finalJob.Stage)
+}
+
+func TestRunJobRejectsSecondConcurrentJobForSameUser(t *testing.T) {
+	t.Setenv("DEEPSEEK_ENABLED", "false")
+	t.Setenv("WORKFLOW_USER_MAX_CONCURRENT", "1")
+	db := openPaperWorkflowServiceTestDB(t)
+	if sqlDB, err := db.DB(); err == nil {
+		sqlDB.SetMaxOpenConns(1)
+	}
+	tmpDir := t.TempDir()
+	paperPath := filepath.Join(tmpDir, "paper.docx")
+	writeMinimalWorkflowDocx(t, paperPath, "并发限制测试正文")
+	tplPath := filepath.Join(tmpDir, "template.docx")
+	writeMinimalWorkflowDocx(t, tplPath, "模板正文")
+
+	svc := NewPaperWorkflowServiceWithOutputRoot(db, filepath.Join(tmpDir, "outputs")).(*paperWorkflowService)
+	userID := uuid.New()
+	paperID := uuid.New()
+	tplID := uuid.New()
+	runningJobID := uuid.New()
+	secondJobID := uuid.New()
+
+	if err := db.Create(&model.Paper{
+		ID:       paperID,
+		UserID:   userID,
+		Title:    "并发限制测试",
+		FilePath: paperPath,
+		FileName: "paper.docx",
+		FileType: "docx",
+		Status:   "pending",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.CompiledTemplate{
+		ID:             tplID,
+		SourceFilePath: tplPath,
+		TemplateName:   "测试模板",
+		Status:         "compiled",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.PaperWorkflowJob{
+		ID:                 runningJobID,
+		PaperID:            paperID,
+		UserID:             userID,
+		CompiledTemplateID: tplID,
+		Status:             string(workflow.StatusRunning),
+		Stage:              workflow.StageRunning,
+		VerifyResultJSON:   "{}",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.PaperWorkflowJob{
+		ID:                 secondJobID,
+		PaperID:            paperID,
+		UserID:             userID,
+		CompiledTemplateID: tplID,
+		Status:             string(workflow.StatusUploaded),
+		Stage:              string(workflow.StatusUploaded),
+		VerifyResultJSON:   "{}",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.RunJobAsync(context.Background(), secondJobID.String(), userID); !errors.Is(err, ErrUserJobAlreadyRunning) {
+		t.Fatalf("RunJobAsync() err = %v, want ErrUserJobAlreadyRunning", err)
+	}
+	if _, err := svc.RunJob(context.Background(), secondJobID.String(), userID); !errors.Is(err, ErrUserJobAlreadyRunning) {
+		t.Fatalf("RunJob() err = %v, want ErrUserJobAlreadyRunning", err)
+	}
+
+	var stored model.PaperWorkflowJob
+	if err := db.First(&stored, "id = ?", secondJobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != string(workflow.StatusUploaded) {
+		t.Fatalf("rejected job status = %q, want uploaded (must not be marked failed)", stored.Status)
+	}
+}
+
+func TestRunJobRejectsTerminalJobWithinRerunCooldown(t *testing.T) {
+	t.Setenv("DEEPSEEK_ENABLED", "false")
+	t.Setenv("WORKFLOW_JOB_RERUN_COOLDOWN_SECONDS", "60")
+	db := openPaperWorkflowServiceTestDB(t)
+	if sqlDB, err := db.DB(); err == nil {
+		sqlDB.SetMaxOpenConns(1)
+	}
+	tmpDir := t.TempDir()
+	paperPath := filepath.Join(tmpDir, "paper.docx")
+	writeMinimalWorkflowDocx(t, paperPath, "冷却期测试正文")
+	tplPath := filepath.Join(tmpDir, "template.docx")
+	writeMinimalWorkflowDocx(t, tplPath, "模板正文")
+
+	svc := NewPaperWorkflowServiceWithOutputRoot(db, filepath.Join(tmpDir, "outputs")).(*paperWorkflowService)
+	userID := uuid.New()
+	paperID := uuid.New()
+	tplID := uuid.New()
+	jobID := uuid.New()
+
+	if err := db.Create(&model.Paper{
+		ID:       paperID,
+		UserID:   userID,
+		Title:    "冷却期测试",
+		FilePath: paperPath,
+		FileName: "paper.docx",
+		FileType: "docx",
+		Status:   "verified_pass",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.CompiledTemplate{
+		ID:             tplID,
+		SourceFilePath: tplPath,
+		TemplateName:   "测试模板",
+		Status:         "compiled",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	recentJob := model.PaperWorkflowJob{
+		ID:                 jobID,
+		PaperID:            paperID,
+		UserID:             userID,
+		CompiledTemplateID: tplID,
+		Status:             string(workflow.StatusVerifiedPass),
+		Stage:              workflow.StageVerified,
+		DownloadPath:       filepath.Join(tmpDir, "outputs", jobID.String(), "final.docx"),
+		VerifyResultJSON:   "{}",
+		UpdatedAt:          time.Now().UTC(),
+	}
+	if err := db.Create(&recentJob).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.RunJobAsync(context.Background(), jobID.String(), userID); !errors.Is(err, ErrJobRerunCooldown) {
+		t.Fatalf("RunJobAsync() err = %v, want ErrJobRerunCooldown", err)
+	}
+	if _, err := svc.RunJob(context.Background(), jobID.String(), userID); !errors.Is(err, ErrJobRerunCooldown) {
+		t.Fatalf("RunJob() err = %v, want ErrJobRerunCooldown", err)
+	}
+
+	var stored model.PaperWorkflowJob
+	if err := db.First(&stored, "id = ?", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != string(workflow.StatusVerifiedPass) {
+		t.Fatalf("job status = %q, want verified_pass preserved", stored.Status)
+	}
+
+	// 超过冷却窗口后应放行
+	stored.UpdatedAt = time.Now().UTC().Add(-2 * time.Minute)
+	if err := ensureJobRerunCooldown(stored); err != nil {
+		t.Fatalf("ensureJobRerunCooldown(expired) err = %v, want nil", err)
+	}
 }

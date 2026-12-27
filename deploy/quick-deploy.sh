@@ -25,9 +25,46 @@ fi
 echo -e "${YELLOW}创建项目目录...${NC}"
 mkdir -p $PROJECT_DIR
 
-echo -e "${YELLOW}复制文件到项目目录...${NC}"
-# 在当前目录执行，将所有文件复制过去
-cp -r ./* $PROJECT_DIR/ 2>/dev/null || true
+echo -e "${YELLOW}复制文件到项目目录（排除敏感配置与调试目录）...${NC}"
+if command -v rsync >/dev/null 2>&1; then
+    rsync -a \
+        --exclude='.git' \
+        --exclude='.env' \
+        --exclude='.env.*' \
+        --exclude='backup' \
+        --exclude='uploads' \
+        --exclude='private' \
+        --exclude='logs' \
+        --exclude='output' \
+        --exclude='debug-profile-compare' \
+        --exclude='python-ocr-logs' \
+        --exclude='.workbuddy' \
+        --exclude='deploy_keys' \
+        --exclude='*.pem' \
+        --exclude='*.key' \
+        --exclude='*.log' \
+        --exclude='*.bak' \
+        ./ "$PROJECT_DIR/"
+else
+    tar \
+        --exclude='./.git' \
+        --exclude='./.env' \
+        --exclude='./.env.*' \
+        --exclude='./backup' \
+        --exclude='./uploads' \
+        --exclude='./private' \
+        --exclude='./logs' \
+        --exclude='./output' \
+        --exclude='./debug-profile-compare' \
+        --exclude='./python-ocr-logs' \
+        --exclude='./.workbuddy' \
+        --exclude='./deploy_keys' \
+        --exclude='*.pem' \
+        --exclude='*.key' \
+        --exclude='*.log' \
+        --exclude='*.bak' \
+        -cf - . | tar -xf - -C "$PROJECT_DIR"
+fi
 
 # 创建必要的目录
 mkdir -p $PROJECT_DIR/uploads
@@ -71,4 +108,4 @@ echo -e "常用命令:"
 echo -e "  查看日志: docker-compose logs -f"
 echo -e "  重启服务: docker-compose restart"
 echo -e "  停止服务: docker-compose down"
-echo -e "========================================="${NC}
+echo -e "=========================================${NC}"

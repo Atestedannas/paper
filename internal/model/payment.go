@@ -53,9 +53,10 @@ type Order struct {
 	PaymentMethod string     `gorm:"size:20;not null" json:"payment_method"`          // wechat, alipay
 	PaymentStatus string     `gorm:"size:20;default:pending;check:payment_status IN ('pending','paid','cancelled','expired','failed','refunded')" json:"payment_status"`
 	OrderStatus   string     `gorm:"size:20;default:created;check:order_status IN ('created','completed','cancelled','failed','refunded')" json:"order_status"`
-	ServiceType   string     `gorm:"size:32;index" json:"service_type,omitempty"`
-	PaperID       *uuid.UUID `gorm:"type:uuid;index" json:"paper_id,omitempty"`
-	UsedAt        *time.Time `json:"used_at,omitempty"`
+	ServiceType    string     `gorm:"size:32;index" json:"service_type,omitempty"`
+	PaperID        *uuid.UUID `gorm:"type:uuid;index" json:"paper_id,omitempty"`
+	QuotaPackageID *uuid.UUID `gorm:"type:uuid;index" json:"quota_package_id,omitempty"`
+	UsedAt         *time.Time `json:"used_at,omitempty"`
 	ExpiredAt     time.Time  `gorm:"not null;index" json:"expired_at"`
 	CreatedAt     time.Time  `gorm:"default:CURRENT_TIMESTAMP" json:"created_at"`
 	UpdatedAt     time.Time  `gorm:"default:CURRENT_TIMESTAMP" json:"updated_at"`
@@ -74,6 +75,8 @@ type PaymentRecord struct {
 	PaymentAmount float64   `gorm:"type:decimal(10,2);not null" json:"payment_amount"`
 	PaymentMethod string    `gorm:"size:20;not null" json:"payment_method"` // wechat, alipay
 	PaymentStatus string    `gorm:"size:20;not null;check:payment_status IN ('pending','success','failed','refunded')" json:"payment_status"`
+	RefundNo      string    `gorm:"size:64" json:"refund_no,omitempty"`
+	RefundStatus  string    `gorm:"size:20;default:''" json:"refund_status,omitempty"`
 	PaymentTime   time.Time `json:"payment_time"`                 // 支付时间
 	ExtraData     string    `gorm:"type:jsonb" json:"extra_data"` // 额外数据（JSON格式）
 	CreatedAt     time.Time `gorm:"default:CURRENT_TIMESTAMP" json:"created_at"`

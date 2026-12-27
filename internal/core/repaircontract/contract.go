@@ -169,8 +169,8 @@ func ValidateVisibleContentPreservedWithAuthorizedRewrites(before, after paperas
 	rewritePairs := map[string]int{}
 	allowedInserts := map[string]int{}
 	for _, r := range rewrites {
-		b := strings.TrimSpace(r.Before)
-		a := strings.TrimSpace(r.After)
+		b := strings.TrimSpace(strings.ReplaceAll(r.Before, "\u00A0", " "))
+		a := strings.TrimSpace(strings.ReplaceAll(r.After, "\u00A0", " "))
 		if r.IsInserted && a != "" && (strings.HasPrefix(a, "续表") || strings.Contains(a, "（续）") || strings.Contains(a, "(续)")) {
 			allowedInserts[a]++
 			continue
@@ -183,13 +183,22 @@ func ValidateVisibleContentPreservedWithAuthorizedRewrites(before, after paperas
 }
 
 var (
-	authHeadingPrefixStrip = regexp.MustCompile(`^(?:第\s*[0-9一二三四五六七八九十百]+\s*章|[0-9]+(?:\.[0-9]+)*|[一二三四五六七八九十]+[、.．\s])\s*`)
-	authCaptionRefNorm     = regexp.MustCompile(`([图表])\s*(\d+)\s*[-.．—–]\s*(\d+)`)
+	authHeadingPrefixStrip  = regexp.MustCompile(`^(?:第\s*[0-9一二三四五六七八九十百]+\s*章|[0-9]+(?:\.[0-9]+)*|[一二三四五六七八九十]+[、.．\s])\s*`)
+	authCaptionRefNorm      = regexp.MustCompile(`([图表])\s*(\d+)\s*[-.．—–]\s*(\d+)`)
+	authZeroWidthReplacer   = strings.NewReplacer("\u200B", "", "\u200C", "", "\u200D", "", "\uFEFF", "")
+	authPunctNormReplacer   = strings.NewReplacer("。", ".", "，", ",", "：", ":", "；", ";", "、", ";", "（", "(", "）", ")", "【", "[", "】", "]", "［", "[", "］", "]")
 )
 
 func isAcademicCorePreserved(before, after string) bool {
-	// 1. 双字居中大标题空格变化（如“摘要” <-> “摘  要”）
-	if strings.Join(strings.Fields(before), "") == strings.Join(strings.Fields(after), "") {
+	// 1. 双字居中大标题空格变化或零宽字符/不间断空格清洗（如“摘要” <-> “摘  要” / 剔除 \u200B）
+	cleanB := authZeroWidthReplacer.Replace(before)
+	cleanA := authZeroWidthReplacer.Replace(after)
+	if strings.Join(strings.Fields(cleanB), "") == strings.Join(strings.Fields(cleanA), "") {
+		return true
+	}
+	// 1b. 全半角标点与括号形式规范化（如 GB/T 7714 参考文献 （第四册） <-> (第四册)）
+	if strings.Join(strings.Fields(authPunctNormReplacer.Replace(cleanB)), "") ==
+		strings.Join(strings.Fields(authPunctNormReplacer.Replace(cleanA)), "") {
 		return true
 	}
 	// 2. 图表编号与正文图表引用分隔符规范化（如“图3-1” <-> “图3.1”、“如表 2-1 所列” <-> “如表2.1所列”）
@@ -284,7 +293,7 @@ func visibleNodeTexts(nodes []paperast.Node) []string {
 		if node.SectionID == "toc" || node.SemanticRole == "header" || node.SemanticRole == "footer" || node.SemanticRole == "instruction_textbox" {
 			continue
 		}
-		text := strings.TrimSpace(node.Text)
+		text := strings.TrimSpace(strings.ReplaceAll(node.Text, "\u00A0", " "))
 		if match := generatedTOCPagePattern.FindStringSubmatch(text); len(match) == 2 {
 			text = match[1]
 		}

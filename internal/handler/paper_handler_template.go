@@ -18,54 +18,66 @@ import (
 	"github.com/paper-format-checker/backend/internal/core/templateprofile"
 	"github.com/paper-format-checker/backend/internal/database"
 	"github.com/paper-format-checker/backend/internal/model"
+	"github.com/paper-format-checker/backend/internal/service"
 	"github.com/paper-format-checker/backend/internal/utils"
 	"github.com/paper-format-checker/backend/pkg/formatchecker"
 	"gorm.io/gorm"
 )
 
-func (h *PaperHandler) saveUploadedFile(c *gin.Context, file *multipart.FileHeader, paperID string) (string, error) {
-	// 创建上传目录
-	uploadDir := filepath.Join(h.config.File.UploadPath, paperID)
-	if err := utils.CreateDirIfNotExists(uploadDir); err != nil {
-		return "", err
+// sanitizeUploadedFilename 清洗上传文件名，阻断路径分隔符与目录穿越字符。
+func sanitizeUploadedFilename(raw string) (string, error) {
+	normalized := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	if normalized == "" || strings.ContainsRune(normalized, '\x00') {
+		return "", fmt.Errorf("invalid filename")
 	}
-
-	// 保存文件
-	filePath := filepath.Join(uploadDir, file.Filename)
-	if err := c.SaveUploadedFile(file, filePath); err != nil {
-		return "", err
+	base := strings.TrimSpace(filepath.Base(normalized))
+	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
+		return "", fmt.Errorf("invalid filename")
 	}
-	if strings.EqualFold(filepath.Ext(filePath), ".docx") {
-		if err := ooxmlpkg.Validate(filePath); err != nil {
-			_ = os.Remove(filePath)
-			return "", err
-		}
-	}
-
-	return filePath, nil
+	return base, nil
 }
 
-// applyCorrectionsAndGenerateFile 应用修正并生成修正后的文件
-func (h *PaperHandler) applyCorrectionsAndGenerateFile(originalPath string, issues []formatchecker.FormatIssue, corrections []formatchecker.Correction) (string, error) {
-	// 这里应该实现具体的修正逻辑
-	// 由于时间关系，暂时返回原始文件路径作为占位符
-	// 实际实现应该使用unioffice库来修改文档格式
-
-	// 创建修正后的文件路径
-	correctedPath := strings.Replace(originalPath, ".docx", "_corrected.docx", 1)
-
-	// 复制原始文件到修正路径（临时实现）
-	// 实际应该使用unioffice库来应用修正
-	originalContent, err := os.ReadFile(originalPath)
+func (h *PaperHandler) saveUploadedFile(c *gin.Context, file *multipart.FileHeader, paperID string) (string, error) {
+	if file == nil {
+		return "", fmt.Errorf("file is required")
+	}
+	safePaperID, err := sanitizeUploadedFilename(paperID)
+	if err != nil {
+		return "", fmt.Errorf("invalid paper id: %w", err)
+	}
+	safeName, err := sanitizeUploadedFilename(file.Filename)
 	if err != nil {
 		return "", err
 	}
 
-	if err := os.WriteFile(correctedPath, originalContent, 0644); err != nil {
+	// 创建上传目录
+	uploadDir := filepath.Join(h.config.File.UploadPath, safePaperID)
+	if err := utils.CreateDirIfNotExists(uploadDir); err != nil {
 		return "", err
 	}
 
-	return correctedPath, nil
+	absUploadDir, err := filepath.Abs(uploadDir)
+	if err != nil {
+		return "", err
+	}
+	filePath := filepath.Join(absUploadDir, uuid.New().String()+"_"+safeName)
+	absFilePath, err := filepath.Abs(filePath)
+	if err != nil || !pathWithinRoot(absFilePath, absUploadDir) {
+		return "", fmt.Errorf("unsafe upload path")
+	}
+
+	// 保存文件
+	if err := c.SaveUploadedFile(file, absFilePath); err != nil {
+		return "", err
+	}
+	if strings.EqualFold(filepath.Ext(absFilePath), ".docx") {
+		if err := ooxmlpkg.Validate(absFilePath); err != nil {
+			_ = os.Remove(absFilePath)
+			return "", err
+		}
+	}
+
+	return absFilePath, nil
 }
 
 const templateCatalogueImportContextKey = "paper.template.catalogue-import"
@@ -228,7 +240,9 @@ func (h *PaperHandler) processTemplateSample(c *gin.Context, filePath, ext, extr
 		h.processTemplateText(c, extractedText, docxPath)
 		return
 	}
+	var extractedProfile *templateprofile.Profile
 	if prof, profErr := templateprofile.Build(c.Request.Context(), docxPath, templateprofile.Options{}); profErr == nil && prof != nil {
+		extractedProfile = prof
 		annotations, _ := templateprofile.ExtractAllTemplateAnnotations(docxPath)
 		mergeTemplateProfileAndCalloutsIntoFormatRules(docxRules, prof, annotations)
 	}
@@ -319,13 +333,21 @@ func (h *PaperHandler) processTemplateSample(c *gin.Context, filePath, ext, extr
 		FormatRules:        string(formatRulesJSON),
 		Description:        description,
 	}
+	if extractedProfile != nil {
+		newTemplate.ParseConfidence = extractedProfile.Confidence
+	}
 	if err := createUploadedTemplate(c, &newTemplate); err != nil {
 		_ = os.Remove(stablePath)
 		utils.ErrorResponse(c, http.StatusInternalServerError, "创建格式模板失败", err.Error())
 		return
 	}
 
-	utils.Created(c, templateUploadResponse("格式模板已创建（格式范例模式）", newTemplate.ID, "sample", university, documentType, subject))
+	resp := templateUploadResponse("格式模板已创建（格式范例模式）", newTemplate.ID, "sample", university, documentType, subject)
+	if extractedProfile != nil {
+		resp["parse_confidence"] = extractedProfile.Confidence
+		resp["review_summary"] = service.BuildTemplateReviewSummary(newTemplate.ID, extractedProfile)
+	}
+	utils.Created(c, resp)
 }
 
 // mergeTemplateProfileAndCalloutsIntoFormatRules 将新版标注气泡与范例聚类提取的权威格式规范同步并入上传展示 JSON，

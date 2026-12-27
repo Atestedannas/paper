@@ -30,11 +30,12 @@ type RuleConflict struct {
 var requirementHeadingPattern = regexp.MustCompile(`^(?:[一二三四五六七八九十]+[、.．]|[0-9]+[、.．])?正文(?:内容|格式|要求)?$`)
 var instructionHeadingPattern = regexp.MustCompile(`^(?:[一二三四五六七八九十0-9]+[、.．])?(?:(?:正文|论文|毕业论文|毕业设计|本科).*(?:格式要求|排版说明|格式说明)|格式要求|排版说明|格式说明)(?:[（(].*[）)])?$`)
 var instructionSubheadingPattern = regexp.MustCompile(`^[一二三四五六七八九十]+、`)
-var bodyFontInstruction = regexp.MustCompile(`(?:字体(?:为|用|采用|是)?|正文(?:采用|使用|为|用)?)(仿宋_GB2312|楷体_GB2312|宋体|仿宋|楷体|黑体|Times\s*New\s*Roman|Arial|Calibri)`)
-var bodySizeInstruction = regexp.MustCompile(`(?:字号(?:为|用|是)?|仿宋_GB2312|楷体_GB2312|宋体|仿宋|楷体|黑体)[、，, ]?(小[一二三四五]|[一二三四五])号`)
-var bodyLineInstruction = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)倍行距`)
+var bodyFontInstruction = regexp.MustCompile(`(?:中文)?(?:字体(?:为|用|采用|是)?|正文(?:采用|使用|为|用)?)(仿宋_GB2312|楷体_GB2312|宋体|仿宋|楷体|黑体)`)
+var bodyLatinFontInstruction = regexp.MustCompile(`(?:(?:西文|英文|外文|数字|字母|外文与数字|数字与外文|数字及外文|外文及数字|英文与数字|数字与英文|英文字体|正文(?:字体)?|字体)[^。；;\n]{0,12}?(?:一律)?(?:为|用|采用|使用|是)?\s*(Times\s*New\s*Roman|Arial|Calibri|Cambria))`)
+var bodySizeInstruction = regexp.MustCompile(`(?:字号(?:为|用|是)?|仿宋_GB2312|楷体_GB2312|宋体|仿宋|楷体|黑体)[、，, ]?(小[一二三四五1-5]|[一二三四五1-5])号`)
+var bodyLineInstruction = regexp.MustCompile(`(?:多倍行(?:间)?距\s*([0-9]+(?:\.[0-9]+)?)|([0-9]+(?:\.[0-9]+)?)\s*倍行(?:间)?距)`)
 var bodyPointLineInstruction = regexp.MustCompile(`(固定值|最小值)\s*([0-9]+(?:\.[0-9]+)?)\s*磅`)
-var bodyIndentCharsInstruction = regexp.MustCompile(`首行缩进\s*([0-9]+(?:\.[0-9]+)?|两|二)\s*(?:个字符|字符|个字)`)
+var bodyIndentCharsInstruction = regexp.MustCompile(`首行缩进\s*([0-9]+(?:\.[0-9]+)?|两|二)\s*(?:个字符|字符|个汉字|汉字|个字|字|格)|段首空\s*(两|二|2)\s*(?:格|字|个字|字符)`)
 var bodyAlignmentInstruction = regexp.MustCompile(`两端对齐|左右对齐|居中(?:对齐)?|左对齐|右对齐`)
 
 // Compile only unambiguous positive wording. Unknown or contradictory clauses
@@ -44,32 +45,51 @@ func explicitBodyProperties(text string) map[string]string {
 	if strings.Contains(text, "不") || strings.Contains(text, "禁止") || strings.Contains(text, "不得") {
 		return result
 	}
-	if matches := bodyFontInstruction.FindAllStringSubmatch(text, -1); len(matches) == 1 {
-		font := matches[0][1]
-		switch strings.ReplaceAll(font, " ", "") {
-		case "TimesNewRoman":
-			result["FontASCII"], result["FontHAnsi"] = "Times New Roman", "Times New Roman"
-		case "Arial", "Calibri":
-			result["FontASCII"], result["FontHAnsi"] = font, font
-		default:
+	eaSet := map[string]bool{}
+	for _, m := range bodyFontInstruction.FindAllStringSubmatch(text, -1) {
+		eaSet[m[1]] = true
+	}
+	if len(eaSet) == 1 {
+		for font := range eaSet {
 			result["FontEastAsia"] = font
 		}
 	}
+	latinSet := map[string]bool{}
+	for _, m := range bodyLatinFontInstruction.FindAllStringSubmatch(text, -1) {
+		font := m[1]
+		if strings.EqualFold(strings.ReplaceAll(font, " ", ""), "TimesNewRoman") {
+			font = "Times New Roman"
+		}
+		latinSet[font] = true
+	}
+	if len(latinSet) == 1 {
+		for font := range latinSet {
+			result["FontASCII"], result["FontHAnsi"], result["FontCS"] = font, font, font
+		}
+	}
 	if matches := bodySizeInstruction.FindAllStringSubmatch(text, -1); len(matches) == 1 {
-		result["FontSizeHalfPt"] = map[string]string{"小四": "24", "四": "28", "五": "21", "小五": "18", "三": "32", "小三": "30", "二": "44", "小二": "36", "一": "52", "小一": "48"}[matches[0][1]]
+		result["FontSizeHalfPt"] = normativeHalfPoints[matches[0][1]]
 	}
 	if matches := bodyAlignmentInstruction.FindAllString(text, -1); len(matches) == 1 {
 		result["Alignment"] = map[string]string{"两端对齐": "both", "左右对齐": "both", "居中": "center", "居中对齐": "center", "左对齐": "left", "右对齐": "right"}[matches[0]]
 	}
 	if matches := bodyIndentCharsInstruction.FindAllStringSubmatch(text, -1); len(matches) == 1 {
-		n := strings.NewReplacer("两", "2", "二", "2").Replace(matches[0][1])
+		raw := matches[0][1]
+		if raw == "" {
+			raw = matches[0][2]
+		}
+		n := strings.NewReplacer("两", "2", "二", "2").Replace(raw)
 		if chars, err := strconv.ParseFloat(n, 64); err == nil && chars >= 0 && chars <= 10 {
 			result["FirstLineChars"] = strconv.Itoa(int(chars*100 + 0.5))
 		}
 	}
 	multiple, points := bodyLineInstruction.FindAllStringSubmatch(text, -1), bodyPointLineInstruction.FindAllStringSubmatch(text, -1)
 	if len(multiple) == 1 && len(points) == 0 {
-		if value, err := strconv.ParseFloat(multiple[0][1], 64); err == nil && value > 0 && value <= 5 {
+		rawMultiple := multiple[0][1]
+		if rawMultiple == "" {
+			rawMultiple = multiple[0][2]
+		}
+		if value, err := strconv.ParseFloat(rawMultiple, 64); err == nil && value > 0 && value <= 5 {
 			result["Line"], result["LineRule"] = strconv.Itoa(int(value*240+0.5)), "auto"
 		}
 	}
@@ -276,9 +296,12 @@ func applyBodyRequirements(profile *Profile, requirements []string) {
 		body.PropertyEvidence = map[string]PropertyEvidence{}
 	}
 	for _, evidence := range requirements {
+		normalizedEvidence := normalizeLabel(evidence)
+		sentences := strings.Split(normalizedEvidence, "。")
 		// A mention of bold in another sentence (headings, figures, etc.) must
-		// not become a body instruction. The first sentence defines the body.
-		text := strings.SplitN(normalizeLabel(evidence), "。", 2)[0]
+		// not become a body instruction. The first sentence defines the body;
+		// subsequent sentences may still contribute unambiguous Latin/digit fonts.
+		text := sentences[0]
 		// A compound instruction about other objects is ambiguous; it cannot
 		// authorize a body-wide change merely because it contains 加粗.
 		if strings.Contains(text, "标题") || strings.Contains(text, "图题") || strings.Contains(text, "表头") {
@@ -349,6 +372,40 @@ func applyBodyRequirements(profile *Profile, requirements []string) {
 			} else if body.BoldEvidence != "requirement_sample_conflict" {
 				body.Bold, body.BoldSet, body.BoldEvidence = value, true, "explicit_body_requirement: "+evidence
 				body.PropertyEvidence["Bold"] = PropertyEvidence{State: "resolved", Value: strconv.FormatBool(value), Source: "explicit_requirement: " + evidence}
+			}
+		}
+		// 后续句子若显式规定正文数字/外文/西文字体（且未指向标题/图表/脚注等其它对象），优先采信并覆写范例采样值。
+		for _, extraSentence := range sentences[1:] {
+			extraSentence = strings.TrimSpace(extraSentence)
+			if extraSentence == "" || uncertainRequirementText(extraSentence) {
+				continue
+			}
+			if strings.Contains(extraSentence, "标题") || strings.Contains(extraSentence, "图题") || strings.Contains(extraSentence, "表头") ||
+				strings.Contains(extraSentence, "表内") || strings.Contains(extraSentence, "表格") || strings.Contains(extraSentence, "脚注") ||
+				strings.Contains(extraSentence, "尾注") || strings.Contains(extraSentence, "注释") || strings.Contains(extraSentence, "参考文献") ||
+				strings.Contains(extraSentence, "页眉") || strings.Contains(extraSentence, "页脚") || strings.Contains(extraSentence, "封面") {
+				continue
+			}
+			for _, clause := range strings.FieldsFunc(extraSentence, func(r rune) bool { return strings.ContainsRune("，,；;、", r) }) {
+				if uncertainRequirementText(clause) {
+					continue
+				}
+				props := explicitBodyProperties(clause)
+				for _, name := range []string{"FontASCII", "FontHAnsi", "FontCS"} {
+					want := props[name]
+					if want == "" {
+						continue
+					}
+					ev := body.PropertyEvidence[name]
+					if isUserOrExplicitEvidence(ev) {
+						continue
+					}
+					field := reflect.ValueOf(&body).Elem().FieldByName(name)
+					// 显式正文西文字体规范优先于范例占位符采样值，直接覆写而不触发阻断型 Conflict。
+					field.SetString(want)
+					body.PropertyEvidence[name] = PropertyEvidence{State: "resolved", Value: want, Source: "explicit_requirement: " + evidence}
+					clearSupersededFontThemeEvidence(&body, name)
+				}
 			}
 		}
 	}

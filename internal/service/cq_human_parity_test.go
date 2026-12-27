@@ -17,6 +17,9 @@ import (
 )
 
 func TestCQHumanParityLayer1_UserDocxAllNodes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skip slow real-document diagnostic test in -short mode")
+	}
 	repoRoot := filepath.Join("..", "..")
 	userDocx := filepath.Join(repoRoot, "uploads", "user.docx")
 	cqTpl := filepath.Join(repoRoot, "uploads", "cq", "template.docx")
@@ -137,6 +140,9 @@ func TestCQHumanParityLayer1_UserDocxAllNodes(t *testing.T) {
 }
 
 func TestCQHumanParityLayer2_OutputMatchesLuThesisAndTemplate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skip slow real-document diagnostic test in -short mode")
+	}
 	repoRoot := filepath.Join("..", "..")
 	userDocx := filepath.Join(repoRoot, "uploads", "user.docx")
 	cqTpl := filepath.Join(repoRoot, "uploads", "cq", "template.docx")

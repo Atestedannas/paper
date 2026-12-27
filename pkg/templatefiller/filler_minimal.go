@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -210,20 +211,31 @@ func leadingCoverParagraphs(paragraphs []ClassificationParagraph) []Classificati
 }
 
 func parseCoverLineIntoFields(fields *CoverFields, text string) {
-	text = normalizeCoverLine(text)
-	switch {
-	case strings.Contains(text, "学院"):
-		fields.College = preferMeaningfulCoverValue(fields.College, strings.TrimSpace(strings.TrimPrefix(text, "学院")))
-	case strings.Contains(text, "专业"):
-		fields.Major = preferMeaningfulCoverValue(fields.Major, strings.TrimSpace(strings.TrimPrefix(text, "专业")))
-	case strings.Contains(text, "班级"):
-		fields.Grade = preferMeaningfulCoverValue(fields.Grade, strings.TrimSpace(strings.TrimPrefix(text, "班级")))
-	case strings.Contains(text, "学号"):
-		fields.StudentID = preferMeaningfulCoverValue(fields.StudentID, strings.TrimSpace(strings.TrimPrefix(text, "学号")))
-	case strings.Contains(text, "姓名"):
-		fields.Name = preferMeaningfulCoverValue(fields.Name, strings.TrimSpace(strings.TrimPrefix(text, "姓名")))
-	case strings.Contains(text, "指导教师"):
-		fields.Advisor = preferMeaningfulCoverValue(fields.Advisor, strings.TrimSpace(strings.TrimPrefix(text, "指导教师")))
+	raw := strings.TrimSpace(text)
+	if raw == "" {
+		return
+	}
+	normalized := normalizeCoverLine(raw)
+
+	pairs := []struct {
+		re    *regexp.Regexp
+		field *string
+	}{
+		{regexp.MustCompile(`^(?:题目|论文题目|设计题目)[:：]?\s*(.+)$`), &fields.Title},
+		{regexp.MustCompile(`^(?:副标题|副题|题目补充)[:：]?\s*(.+)$`), &fields.Subtitle},
+		{regexp.MustCompile(`^(?:学院|院系|所在学院)[:：]?\s*(.+)$`), &fields.College},
+		{regexp.MustCompile(`^(?:专业|所在专业)[:：]?\s*(.+)$`), &fields.Major},
+		{regexp.MustCompile(`^(?:班级|年级班级)[:：]?\s*(.+)$`), &fields.Grade},
+		{regexp.MustCompile(`^(?:学号)[:：]?\s*([A-Za-z0-9\-]+)$`), &fields.StudentID},
+		{regexp.MustCompile(`^(?:姓名|学生姓名)[:：]?\s*([^\s]{2,8})$`), &fields.Name},
+		{regexp.MustCompile(`^(?:指导教师|导师|指导老师)[:：]?\s*([^\s]{2,20})$`), &fields.Advisor},
+		{regexp.MustCompile(`((?:20\d{2})\s*年\s*\d{1,2}\s*月)`), &fields.Date},
+	}
+	for _, pair := range pairs {
+		m := pair.re.FindStringSubmatch(normalized)
+		if len(m) > 1 {
+			*pair.field = preferMeaningfulCoverValue(*pair.field, strings.TrimSpace(m[1]))
+		}
 	}
 }
 
@@ -261,7 +273,24 @@ func normalizeCoverLine(s string) string {
 
 func looksLikePaperTitle(text string) bool {
 	text = normalizeCoverLine(text)
-	return len([]rune(text)) >= 6 && len([]rune(text)) <= 40 && !strings.Contains(text, "摘要")
+	if !isMeaningfulCoverValue(text) {
+		return false
+	}
+	if strings.Contains(text, "本科毕业论文") || strings.Contains(text, "本科毕业设计") {
+		return false
+	}
+	if strings.Contains(text, "重庆人文科技学院") {
+		return false
+	}
+	if strings.Contains(text, "摘要") || strings.Contains(text, "目录") || strings.Contains(text, "参考文献") {
+		return false
+	}
+	if strings.Contains(text, "题目") || strings.Contains(text, "学院") || strings.Contains(text, "专业") ||
+		strings.Contains(text, "班级") || strings.Contains(text, "学号") || strings.Contains(text, "姓名") {
+		return false
+	}
+	runes := []rune(text)
+	return len(runes) >= 6 && len(runes) <= 40
 }
 
 func looksLikeSubtitle(text string) bool {
@@ -318,9 +347,19 @@ func tocSectionHasMeaningfulContent(existing *SectionContent) bool {
 		return false
 	}
 	for _, p := range existing.Paragraphs {
-		if strings.TrimSpace(p.Text) != "" {
-			return true
+		text := strings.TrimSpace(p.Text)
+		if text == "" {
+			continue
 		}
+		flat := strings.ReplaceAll(text, " ", "")
+		flat = strings.ReplaceAll(flat, "\u3000", "")
+		if flat == "" {
+			continue
+		}
+		if strings.Contains(flat, "目录将在打开文档后自动更新") {
+			continue
+		}
+		return true
 	}
 	return false
 }

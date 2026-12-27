@@ -117,3 +117,30 @@ func TestBuildTOCEntryStyleXMLPreservesLevel3IndentWithoutTOC3(t *testing.T) {
 		t.Fatalf("buildTOCEntryStyleXML(level=3 fallback to toc_1) = %s, want default w:leftChars=\"400\"", pPrFallback)
 	}
 }
+
+func TestRebuildManualTOCSkipsTempBookmarksAndAvoidsDoubleAmpersandEscape(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>` +
+		`<w:p w14:paraId="00000001"><w:r><w:t>目录</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000002"><w:r><w:t>1 R&amp;D 系统架构……1</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000003"><w:bookmarkStart w:id="9" w:name="_GoBack"/><w:r><w:t>1 R&amp;D 系统架构</w:t></w:r><w:bookmarkEnd w:id="9"/></w:p>` +
+		`</w:body></w:document>`
+	roles := []roleclassify.Assignment{
+		{NodeID: "p:00000001", Role: "toc_title", Index: 0, Trusted: true},
+		{NodeID: "p:00000002", Role: "toc_entry", Index: 1, Trusted: true},
+		{NodeID: "p:00000003", Role: "heading_1", Index: 2, Trusted: true},
+	}
+
+	rebuilt, count, _, changed := RebuildManualTOCToNativeFieldInXML(docXML, &templateprofile.Profile{}, roles)
+	if !changed || count != 1 {
+		t.Fatalf("changed=%v count=%d, want true/1", changed, count)
+	}
+	if strings.Contains(rebuilt, `w:anchor="_GoBack"`) || strings.Contains(rebuilt, `PAGEREF _GoBack`) {
+		t.Fatalf("TOC must not bind volatile _GoBack bookmark: %s", rebuilt)
+	}
+	if !strings.Contains(rebuilt, `w:anchor="_TocAuto0001"`) {
+		t.Fatalf("expected stable _TocAuto0001 anchor: %s", rebuilt)
+	}
+	if strings.Contains(rebuilt, `&amp;amp;`) || !strings.Contains(rebuilt, `<w:t>1 R&amp;D 系统架构</w:t>`) {
+		t.Fatalf("expected single XML-escaped ampersand in TOC entry: %s", rebuilt)
+	}
+}

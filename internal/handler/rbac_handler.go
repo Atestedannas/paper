@@ -10,6 +10,7 @@ import (
 	"github.com/paper-format-checker/backend/internal/model"
 	"github.com/paper-format-checker/backend/internal/service"
 	"github.com/paper-format-checker/backend/internal/utils"
+	"gorm.io/gorm/clause"
 )
 
 // RBACHandler RBAC权限管理处理器
@@ -82,9 +83,15 @@ func (h *RBACHandler) UpdateUser(c *gin.Context) {
 		return
 	}
 
-	// 移除不允许更新的字段
+	// 移除不允许更新的字段（包含敏感与并发计数字段）
 	delete(req, "id")
 	delete(req, "password_hash")
+	delete(req, "token_version")
+	delete(req, "free_checks")
+	delete(req, "wechat_open_id")
+	delete(req, "alipay_open_id")
+	delete(req, "wechat_openid")
+	delete(req, "alipay_user_id")
 	delete(req, "created_at")
 	delete(req, "updated_at")
 
@@ -411,18 +418,12 @@ func (h *RBACHandler) AssignPermissionToUser(c *gin.Context) {
 		return
 	}
 
-	var userPermission model.UserPermission
-	if err := database.DB.Where("user_id = ? AND permission_id = ?", userID, permissionID).First(&userPermission).Error; err == nil {
-		utils.SuccessResponse(c, "权限已存在", nil)
-		return
-	}
-
-	userPermission = model.UserPermission{
+	userPermission := model.UserPermission{
 		UserID:       userID,
 		PermissionID: permissionID,
 	}
 
-	if err := database.DB.Create(&userPermission).Error; err != nil {
+	if err := database.DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&userPermission).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "分配权限失败", err.Error())
 		return
 	}

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -28,7 +29,47 @@ import (
 )
 
 const paperWorkflowDownloadNotReadyMessage = "job not ready for download"
+const paperWorkflowNotConfirmedMessage = "请先预览并确认修改内容无误后再下载修正稿"
 const defaultPaperWorkflowDownloadRoot = "uploads/workflow_outputs"
+const (
+	defaultWorkflowMaxUploadBytes  int64 = 50 * 1024 * 1024 // 50MB
+	workflowMultipartOverheadBytes int64 = 2 * 1024 * 1024  // 2MB 表单字段及 multipart 边界预留
+	maxWorkflowBatchBodyBytes      int64 = 500 * 1024 * 1024
+)
+
+func workflowMaxUploadBytes() int64 {
+	raw := strings.TrimSpace(os.Getenv("MAX_WORKFLOW_UPLOAD_BYTES"))
+	if raw == "" {
+		return defaultWorkflowMaxUploadBytes
+	}
+	val, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || val <= 0 {
+		return defaultWorkflowMaxUploadBytes
+	}
+	return val
+}
+
+func enforceWorkflowUploadBodyLimit(c *gin.Context, maxPayloadBytes int64) {
+	if c == nil || c.Request == nil || c.Request.Body == nil || maxPayloadBytes <= 0 {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxPayloadBytes)
+}
+
+func isRequestBodyTooLarge(err error) bool {
+	if err == nil {
+		return false
+	}
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
+}
+
+func formatUploadLimitMessage(prefix string, maxBytes int64) string {
+	if maxBytes >= 1024*1024 && maxBytes%(1024*1024) == 0 {
+		return fmt.Sprintf("%s，单文件不能超过 %dMB", prefix, maxBytes/(1024*1024))
+	}
+	return fmt.Sprintf("%s，单文件不能超过 %d 字节", prefix, maxBytes)
+}
 
 type PaperWorkflowHandler struct {
 	svc          service.PaperWorkflowService
@@ -99,12 +140,31 @@ func (h *PaperWorkflowHandler) CompileTemplate(c *gin.Context) {
 		return
 	}
 
+	maxBytes := workflowMaxUploadBytes()
+	enforceWorkflowUploadBodyLimit(c, maxBytes+workflowMultipartOverheadBytes)
+
 	file, err := c.FormFile("template")
 	if err != nil {
+		if isRequestBodyTooLarge(err) {
+			utils.ErrorResponse(c, http.StatusRequestEntityTooLarge, formatUploadLimitMessage("上传模板文件过大", maxBytes), "")
+			return
+		}
 		file, err = c.FormFile("file")
 	}
 	if err != nil {
+		if isRequestBodyTooLarge(err) {
+			utils.ErrorResponse(c, http.StatusRequestEntityTooLarge, formatUploadLimitMessage("上传模板文件过大", maxBytes), "")
+			return
+		}
 		utils.ErrorResponse(c, http.StatusBadRequest, "请选择要上传的模板文件", err.Error())
+		return
+	}
+	if file.Size <= 0 {
+		utils.ErrorResponse(c, http.StatusBadRequest, "上传的模板文件为空，请重新选择", "")
+		return
+	}
+	if file.Size > maxBytes {
+		utils.ErrorResponse(c, http.StatusRequestEntityTooLarge, formatUploadLimitMessage("上传模板文件过大", maxBytes), "")
 		return
 	}
 	if !strings.EqualFold(filepath.Ext(file.Filename), ".docx") {
@@ -159,15 +219,34 @@ func (h *PaperWorkflowHandler) CreatePaperJob(c *gin.Context) {
 		return
 	}
 
+	maxBytes := workflowMaxUploadBytes()
+	enforceWorkflowUploadBodyLimit(c, maxBytes+workflowMultipartOverheadBytes)
+
 	// 方案 A：创建任务不收费。
 	// 用户可以先跑、先看对比、满意了再付——收费统一在下载环节（AccessGuard）。
 	// 卡密/订单不再在此时核销，避免「付了钱却没生成出可用文件」的坏体验。
 	file, err := c.FormFile("paper")
 	if err != nil {
+		if isRequestBodyTooLarge(err) {
+			utils.ErrorResponse(c, http.StatusRequestEntityTooLarge, formatUploadLimitMessage("上传论文文件过大", maxBytes), "")
+			return
+		}
 		file, err = c.FormFile("file")
 	}
 	if err != nil {
+		if isRequestBodyTooLarge(err) {
+			utils.ErrorResponse(c, http.StatusRequestEntityTooLarge, formatUploadLimitMessage("上传论文文件过大", maxBytes), "")
+			return
+		}
 		utils.ErrorResponse(c, http.StatusBadRequest, "请选择要上传的论文文件", err.Error())
+		return
+	}
+	if file.Size <= 0 {
+		utils.ErrorResponse(c, http.StatusBadRequest, "上传的论文文件为空，请重新选择", "")
+		return
+	}
+	if file.Size > maxBytes {
+		utils.ErrorResponse(c, http.StatusRequestEntityTooLarge, formatUploadLimitMessage("上传论文文件过大", maxBytes), "")
 		return
 	}
 	if !strings.EqualFold(filepath.Ext(file.Filename), ".docx") {
@@ -328,6 +407,28 @@ func (h *PaperWorkflowHandler) consumePaperJobAccess(c *gin.Context, userID, pap
 	return nil
 }
 
+type workflowJobMetaLoader interface {
+	GetJobMetaForUser(id string, userID uuid.UUID) (*service.WorkflowJobView, error)
+}
+
+type workflowAsyncRunner interface {
+	RunJobAsync(ctx context.Context, id string, userID uuid.UUID) (*service.WorkflowJobView, error)
+}
+
+func (h *PaperWorkflowHandler) loadJobMetaForUser(jobID string, userID uuid.UUID) (*service.WorkflowJobView, error) {
+	if loader, ok := h.svc.(workflowJobMetaLoader); ok {
+		return loader.GetJobMetaForUser(jobID, userID)
+	}
+	return h.svc.GetJobForUser(jobID, userID)
+}
+
+func shouldRunWorkflowAsync(c *gin.Context) bool {
+	if q := strings.ToLower(strings.TrimSpace(c.Query("async"))); q != "" {
+		return q == "true" || q == "1"
+	}
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("WORKFLOW_RUN_ASYNC")), "true")
+}
+
 func (h *PaperWorkflowHandler) RunJob(c *gin.Context) {
 	log.Printf("[WORKFLOW_FLOW] run request job=%s python_url=%q", c.Param("job_id"), service.PythonVisualServiceURL())
 	if h == nil || h.svc == nil {
@@ -339,6 +440,23 @@ func (h *PaperWorkflowHandler) RunJob(c *gin.Context) {
 	if !ok {
 		utils.ErrorResponse(c, http.StatusUnauthorized, "user not authenticated", "")
 		return
+	}
+
+	if shouldRunWorkflowAsync(c) {
+		if asyncSvc, ok := h.svc.(workflowAsyncRunner); ok {
+			job, err := asyncSvc.RunJobAsync(c.Request.Context(), c.Param("job_id"), userID)
+			if err != nil {
+				log.Printf("[WORKFLOW_FLOW] async run failed job=%s err=%v", c.Param("job_id"), err)
+				h.respondWorkflowError(c, err)
+				return
+			}
+			c.JSON(http.StatusAccepted, gin.H{
+				"code": http.StatusAccepted,
+				"msg":  "job run accepted",
+				"data": h.jobResponse(job),
+			})
+			return
+		}
 	}
 
 	job, err := h.svc.RunJob(c.Request.Context(), c.Param("job_id"), userID)
@@ -521,7 +639,7 @@ func (h *PaperWorkflowHandler) DownloadJob(c *gin.Context) {
 		return
 	}
 
-	job, err := h.svc.GetJobForUser(c.Param("job_id"), userID)
+	job, err := h.loadJobMetaForUser(c.Param("job_id"), userID)
 	if err != nil {
 		h.respondJobLookupError(c, err)
 		return
@@ -534,6 +652,27 @@ func (h *PaperWorkflowHandler) DownloadJob(c *gin.Context) {
 		log.Printf("[WORKFLOW_DOWNLOAD] not ready job=%s %s", c.Param("job_id"), detail)
 		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, detail)
 		return
+	}
+	if !jobConfirmedForDownload(job) {
+		autoConfirmed := false
+		if database.DB != nil {
+			if st, stErr := h.accessGuard().GetDownloadStatus(c.Request.Context(), job.ID, userID); stErr == nil && st.Unlocked {
+				if confirmedJob, confirmErr := h.svc.ConfirmJob(c.Param("job_id"), userID, true); confirmErr == nil {
+					if confirmedJob != nil {
+						job = confirmedJob
+					}
+					autoConfirmed = true
+					log.Printf("[WORKFLOW_DOWNLOAD] auto-confirmed already-unlocked job=%s user=%s", c.Param("job_id"), userID)
+				} else {
+					log.Printf("[WORKFLOW_DOWNLOAD] auto-confirm failed for unlocked job=%s err=%v", c.Param("job_id"), confirmErr)
+				}
+			}
+		}
+		if !autoConfirmed {
+			log.Printf("[WORKFLOW_DOWNLOAD] rejected unconfirmed job=%s status=%s stage=%s", c.Param("job_id"), job.Status, job.Stage)
+			utils.ErrorResponse(c, http.StatusConflict, paperWorkflowNotConfirmedMessage, "job_not_confirmed")
+			return
+		}
 	}
 
 	safePath, ok := h.safeDownloadPath(job.DownloadPath)
@@ -631,7 +770,7 @@ func (h *PaperWorkflowHandler) GetDownloadStatus(c *gin.Context) {
 		return
 	}
 
-	job, err := h.svc.GetJobForUser(c.Param("job_id"), userID)
+	job, err := h.loadJobMetaForUser(c.Param("job_id"), userID)
 	if err != nil {
 		h.respondJobLookupError(c, err)
 		return
@@ -658,12 +797,15 @@ func (h *PaperWorkflowHandler) GetDownloadStatus(c *gin.Context) {
 	if database.DB == nil {
 		utils.SuccessResponse(c, "获取成功", gin.H{
 			"unlocked":             true,
+			"confirmed":            job.Confirmed,
 			"file_expired":         !fileExists,
 			"is_free_service":      true,
-			"is_privileged":        false,
-			"free_quota_remaining": 0,
-			"price":                0,
-			"channels":             channels,
+			"is_privileged":         false,
+			"free_quota_remaining":  0,
+			"paper_quota_remaining": 0,
+			"price":                 0,
+			"has_unused_paid_order": false,
+			"channels":              channels,
 			"email_enabled":        emailEnabled,
 			"default_email":        userEmail,
 		})
@@ -678,15 +820,18 @@ func (h *PaperWorkflowHandler) GetDownloadStatus(c *gin.Context) {
 
 	utils.SuccessResponse(c, "获取成功", gin.H{
 		"unlocked":             status.Unlocked,
+		"confirmed":            job.Confirmed,
 		"source":               status.Source,
 		"expires_at":           status.ExpiresAt,
 		"remaining_seconds":    status.RemainingSeconds,
 		"file_expired":         !fileExists,
 		"is_free_service":      status.IsFreeService,
-		"is_privileged":        status.IsPrivileged,
-		"free_quota_remaining": status.FreeQuotaRemaining,
-		"price":                status.Price,
-		"channels":             channels,
+		"is_privileged":         status.IsPrivileged,
+		"free_quota_remaining":  status.FreeQuotaRemaining,
+		"paper_quota_remaining": status.PaperQuotaRemaining,
+		"price":                 status.Price,
+		"has_unused_paid_order": status.HasUnusedPaidOrder,
+		"channels":              channels,
 		"email_enabled":        emailEnabled,
 		"default_email":        userEmail,
 	})
@@ -717,7 +862,7 @@ func (h *PaperWorkflowHandler) UnlockDownload(c *gin.Context) {
 		return
 	}
 
-	job, err := h.svc.GetJobForUser(c.Param("job_id"), userID)
+	job, err := h.loadJobMetaForUser(c.Param("job_id"), userID)
 	if err != nil {
 		h.respondJobLookupError(c, err)
 		return
@@ -730,6 +875,17 @@ func (h *PaperWorkflowHandler) UnlockDownload(c *gin.Context) {
 	if !fileOK {
 		utils.ErrorResponse(c, http.StatusGone, "该修正稿文件已超过保存期限并被系统清理，请重新上传论文生成", "")
 		return
+	}
+	if !jobConfirmedForDownload(job) {
+		confirmedJob, confirmErr := h.svc.ConfirmJob(c.Param("job_id"), userID, true)
+		if confirmErr != nil {
+			h.respondJobLookupError(c, confirmErr)
+			return
+		}
+		if confirmedJob != nil {
+			job = confirmedJob
+		}
+		log.Printf("[WORKFLOW_UNLOCK] auto-confirmed deliverable job=%s user=%s", c.Param("job_id"), userID)
 	}
 
 	var recipientEmail string
@@ -758,6 +914,8 @@ func (h *PaperWorkflowHandler) UnlockDownload(c *gin.Context) {
 	switch mode {
 	case "free_quota", "direct":
 		access, err = h.accessGuard().UnlockWithFreeQuota(c.Request.Context(), job.ID, userID)
+	case "quota_balance":
+		access, err = h.accessGuard().UnlockWithQuotaBalance(c.Request.Context(), job.ID, userID)
 	case "promo_code":
 		access, err = h.accessGuard().UnlockWithPromoCode(c.Request.Context(), job.ID, userID, req.PromoCode)
 	case "order":
@@ -778,6 +936,7 @@ func (h *PaperWorkflowHandler) UnlockDownload(c *gin.Context) {
 	if err != nil {
 		statusCode := http.StatusBadRequest
 		if !errors.Is(err, service.ErrPromoCodeInvalid) && !errors.Is(err, service.ErrPromoCodeLimit) &&
+			!errors.Is(err, service.ErrInsufficientQuota) &&
 			!strings.Contains(err.Error(), "订单") && !strings.Contains(err.Error(), "支付") {
 			statusCode = http.StatusInternalServerError
 		}
@@ -806,6 +965,15 @@ func (h *PaperWorkflowHandler) UnlockDownload(c *gin.Context) {
 		targetJobID := job.ID.String()
 		emailSvc := h.emailService()
 		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[WORKFLOW_EMAIL] async send panic recovered job=%s to=%s panic=%v\n%s", targetJobID, recipientEmail, r, debug.Stack())
+				}
+			}()
+			if emailSvc == nil {
+				log.Printf("[WORKFLOW_EMAIL] async send skipped job=%s to=%s reason=email_service_nil", targetJobID, recipientEmail)
+				return
+			}
 			sendCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
 			if sendErr := emailSvc.SendPaperAttachment(sendCtx, recipientEmail, paperTitle, safePath); sendErr != nil {
@@ -861,6 +1029,10 @@ func (h *PaperWorkflowHandler) SendJobEmail(c *gin.Context) {
 		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, "")
 		return
 	}
+	if !jobConfirmedForDownload(job) {
+		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowNotConfirmedMessage, "job_not_confirmed")
+		return
+	}
 	safePath, fileOK := h.safeDownloadPath(job.DownloadPath)
 	if !fileOK {
 		utils.ErrorResponse(c, http.StatusGone, "该修正稿文件已超过保存期限并被系统清理，请重新上传生成", "")
@@ -907,6 +1079,22 @@ func (h *PaperWorkflowHandler) lookupPaperTitle(paperID uuid.UUID) string {
 // 与 DownloadJob 的关键差异：
 //   - Content-Disposition 用 inline（不是 attachment），浏览器直接渲染
 //   - 不加 Cache-Control: public，避免修正稿被中间缓存
+// canPreviewCorrectedDocx 只读校验当前用户是否已解锁修正稿（不扣次数、不核销订单）。
+// database.DB == nil 的无库单测/纯本地模式与 DownloadJob 保持一致默认放行。
+func (h *PaperWorkflowHandler) canPreviewCorrectedDocx(ctx context.Context, job *service.WorkflowJobView, userID uuid.UUID) (bool, float64) {
+	if database.DB == nil || job == nil {
+		return true, 0
+	}
+	st, err := h.accessGuard().GetDownloadStatus(ctx, job.ID, userID)
+	if err != nil || st == nil {
+		if err != nil {
+			log.Printf("[WORKFLOW_PREVIEW] access status check failed job=%s err=%v", job.ID, err)
+		}
+		return false, 0
+	}
+	return st.Unlocked || st.IsFreeService || st.IsPrivileged, st.Price
+}
+
 func (h *PaperWorkflowHandler) PreviewJob(c *gin.Context) {
 	if h == nil || h.svc == nil {
 		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, "")
@@ -919,7 +1107,7 @@ func (h *PaperWorkflowHandler) PreviewJob(c *gin.Context) {
 		return
 	}
 
-	job, err := h.svc.GetJobForUser(c.Param("job_id"), userID)
+	job, err := h.loadJobMetaForUser(c.Param("job_id"), userID)
 	if err != nil {
 		h.respondJobLookupError(c, err)
 		return
@@ -956,11 +1144,44 @@ func (h *PaperWorkflowHandler) PreviewJob(c *gin.Context) {
 		return
 	}
 
-	c.Header("Content-Disposition", fmt.Sprintf("inline; filename=\"%s\"", filepath.Base(safePath)))
-	c.Header("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-	c.Header("Cache-Control", "private, no-store")
-	c.File(safePath)
-	log.Printf("[WORKFLOW_PREVIEW] served job=%s side=%s path=%s", c.Param("job_id"), side, safePath)
+	// 修正稿默认走 PDF 预览（防止未解锁用户抓包直接保存完整可编辑 .docx）；原稿保持默认 docx。
+	defaultFormat := "docx"
+	if side == "corrected" {
+		defaultFormat = "pdf"
+	}
+	previewFormat := strings.ToLower(strings.TrimSpace(c.DefaultQuery("format", defaultFormat)))
+	switch previewFormat {
+	case "", "docx":
+		if side == "corrected" {
+			allowed, price := h.canPreviewCorrectedDocx(c.Request.Context(), job, userID)
+			if !allowed {
+				c.JSON(http.StatusPaymentRequired, gin.H{
+					"code":            http.StatusPaymentRequired,
+					"msg":             "未解锁修正稿仅支持 PDF 预览，解锁后可预览或下载 Word 成品",
+					"error":           "docx_preview_requires_unlock",
+					"job_id":          job.ID.String(),
+					"price":           price,
+					"preview_pdf_url": fmt.Sprintf("/api/v2/jobs/%s/preview?side=corrected&format=pdf", job.ID.String()),
+				})
+				return
+			}
+		}
+		c.Header("Content-Disposition", formatPreviewContentDispositionWithExt(safePath, ".docx"))
+		c.Header("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+		c.Header("Cache-Control", "private, no-store")
+		c.File(safePath)
+		log.Printf("[WORKFLOW_PREVIEW] served job=%s side=%s format=docx path=%s", c.Param("job_id"), side, safePath)
+	case "pdf":
+		needWatermark := false
+		if side == "corrected" {
+			allowed, _ := h.canPreviewCorrectedDocx(c.Request.Context(), job, userID)
+			needWatermark = !allowed
+		}
+		h.servePreviewPDF(c, safePath, side, needWatermark)
+		log.Printf("[WORKFLOW_PREVIEW] served job=%s side=%s format=pdf watermark=%t path=%s", c.Param("job_id"), side, needWatermark, safePath)
+	default:
+		utils.ErrorResponse(c, http.StatusBadRequest, "invalid format", "format must be docx or pdf")
+	}
 }
 
 // originalPaperPath 只读 paper 表拿原稿路径，不做任何写操作。
@@ -1001,12 +1222,14 @@ func (h *PaperWorkflowHandler) safePreviewPath(sourcePath string) (string, bool)
 }
 
 func jobDownloadReady(job *service.WorkflowJobView) bool {
-	if job == nil || strings.TrimSpace(job.DownloadPath) == "" {
+	if job == nil {
 		return false
 	}
-	// Manual review remains visible in the job status, but must not block
-	// retrieval of the generated artifact.
-	return true
+	return service.WorkflowJobHasDeliverableArtifact(job.Status, job.Stage, job.DownloadPath)
+}
+
+func jobConfirmedForDownload(job *service.WorkflowJobView) bool {
+	return job != nil && job.Confirmed
 }
 
 func (h *PaperWorkflowHandler) respondJobLookupError(c *gin.Context, err error) {
@@ -1027,6 +1250,12 @@ func (h *PaperWorkflowHandler) respondWorkflowError(c *gin.Context, err error) {
 		utils.ErrorResponse(c, http.StatusForbidden, "forbidden to confirm rules for this template", err.Error())
 	case errors.Is(err, service.ErrInvalidTemplateConfirmRules):
 		utils.ErrorResponse(c, http.StatusBadRequest, "invalid template profile confirmation rules", err.Error())
+	case errors.Is(err, service.ErrJobNotReadyForConfirm):
+		utils.ErrorResponse(c, http.StatusConflict, paperWorkflowDownloadNotReadyMessage, err.Error())
+	case errors.Is(err, service.ErrJobRerunCooldown):
+		utils.ErrorResponse(c, http.StatusTooManyRequests, "该任务刚完成排版，请稍后再重新运行", "")
+	case errors.Is(err, service.ErrUserJobAlreadyRunning):
+		utils.ErrorResponse(c, http.StatusTooManyRequests, "您当前已有正在排版的任务，请等待完成后再发起新任务", "")
 	case errors.Is(err, service.ErrWorkflowInputsChanged):
 		utils.ErrorResponse(c, http.StatusConflict, "源稿或模板与任务绑定不一致，请使用预期文件新建任务", "")
 	case errors.Is(err, service.ErrInvalidJobID):

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/paper-format-checker/backend/internal/core/roleclassify"
+	"github.com/paper-format-checker/backend/internal/core/templateprofile"
 )
 
 func TestApplyInlineCircledNoteSuperscriptsInDocumentXML(t *testing.T) {
@@ -41,5 +42,191 @@ func TestApplyInlineCircledNoteSuperscriptsInDocumentXML(t *testing.T) {
 	}
 	if strings.Contains(updated, `<w:p w14:paraId="1004"><w:r><w:rPr><w:vertAlign`) {
 		t.Fatalf("references paragraph should not be modified: %s", updated)
+	}
+}
+
+func TestApplyInlineBracketCitationSuperscriptsGB7714(t *testing.T) {
+	doc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    <w:p w14:paraId="C1"><w:r><w:t>董世运[6]进行了激光预处理，多项研究[1-3]证实有效[4,5]。</w:t></w:r></w:p>
+    <w:p w14:paraId="C2"><w:r><w:t>根据文献[1]指出，参见[2]，且年份为[2024]。</w:t></w:r></w:p>
+    <w:p w14:paraId="C3"><w:r><w:t>参考文献</w:t></w:r><w:r><w:t>[3]对此有论述。</w:t></w:r></w:p>
+    <w:p w14:paraId="C4"><w:r><w:rPr><w:rFonts w:ascii="Consolas"/></w:rPr><w:t>val = arr[1]</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+
+	assignments := []roleclassify.Assignment{
+		{NodeID: "p:C1", Role: "body", Trusted: true, Index: 0},
+		{NodeID: "p:C2", Role: "body", Trusted: true, Index: 1},
+		{NodeID: "p:C3", Role: "body", Trusted: true, Index: 2},
+		{NodeID: "p:C4", Role: "body", Trusted: true, Index: 3},
+	}
+
+	profile := &templateprofile.Profile{RulePack: templateprofile.RulePack{CitationStyle: "superscript_bracket"}}
+	updated, changed := ApplyInlineBracketCitationSuperscriptsInDocumentXML(doc, profile, assignments)
+	if changed != 1 {
+		t.Fatalf("changed = %d, want 1 (only C1); got=%s", changed, updated)
+	}
+	for _, want := range []string{`<w:t>[6]</w:t>`, `<w:t>[1-3]</w:t>`, `<w:t>[4,5]</w:t>`, `<w:vertAlign w:val="superscript"/>`} {
+		if !strings.Contains(updated, want) {
+			t.Errorf("missing expected superscript citation %q in %s", want, updated)
+		}
+	}
+	// 幂等校验
+	if _, again := ApplyInlineBracketCitationSuperscriptsInDocumentXML(updated, profile, assignments); again != 0 {
+		t.Fatalf("expected idempotent 0 changes on second pass, got %d", again)
+	}
+	// author-year 哈佛制模板应跳过
+	harvard := &templateprofile.Profile{RulePack: templateprofile.RulePack{CitationStyle: "author-year"}}
+	if _, hChanged := ApplyInlineBracketCitationSuperscriptsInDocumentXML(doc, harvard, assignments); hChanged != 0 {
+		t.Fatalf("expected 0 changes for author-year citation style, got %d", hChanged)
+	}
+}
+
+func TestApplyInlineBracketCitationSuperscriptsAcrossSplitRuns(t *testing.T) {
+	doc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    <w:p w14:paraId="S1"><w:r><w:t>研究表明[</w:t></w:r><w:r><w:rPr><w:color w:val="112233"/></w:rPr><w:t>1-3</w:t></w:r><w:r><w:t>]效果显著。</w:t></w:r></w:p>
+    <w:p w14:paraId="S2"><w:r><w:t>参见[</w:t></w:r><w:r><w:t>2]</w:t></w:r><w:r><w:t>所示结论。</w:t></w:r></w:p>
+    <w:p w14:paraId="S3"><w:r><w:t>隔开书签[</w:t></w:r><w:bookmarkStart w:id="1" w:name="bm1"/><w:r><w:t>4]</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+
+	assignments := []roleclassify.Assignment{
+		{NodeID: "p:S1", Role: "body", Trusted: true, Index: 0},
+		{NodeID: "p:S2", Role: "body", Trusted: true, Index: 1},
+		{NodeID: "p:S3", Role: "body", Trusted: true, Index: 2},
+	}
+
+	got, changed := ApplyInlineBracketCitationSuperscriptsInDocumentXML(doc, &templateprofile.Profile{RulePack: templateprofile.RulePack{CitationStyle: "superscript_bracket"}}, assignments)
+	if changed != 1 {
+		t.Fatalf("changed = %d, want 1 (only S1); got=%s", changed, got)
+	}
+	s1End := strings.Index(got, `w14:paraId="S2"`)
+	s1 := got[:s1End]
+	for _, want := range []string{
+		`<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>[</w:t></w:r>`,
+		`<w:r><w:rPr><w:color w:val="112233"/><w:vertAlign w:val="superscript"/></w:rPr><w:t>1-3</w:t></w:r>`,
+		`<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>]</w:t></w:r>`,
+		`<w:r><w:t>研究表明</w:t></w:r>`,
+		`<w:r><w:t>效果显著。</w:t></w:r>`,
+	} {
+		if !strings.Contains(s1, want) {
+			t.Errorf("S1 missing %q:\n%s", want, s1)
+		}
+	}
+	if strings.Count(got, `<w:vertAlign w:val="superscript"/>`) != 3 {
+		t.Errorf("expected exactly 3 superscript segments in S1 only, got:\n%s", got)
+	}
+	// 幂等校验
+	supProfile := &templateprofile.Profile{RulePack: templateprofile.RulePack{CitationStyle: "superscript_bracket"}}
+	if _, again := ApplyInlineBracketCitationSuperscriptsInDocumentXML(got, supProfile, assignments); again != 0 {
+		t.Fatalf("expected idempotent 0 changes on second pass, got %d", again)
+	}
+}
+
+func TestApplyInlineBracketCitationSuperscriptsConservativeGateAndGuards(t *testing.T) {
+	doc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    <w:p w14:paraId="G1"><w:r><w:t>颜色空间 [1,2] 和范围 [1-3] 以及 x ∈ [1,2] 不应上标。</w:t></w:r></w:p>
+    <w:p w14:paraId="G2"><w:r><w:t>先前研究[5]给出了证明。</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+	assigns := []roleclassify.Assignment{
+		{NodeID: "p:G1", Role: "body", Trusted: true, Index: 0},
+		{NodeID: "p:G2", Role: "body", Trusted: true, Index: 1},
+	}
+
+	// CitationStyle 与 ReferenceStandard 均为空时必须保守跳过
+	if _, ch := ApplyInlineBracketCitationSuperscriptsInDocumentXML(doc, &templateprofile.Profile{}, assigns); ch != 0 {
+		t.Fatalf("expected 0 changes when citation style and standard are empty, got %d", ch)
+	}
+
+	// 显式 GB/T 7714 时启用，但非引用数学/工程语境 G1 仍被守卫跳过
+	gbProfile := &templateprofile.Profile{RulePack: templateprofile.RulePack{ReferenceStandard: "GB/T 7714"}}
+	got, ch := ApplyInlineBracketCitationSuperscriptsInDocumentXML(doc, gbProfile, assigns)
+	if ch != 1 {
+		t.Fatalf("expected only G2 changed under GB/T 7714, got %d:\n%s", ch, got)
+	}
+	g2Idx := strings.Index(got, `w14:paraId="G2"`)
+	if strings.Contains(got[:g2Idx], `<w:vertAlign w:val="superscript"/>`) {
+		t.Fatalf("G1 non-citation brackets must not be superscripted:\n%s", got[:g2Idx])
+	}
+	if !strings.Contains(got[g2Idx:], `<w:t>[5]</w:t>`) {
+		t.Fatalf("G2 citation [5] should be superscripted:\n%s", got[g2Idx:])
+	}
+}
+
+func TestInlineSuperscriptSkipsRunWithNonTextChildren(t *testing.T) {
+	doc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    <w:p w14:paraId="NT1"><w:r><w:tab/><w:t>带制表符的引用[1]</w:t></w:r><w:r><w:t>与纯文本引用[2]。</w:t></w:r></w:p>
+    <w:p w14:paraId="NT2"><w:r><w:br/><w:t>带换行的注释①</w:t></w:r><w:r><w:t>与纯文本注释②。</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+	assigns := []roleclassify.Assignment{
+		{NodeID: "p:NT1", Role: "body", Trusted: true, Index: 0},
+		{NodeID: "p:NT2", Role: "body", Trusted: true, Index: 1},
+	}
+	gbProfile := &templateprofile.Profile{RulePack: templateprofile.RulePack{CitationStyle: "superscript_bracket"}}
+
+	got, ch := ApplyInlineBracketCitationSuperscriptsInDocumentXML(doc, gbProfile, assigns)
+	if ch != 1 {
+		t.Fatalf("expected NT1 pure text run updated once, got %d:\n%s", ch, got)
+	}
+	if !strings.Contains(got, `<w:tab/><w:t>带制表符的引用[1]</w:t>`) {
+		t.Fatalf("tab run must be preserved untouched:\n%s", got)
+	}
+	if !strings.Contains(got, `<w:vertAlign w:val="superscript"/>`) || !strings.Contains(got, `<w:t>[2]</w:t>`) {
+		t.Fatalf("sibling pure text [2] should still be superscripted:\n%s", got)
+	}
+
+	got2, ch2 := ApplyInlineCircledNoteSuperscriptsInDocumentXML(got, assigns)
+	if ch2 != 1 {
+		t.Fatalf("expected NT2 pure text run updated once, got %d:\n%s", ch2, got2)
+	}
+	if !strings.Contains(got2, `<w:br/><w:t>带换行的注释①</w:t>`) {
+		t.Fatalf("br run must be preserved untouched:\n%s", got2)
+	}
+	if !strings.Contains(got2, `<w:t>②</w:t>`) {
+		t.Fatalf("sibling pure text ② should still be superscripted:\n%s", got2)
+	}
+}
+
+func TestInlineSuperscriptSkipsRunsWithNonTextChildren(t *testing.T) {
+	doc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    <w:p w14:paraId="S1"><w:r><w:sym w:font="Wingdings" w:char="F06C"/><w:t>符号旁引用[1]与注释①</w:t></w:r></w:p>
+    <w:p w14:paraId="S2"><w:r><w:noBreakHyphen/><w:t>连字符旁引用[2]与注释②</w:t></w:r></w:p>
+    <w:p w14:paraId="S3"><w:r><w:lastRenderedPageBreak w:type="auto"/><w:t>正常引用[3]</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+	assigns := []roleclassify.Assignment{
+		{NodeID: "p:S1", Role: "body", Trusted: true, Index: 0},
+		{NodeID: "p:S2", Role: "body", Trusted: true, Index: 1},
+		{NodeID: "p:S3", Role: "body", Trusted: true, Index: 2},
+	}
+	gbProfile := &templateprofile.Profile{RulePack: templateprofile.RulePack{CitationStyle: "superscript_bracket"}}
+
+	got, ch := ApplyInlineBracketCitationSuperscriptsInDocumentXML(doc, gbProfile, assigns)
+	if ch != 1 {
+		t.Fatalf("expected only S3 changed, got %d:\n%s", ch, got)
+	}
+	if !strings.Contains(got, `<w:sym w:font="Wingdings" w:char="F06C"/><w:t>符号旁引用[1]与注释①</w:t>`) {
+		t.Fatalf("sym run must remain untouched:\n%s", got)
+	}
+	if !strings.Contains(got, `<w:noBreakHyphen/><w:t>连字符旁引用[2]与注释②</w:t>`) {
+		t.Fatalf("noBreakHyphen run must remain untouched:\n%s", got)
+	}
+	if !strings.Contains(got, `<w:t>[3]</w:t>`) || !strings.Contains(got, `<w:vertAlign w:val="superscript"/>`) {
+		t.Fatalf("S3 with lastRenderedPageBreak attribute should still superscript [3]:\n%s", got)
+	}
+	if _, chNote := ApplyInlineCircledNoteSuperscriptsInDocumentXML(got, assigns); chNote != 0 {
+		t.Fatalf("expected circled notes inside sym/noBreakHyphen runs skipped, got %d", chNote)
 	}
 }

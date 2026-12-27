@@ -47,6 +47,7 @@ var (
 	ErrTemplateConfirmForbidden    = errors.New("forbidden to confirm rules for this template")
 	ErrInvalidTemplateConfirmRules = errors.New("invalid template confirmation rules")
 	ErrServiceUnavailable          = errors.New("paper workflow service unavailable")
+	ErrJobNotReadyForConfirm       = errors.New("job is not ready for confirmation")
 	ErrWorkflowInputsChanged       = errors.New("workflow source or template binding conflicts; create a new job with the intended files")
 )
 
@@ -170,7 +171,8 @@ const cqrwstTemplateTransplantEnabledEnv = "CQRWST_TEMPLATE_TRANSPLANT_ENABLED"
 const defaultPythonVisualTimeout = 15 * time.Minute
 
 var renderedChineseTotalFooterPattern = regexp.MustCompile(`第(\d+)页共(\d+)页`)
-var totalPagesFieldBlockPattern = regexp.MustCompile(`(?s)<w:r><w:fldChar\b[^>]*w:fldCharType="begin"[^>]*/></w:r>\s*<w:r><w:instrText\b[^>]*>\s*(?:NUMPAGES|SECTIONPAGES)\b.*?</w:instrText></w:r>\s*<w:r><w:fldChar\b[^>]*w:fldCharType="separate"[^>]*/></w:r>\s*<w:r><w:t\b[^>]*>.*?</w:t></w:r>\s*<w:r><w:fldChar\b[^>]*w:fldCharType="end"[^>]*/></w:r>`)
+var totalPagesFieldBlockPattern = regexp.MustCompile(`(?s)<w:r(?:\s[^>]*)?>(?:<w:rPr>.*?</w:rPr>)?<w:fldChar\b[^>]*w:fldCharType="begin"[^>]*/></w:r>\s*<w:r(?:\s[^>]*)?>(?:<w:rPr>.*?</w:rPr>)?<w:instrText\b[^>]*>\s*(?:NUMPAGES|SECTIONPAGES)\b.*?</w:instrText></w:r>\s*<w:r(?:\s[^>]*)?>(?:<w:rPr>.*?</w:rPr>)?<w:fldChar\b[^>]*w:fldCharType="separate"[^>]*/></w:r>\s*<w:r(?:\s[^>]*)?>(?:<w:rPr>.*?</w:rPr>)?<w:t\b[^>]*>.*?</w:t></w:r>\s*<w:r(?:\s[^>]*)?>(?:<w:rPr>.*?</w:rPr>)?<w:fldChar\b[^>]*w:fldCharType="end"[^>]*/></w:r>`)
+var sectionPagesCacheFieldPattern = regexp.MustCompile(`(?s)(<w:r(?:\s[^>]*)?>(?:<w:rPr>.*?</w:rPr>)?<w:fldChar\b[^>]*w:fldCharType="begin")(\s+w:dirty="[^"]*")?([^>]*/></w:r>\s*<w:r(?:\s[^>]*)?>(?:<w:rPr>.*?</w:rPr>)?<w:instrText\b[^>]*>\s*SECTIONPAGES\b.*?</w:instrText></w:r>\s*<w:r(?:\s[^>]*)?>(?:<w:rPr>.*?</w:rPr>)?<w:fldChar\b[^>]*w:fldCharType="separate"[^>]*/></w:r>\s*<w:r(?:\s[^>]*)?>(?:<w:rPr>.*?</w:rPr>)?<w:t\b[^>]*>)([^<]*)(</w:t></w:r>\s*<w:r(?:\s[^>]*)?>(?:<w:rPr>.*?</w:rPr>)?<w:fldChar\b[^>]*w:fldCharType="end"[^>]*/></w:r>)`)
 var materializedTotalPagePattern = regexp.MustCompile(`(?s)(共\s*</w:t></w:r>\s*<w:r><w:t\b[^>]*>)\d+(</w:t>)`)
 var manualCaptionLinePattern = regexp.MustCompile(`^\s*([图表])\s*(\d+)(?:[-.．](\d+))?\s+(.+)$`)
 var captionReferencePattern = regexp.MustCompile(`([图表])\s*(\d+)(?:[-.．](\d+))?`)
@@ -647,6 +649,146 @@ func (s *paperWorkflowService) CreatePaperJob(ctx context.Context, input CreateP
 }
 
 func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uuid.UUID) (view *WorkflowJobView, retErr error) {
+	return s.runJobInternal(ctx, id, userID, false)
+}
+
+// ErrUserJobAlreadyRunning 表示同一用户当前已有达到并发上限的 running 任务。
+var ErrUserJobAlreadyRunning = errors.New("user already has a running workflow job")
+
+// ErrJobRerunCooldown 表示已终态任务仍在重跑冷却期内。
+var ErrJobRerunCooldown = errors.New("workflow job rerun cooldown active")
+
+func workflowJobRerunCooldown() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("WORKFLOW_JOB_RERUN_COOLDOWN_SECONDS"))
+	if raw == "" {
+		return 60 * time.Second
+	}
+	secs, err := strconv.Atoi(raw)
+	if err != nil {
+		return 60 * time.Second
+	}
+	if secs <= 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
+}
+
+func ensureJobRerunCooldown(job model.PaperWorkflowJob) error {
+	cooldown := workflowJobRerunCooldown()
+	if cooldown <= 0 {
+		return nil
+	}
+	if job.Status != string(workflow.StatusVerifiedPass) && job.Status != string(workflow.StatusManualReview) {
+		return nil
+	}
+	if strings.TrimSpace(job.DownloadPath) == "" || job.UpdatedAt.IsZero() {
+		return nil
+	}
+	if time.Since(job.UpdatedAt) < cooldown {
+		return ErrJobRerunCooldown
+	}
+	return nil
+}
+
+func workflowUserMaxConcurrent() int {
+	raw := strings.TrimSpace(os.Getenv("WORKFLOW_USER_MAX_CONCURRENT"))
+	if raw == "" {
+		return 1
+	}
+	if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+		return v
+	}
+	return 1
+}
+
+func (s *paperWorkflowService) ensureUserConcurrencyLimit(ctx context.Context, userID, currentJobID uuid.UUID) error {
+	if s == nil || s.db == nil || userID == uuid.Nil {
+		return nil
+	}
+	var running int64
+	if err := s.db.WithContext(ctx).
+		Model(&model.PaperWorkflowJob{}).
+		Where("user_id = ? AND status = ? AND id != ?", userID, string(workflow.StatusRunning), currentJobID).
+		Count(&running).Error; err != nil {
+		return err
+	}
+	if running >= int64(workflowUserMaxConcurrent()) {
+		return ErrUserJobAlreadyRunning
+	}
+	return nil
+}
+
+// RunJobAsync 原子抢占 running 状态后立即返回视图，在后台 goroutine 中异步执行完整排版与校验流程。
+// 若任务已在 running 态，幂等返回当前轻量任务视图，不重复启动并发执行。
+func (s *paperWorkflowService) RunJobAsync(ctx context.Context, id string, userID uuid.UUID) (*WorkflowJobView, error) {
+	if err := s.validateReady(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.ensureWorkflowTables(ctx); err != nil {
+		return nil, err
+	}
+	jobID, err := uuid.Parse(id)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidJobID, err)
+	}
+	var job model.PaperWorkflowJob
+	if err := s.db.WithContext(ctx).
+		Select("id", "paper_id", "user_id", "compiled_template_id", "status", "stage", "download_path", "confirmed", "created_at", "updated_at").
+		First(&job, "id = ? AND user_id = ?", jobID, userID).Error; err != nil {
+		return nil, err
+	}
+	if job.Status == string(workflow.StatusRunning) {
+		return s.GetJobMetaForUser(id, userID)
+	}
+	var paper model.Paper
+	if err := s.db.WithContext(ctx).Select("id", "file_path").First(&paper, "id = ?", job.PaperID).Error; err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(paper.FilePath) == "" {
+		return nil, ErrInvalidPaperUpload
+	}
+	if err := ensureJobRerunCooldown(job); err != nil {
+		return nil, err
+	}
+	if err := s.ensureUserConcurrencyLimit(ctx, userID, job.ID); err != nil {
+		return nil, err
+	}
+	if _, claimErr := workflow.NewStore(s.db).ClaimJobRunning(ctx, job.ID, userID); claimErr != nil {
+		if errors.Is(claimErr, workflow.ErrJobStateConflict) {
+			return s.GetJobMetaForUser(id, userID)
+		}
+		return nil, claimErr
+	}
+	go func() {
+		markAsyncFailed := func(reason string) {
+			var latest model.PaperWorkflowJob
+			existingJSON := ""
+			if loadErr := s.db.Select("verify_result_json").First(&latest, "id = ?", job.ID).Error; loadErr == nil {
+				existingJSON = latest.VerifyResultJSON
+			}
+			if markErr := workflow.NewStore(s.db).MarkJobFailed(context.Background(), job.ID, job.PaperID, existingJSON, reason); markErr != nil {
+				log.Printf("[WORKFLOW_ASYNC] mark failed error job=%s user=%s err=%v", job.ID, userID, markErr)
+			}
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[WORKFLOW_ASYNC] panic job=%s user=%s err=%v", job.ID, userID, r)
+				markAsyncFailed(fmt.Sprintf("panic: %v", r))
+			}
+		}()
+		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if _, runErr := s.runJobInternal(bgCtx, id, userID, true); runErr != nil {
+			log.Printf("[WORKFLOW_ASYNC] run failed job=%s user=%s err=%v", job.ID, userID, runErr)
+			if !errors.Is(runErr, workflow.ErrJobStateConflict) {
+				markAsyncFailed(runErr.Error())
+			}
+		}
+	}()
+	return s.GetJobMetaForUser(id, userID)
+}
+
+func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, userID uuid.UUID, alreadyClaimed bool) (view *WorkflowJobView, retErr error) {
 	outputPath := ""
 	pythonVisualURL := PythonVisualServiceURL()
 	var visual *PythonVisualReport
@@ -654,8 +796,6 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	if pythonVisualURL != "" {
 		log.Printf("[PYTHON_VISUAL] v2 workflow enabled url=%s job=%s", pythonVisualURL, id)
 	}
-	// ── 阶段 0：初始化诊断日志（可选，通过环境变量 PAPER_DIAG_LOG_PATH 控制） ──
-	// 诊断日志用于记录工作流全过程的详细信息，便于调试和问题追溯
 	if diagnosticPath := strings.TrimSpace(os.Getenv("PAPER_DIAG_LOG_PATH")); diagnosticPath != "" {
 		if err := fileprocessor.InitDiagLog(diagnosticPath); err != nil {
 			log.Printf("[DIAG] 初始化诊断日志失败（继续执行）: %v", err) // 初始化失败不阻塞主流程
@@ -699,10 +839,26 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	if strings.TrimSpace(job.Paper.FilePath) == "" {
 		return nil, ErrInvalidPaperUpload
 	}
+	// 先做重跑冷却与用户并发校验，避免被拒绝的重跑误调用 preflight 覆盖原终态与下载路径。
+	if !alreadyClaimed {
+		if err := ensureJobRerunCooldown(job); err != nil {
+			return nil, err
+		}
+		if err := s.ensureUserConcurrencyLimit(ctx, userID, job.ID); err != nil {
+			return nil, err
+		}
+	}
 	// Persist a read-only diagnosis before any formatter or renderer can write.
 	diagnosis, err := s.preflightWorkflowFormatCompliance(ctx, &job)
 	if err != nil {
 		return nil, err
+	}
+	// 数据库级原子认领 running 状态，防止多实例并发双跑同一 job。
+	// 异步入口已完成原子认领时跳过重复 Claim，避免误报 ErrJobStateConflict。
+	if !alreadyClaimed {
+		if _, claimErr := workflow.NewStore(s.db).ClaimJobRunning(ctx, job.ID, userID); claimErr != nil {
+			return nil, claimErr
+		}
 	}
 	failureAlreadyPersisted := false
 	defer func() {
@@ -716,7 +872,7 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 			_ = workflow.NewStore(s.db).MarkJobFailed(context.Background(), job.ID, job.PaperID, existingJSON, msg)
 			panic(recovered)
 		}
-		if retErr != nil && !failureAlreadyPersisted && !errors.Is(retErr, ErrWorkflowInputsChanged) {
+		if retErr != nil && !failureAlreadyPersisted && !errors.Is(retErr, ErrWorkflowInputsChanged) && !errors.Is(retErr, workflow.ErrJobStateConflict) && !errors.Is(retErr, ErrUserJobAlreadyRunning) && !errors.Is(retErr, ErrJobRerunCooldown) {
 			var latest model.PaperWorkflowJob
 			existingJSON := job.VerifyResultJSON
 			if loadErr := s.db.Select("verify_result_json").First(&latest, "id = ?", job.ID).Error; loadErr == nil && latest.VerifyResultJSON != "" {
@@ -1068,7 +1224,7 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 				Target:   job.Paper.FilePath,
 			}},
 		}
-		if err := workflow.NewStore(s.db).UpdateJobResult(ctx, job.ID, workflow.StatusManualReview, workflow.StageManualReview, outputPath, result); err != nil {
+		if err := workflow.NewStore(s.db).UpdateJobResultCAS(ctx, job.ID, workflow.StatusRunning, workflow.StatusManualReview, workflow.StageManualReview, outputPath, result); err != nil {
 			return nil, err
 		}
 		fileprocessor.SetFormatRunLogResult(ctx, string(workflow.StatusManualReview), string(workflow.StageManualReview))
@@ -1128,12 +1284,21 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	var authorizedTextRewrites []repaircontract.AuthorizedTextRewrite
 	if applyInPlacePostStages && len(roleAssignments) > 0 {
 		beforeAlignAST, alignASTErr := paperast.Extract(outputPath)
-		dirtyCleaned, cleanErr := templateapply.CleanDirtyFormatting(ctx, outputPath, profile, roleAssignments)
+		dirtyCleaned, dirtyRewrites, cleanErr := templateapply.CleanDirtyFormattingWithRewrites(ctx, outputPath, profile, roleAssignments)
 		if cleanErr != nil {
 			return nil, fmt.Errorf("clean manual leading indent spaces: %w", cleanErr)
 		}
+		if len(dirtyRewrites) > 0 {
+			for _, rw := range dirtyRewrites {
+				authorizedTextRewrites = append(authorizedTextRewrites, repaircontract.AuthorizedTextRewrite{
+					Before: rw.Before,
+					After:  rw.After,
+					Reason: rw.Reason,
+				})
+			}
+		}
 		if dirtyCleaned > 0 {
-			fileprocessor.FormatLogPrintf(ctx, "原稿段首伪缩进空格清洗：实际清理段落=%d", dirtyCleaned)
+			fileprocessor.FormatLogPrintf(ctx, "原稿段首伪缩进空格/隐形毒瘤字符/尾部悬空软回车清洗：实际清理段落=%d", dirtyCleaned)
 		}
 		alignedRewrites, alignErr := templateapply.ApplyTemplateNumberingAndCaptionAlignment(ctx, outputPath, profile, roleAssignments)
 		if alignErr != nil {
@@ -1149,7 +1314,21 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 			}
 			fileprocessor.FormatLogPrintf(ctx, "按模板规范对齐标题/题注编号及正文交叉引用：实际对齐=%d", len(alignedRewrites))
 		}
-		if (dirtyCleaned > 0 || len(alignedRewrites) > 0) && alignASTErr == nil {
+		microRewrites, microErr := templateapply.ApplyAcademicTextMicroNormalization(ctx, outputPath, profile, roleAssignments)
+		if microErr != nil {
+			return nil, fmt.Errorf("apply academic text micro normalization: %w", microErr)
+		}
+		if len(microRewrites) > 0 {
+			for _, rw := range microRewrites {
+				authorizedTextRewrites = append(authorizedTextRewrites, repaircontract.AuthorizedTextRewrite{
+					Before: rw.Before,
+					After:  rw.After,
+					Reason: rw.Reason,
+				})
+			}
+			fileprocessor.FormatLogPrintf(ctx, "学术文本微规范化（标题间距/关键词分隔符/参考文献标点）：实际规范=%d", len(microRewrites))
+		}
+		if (dirtyCleaned > 0 || len(alignedRewrites) > 0 || len(microRewrites) > 0) && alignASTErr == nil {
 			if afterAlignAST, afterErr := paperast.Extract(outputPath); afterErr == nil {
 				roleAssignments = syncRoleAssignmentsAcrossInPlaceTextRewrite(beforeAlignAST, afterAlignAST, roleAssignments)
 			}
@@ -1182,6 +1361,13 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		if circledChanges > 0 {
 			fileprocessor.FormatLogPrintf(ctx, "正文带圈注释序号上标规范化：处理段落=%d", circledChanges)
 		}
+		citationChanges, citationErr := templateapply.ApplyInlineBracketCitationSuperscripts(ctx, outputPath, profile, roleAssignments)
+		if citationErr != nil {
+			return nil, fmt.Errorf("apply bracket citation superscripts: %w", citationErr)
+		}
+		if citationChanges > 0 {
+			fileprocessor.FormatLogPrintf(ctx, "正文方括号文献引用上标规范化（GB/T 7714）：处理段落=%d", citationChanges)
+		}
 
 		beforePolishAST, polishASTErr := paperast.Extract(outputPath)
 		if polishRewrites, polishErr := templateapply.PolishInPlaceParagraphsPreservingCount(ctx, outputPath, profile); polishErr != nil {
@@ -1209,11 +1395,43 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		}
 		fileprocessor.FormatLogPrintf(ctx, "模板表格格式化（三线表/列宽/表头/字号）：实际修改=%d", tableChanges)
 
+		figChanges, figErr := templateapply.NormalizeStandaloneFigureParagraphs(ctx, outputPath, roleAssignments, profile)
+		if figErr != nil {
+			return nil, fmt.Errorf("normalize standalone figure paragraphs: %w", figErr)
+		}
+		if figChanges > 0 {
+			fileprocessor.FormatLogPrintf(ctx, "正文纯图片段落居中/清缩进/单倍行距/前置版心缩放：实际修改=%d", figChanges)
+		}
+
 		sectionHFChanges, hfErr := templateapply.ApplyMultiSectionHeaderFooterAndPageNumbering(ctx, outputPath, profile, roleAssignments)
 		if hfErr != nil {
 			return nil, fmt.Errorf("apply multi-section header/footer/page numbering: %w", hfErr)
 		}
 		fileprocessor.FormatLogPrintf(ctx, "多节页眉页脚与页码映射：实际修改=%d", sectionHFChanges)
+
+		formulaTabChanges, formulaTabErr := templateapply.NormalizeDisplayFormulaTabStops(ctx, outputPath, profile, roleAssignments)
+		if formulaTabErr != nil {
+			return nil, fmt.Errorf("normalize display formula tab stops: %w", formulaTabErr)
+		}
+		if formulaTabChanges > 0 {
+			fileprocessor.FormatLogPrintf(ctx, "独立编号公式双制表位与防裁切归一化：实际修改=%d", formulaTabChanges)
+		}
+
+		physicalChanges, physicalErr := templateapply.NormalizeDocumentPhysicalLayer(ctx, outputPath, profile, roleAssignments)
+		if physicalErr != nil {
+			return nil, fmt.Errorf("normalize document physical layer: %w", physicalErr)
+		}
+		if physicalChanges > 0 {
+			fileprocessor.FormatLogPrintf(ctx, "文档底层物理排版层（全节页边距/网格对齐/奇偶页开关/默认字体底座）：实际修改=%d", physicalChanges)
+		}
+
+		footnoteChanges, footnoteErr := templateapply.FormatFootnotesInDOCX(ctx, outputPath, profile)
+		if footnoteErr != nil {
+			return nil, fmt.Errorf("format footnotes: %w", footnoteErr)
+		}
+		if footnoteChanges > 0 {
+			fileprocessor.FormatLogPrintf(ctx, "原生脚注格式统一（word/footnotes.xml）：实际修改=%d", footnoteChanges)
+		}
 	}
 
 	writtenAST, err := paperast.Extract(outputPath)
@@ -1258,7 +1476,8 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 	if transplantEnabled {
 		verifier.WithoutSchoolSpecificRules()
 	}
-	// LoopController 执行验证循环：渲染 → 检查 → 修复 → 再验证，直到通过或达到上限
+	// LoopController 在当前生产路径中不注入 PatchWriter（传 nil），作为单次确定性验证门使用：
+	// 前置各确定性修复 pass 已完成，此处执行校验并在未通过时直接转入 manual_review。
 	result, err := workflow.NewLoopController(nil, nil, verifier).Run(ctx, workflow.RunInput{OutputPath: outputPath})
 	if err != nil {
 		return nil, err
@@ -1462,13 +1681,31 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 			repairs := pythonVisualRepairs(visual)
 			log.Printf("[PYTHON_VISUAL] v2 repair candidates job=%s violations=%d candidates=%d", job.ID, len(visual.Violations), len(repairs))
 			if len(repairs) > 0 {
-				applied, repairErr := fileprocessor.ApplyVisualRepairsToFile(outputPath, repairs)
+				guardRes, repairErr := applyVisualRepairsWithGuards(ctx, outputPath, profile, roleAssignments, repairs, fileprocessor.ApplyVisualRepairsToFile)
 				if repairErr != nil {
 					log.Printf("[PYTHON_VISUAL] v2 repair failed job=%s err=%v", job.ID, repairErr)
 					fileprocessor.FormatLogPrintf(ctx, "Python视觉反馈修复失败：%v", repairErr)
-				} else if applied > 0 {
-					log.Printf("[PYTHON_VISUAL] v2 repairs applied job=%s count=%d; rechecking", job.ID, applied)
-					fileprocessor.FormatLogPrintf(ctx, "Python视觉反馈已应用：%d 处；开始二次确定性验证", applied)
+					if guardRes.RolledBack {
+						log.Printf("[PYTHON_VISUAL] v2 repair rolled back job=%s reason=%s", job.ID, guardRes.RollbackReason)
+						result.VerifyResult.Warnings = append(result.VerifyResult.Warnings, verify.Issue{
+							Kind: "python_visual_repair_rolled_back", Severity: "warning",
+							Message: guardRes.RollbackReason, Target: outputPath,
+						})
+					}
+				} else if guardRes.RolledBack {
+					log.Printf("[PYTHON_VISUAL] v2 repair rolled back job=%s reason=%s", job.ID, guardRes.RollbackReason)
+					fileprocessor.FormatLogPrintf(ctx, "Python视觉反馈修复已回滚：%s", guardRes.RollbackReason)
+					result.VerifyResult.Warnings = append(result.VerifyResult.Warnings, verify.Issue{
+						Kind: "python_visual_repair_rolled_back", Severity: "warning",
+						Message: guardRes.RollbackReason, Target: outputPath,
+					})
+				} else if guardRes.Accepted && guardRes.Applied > 0 {
+					roleAssignments = guardRes.Assignments
+					if len(guardRes.RoleFormatPlan) > 0 {
+						roleFormatPlan = guardRes.RoleFormatPlan
+					}
+					log.Printf("[PYTHON_VISUAL] v2 repairs applied and guarded job=%s count=%d; rechecking", job.ID, guardRes.Applied)
+					fileprocessor.FormatLogPrintf(ctx, "Python视觉反馈已应用并通过结构/角色重压校验：%d 处；开始二次确定性验证", guardRes.Applied)
 					result, err = workflow.NewLoopController(nil, nil, verifier).Run(ctx, workflow.RunInput{OutputPath: outputPath})
 					if err != nil {
 						return nil, err
@@ -1569,6 +1806,17 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		}
 	}
 	// Local pagination is independent from the optional OCR/visual service.
+	// 在所有后置修改（目录/封面/净化/分节页眉/本地分页/在线渲染门禁）之前留存基准快照，
+	// 结束后统一运行终态三重校验（角色格式 + OOXML 结构保全 + 可见内容保全）。
+	prePostMutationStructure, prePostStructErr := repaircontract.CaptureStructure(outputPath)
+	prePostMutationAST, prePostASTErr := paperast.Extract(outputPath)
+	postDocMutated := false
+	postMergedTables := false
+	postRebuiltNativeTOC := false
+	postRefreshedTOCPageCache := false
+	tocRewrittenNodeIDs := map[string]bool{}
+	postAuthorizedRewrites := make([]repaircontract.AuthorizedTextRewrite, 0)
+
 	var tocNumberRepairs []paperast.TOCNumberRepair
 	if !transplantEnabled && len(paperast.PlanTOCNumberRepairs(ast.Nodes)) > 0 {
 		updatedRoles, numericRepairs, repairErr := repairWorkflowTOCNumbers(outputPath, sourceStructure, ast.Nodes, roleAssignments)
@@ -1577,6 +1825,12 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		}
 		roleAssignments = updatedRoles
 		tocNumberRepairs = numericRepairs
+		if len(numericRepairs) > 0 {
+			postDocMutated = true
+			for _, nr := range numericRepairs {
+				tocRewrittenNodeIDs[nr.NodeID] = true
+			}
+		}
 		fileprocessor.FormatLogPrintf(ctx, "目录数字前缀修复：依据正文编号修复 %d 项；标题文字和链接目标不变", len(numericRepairs))
 	}
 	var tcSourceRepairs []paperast.TCNumberRepair
@@ -1584,6 +1838,9 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		tcSourceRepairs, err = repairWorkflowTCNumbers(outputPath, ast.Nodes)
 		if err != nil {
 			return nil, fmt.Errorf("repair source TC numbers: %w", err)
+		}
+		if len(tcSourceRepairs) > 0 {
+			postDocMutated = true
 		}
 		fileprocessor.FormatLogPrintf(ctx, "目录TC源域数字修复：依据原稿正文编号修复 %d 项，避免目录重建恢复旧数字", len(tcSourceRepairs))
 	}
@@ -1595,7 +1852,36 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		} else {
 			roleAssignments = updatedRoles
 			tocTitleRepairs = titleRepairs
+			if len(titleRepairs) > 0 {
+				postDocMutated = true
+				for _, tr := range titleRepairs {
+					tocRewrittenNodeIDs[tr.NodeID] = true
+				}
+			}
 			fileprocessor.FormatLogPrintf(ctx, "目录标题标点同步：依据正文标题同步 %d 项；词素、编号与链接目标不变", len(titleRepairs))
+		}
+	}
+	if !transplantEnabled && len(tocRewrittenNodeIDs) > 0 && prePostASTErr == nil {
+		if postTOCSyncAST, astErr := paperast.Extract(outputPath); astErr == nil {
+			preTextByID := make(map[string]string, len(prePostMutationAST.Nodes))
+			for _, n := range prePostMutationAST.Nodes {
+				if n.NodeID != "" && tocRewrittenNodeIDs[n.NodeID] {
+					preTextByID[n.NodeID] = n.Text
+				}
+			}
+			for _, n := range postTOCSyncAST.Nodes {
+				if !tocRewrittenNodeIDs[n.NodeID] {
+					continue
+				}
+				preText := preTextByID[n.NodeID]
+				if preText != "" && n.Text != "" && preText != n.Text {
+					postAuthorizedRewrites = append(postAuthorizedRewrites, repaircontract.AuthorizedTextRewrite{
+						Before: preText,
+						After:  n.Text,
+						Reason: "toc_text_sync",
+					})
+				}
+			}
 		}
 	}
 	var coverTitlePlan []templateapply.CoverThesisTitlePlan
@@ -1604,15 +1890,24 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		if err != nil {
 			return nil, fmt.Errorf("repair cover thesis titles: %w", err)
 		}
+		if len(coverTitlePlan) > 0 {
+			postDocMutated = true
+		}
 		fileprocessor.FormatLogPrintf(ctx, "封面真实题名独立计划：%d 项；横幅、表单题名与段落布局保留独立复核", len(coverTitlePlan))
 	}
+	postRolesUpdated := false
 	if !transplantEnabled {
 		if removedBlanks, mergedTables, polishErr := templateapply.PolishPostValidationLayoutInPlace(ctx, outputPath, profile); polishErr != nil {
 			return nil, fmt.Errorf("polish post-validation layout: %w", polishErr)
 		} else if removedBlanks > 0 || mergedTables > 0 {
+			postDocMutated = true
+			if mergedTables > 0 {
+				postMergedTables = true
+			}
 			fileprocessor.FormatLogPrintf(ctx, "后置布局净化：清理野生空行=%d；合并手工续表=%d", removedBlanks, mergedTables)
 			if postAST, astErr := paperast.Extract(outputPath); astErr == nil {
 				roleAssignments = roleclassify.Freeze(roleclassify.EnforceDocumentTree(postAST.Nodes))
+				postRolesUpdated = true
 			}
 		}
 		builtTOCEntries, updatedAssigns, rebuildTOCErr := templateapply.RebuildManualTOCToNativeField(ctx, outputPath, profile, roleAssignments)
@@ -1621,23 +1916,35 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		}
 		roleAssignments = updatedAssigns
 		if builtTOCEntries > 0 {
+			postDocMutated = true
+			postRebuiltNativeTOC = true
+			postRolesUpdated = true
 			fileprocessor.FormatLogPrintf(ctx, "手敲目录已转换为标准原生 Word TOC 域：生成条目=%d；已启用 updateFields 双重兜底", builtTOCEntries)
 		}
 		if profile != nil && profile.RulePack.DynamicChapterHeader {
-			if _, sbErr := templateapply.ApplyChapterSectionBreaksAndBlankLines(ctx, outputPath, profile); sbErr != nil {
+			sbChanged, sbErr := templateapply.ApplyChapterSectionBreaksAndBlankLines(ctx, outputPath, profile)
+			if sbErr != nil {
 				return nil, fmt.Errorf("apply chapter section breaks and blank lines: %w", sbErr)
 			}
-			if _, stErr := templateapply.InjectCleanRoleStyles(ctx, outputPath, profile); stErr != nil {
+			stChanged, stErr := templateapply.InjectCleanRoleStyles(ctx, outputPath, profile)
+			if stErr != nil {
 				return nil, fmt.Errorf("inject clean role styles: %w", stErr)
 			}
-			if _, dhErr := templateapply.ApplyDynamicPerChapterHeadersAndFooters(ctx, outputPath, profile, 0); dhErr != nil {
+			dhChanged, dhErr := templateapply.ApplyDynamicPerChapterHeadersAndFooters(ctx, outputPath, profile, 0)
+			if dhErr != nil {
 				return nil, fmt.Errorf("apply dynamic per-chapter headers: %w", dhErr)
+			}
+			if sbChanged > 0 || stChanged > 0 || dhChanged > 0 {
+				postDocMutated = true
 			}
 		}
 	}
 	tocTabRepairs, tocTabErr := repairWorkflowTOCPageTabs(outputPath)
 	if tocTabErr != nil {
 		return nil, fmt.Errorf("repair TOC page tabs: %w", tocTabErr)
+	}
+	if len(tocTabRepairs) > 0 {
+		postDocMutated = true
 	}
 	fileprocessor.FormatLogPrintf(ctx, "目录页码制表位修复：清理 %d 项页码前的冲突制表位；保留原右制表位", len(tocTabRepairs))
 	tocReport, tocErr := refreshLocalTOC(ctx, outputPath)
@@ -1654,30 +1961,45 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		result.Status = workflow.StatusManualReview
 		result.VerifyResult.ComplianceStatus = "review_required"
 	}
-	fileprocessor.FormatLogPrintf(ctx, "本地目录页码：条目=%d 已验证=%d 缓存修改=%t 复核原因=%s", tocReport.Entries, tocReport.Verified, tocReport.Changed, tocReport.Reason)
-	if !transplantEnabled && profile != nil && profile.RulePack.DynamicChapterHeader && profile.RulePack.DuplexPageThreshold > 0 && tocReport.PageCount >= profile.RulePack.DuplexPageThreshold {
-		if _, dhErr := templateapply.ApplyDynamicPerChapterHeadersAndFooters(ctx, outputPath, profile, tocReport.PageCount); dhErr != nil {
-			return nil, fmt.Errorf("switch duplex headers for >=%d pages: %w", profile.RulePack.DuplexPageThreshold, dhErr)
-		}
+	if tocReport.Changed {
+		postDocMutated = true
+		postRefreshedTOCPageCache = true
 	}
-	if tocReport.Changed && len(roleAssignments) > 0 {
-		issues, err := templateapply.ValidateRoleFormatPlan(ctx, outputPath, profile, roleAssignments)
-		if err != nil {
-			return nil, fmt.Errorf("validate role targets after pagination: %w", err)
-		}
-		if len(issues) > 0 {
-			result.VerifyResult.RepairableIssues = append(result.VerifyResult.RepairableIssues, verify.Issue{Kind: "post_pagination_role_format", Severity: "warning", Message: fmt.Sprintf("%d role properties or identities failed after TOC refresh", len(issues)), Target: outputPath})
-			result.VerifyResult.Passed = false
-			result.Status = workflow.StatusManualReview
-			result.VerifyResult.ComplianceStatus = "review_required"
+	logReason := tocReport.Reason
+	if logReason == "" && tocErr != nil {
+		logReason = tocErr.Error()
+	}
+	fileprocessor.FormatLogPrintf(ctx, "本地目录页码：条目=%d 已验证=%d 缓存修改=%t 复核原因=%s", tocReport.Entries, tocReport.Verified, tocReport.Changed, logReason)
+	if !transplantEnabled && profile != nil && profile.RulePack.DynamicChapterHeader && profile.RulePack.DuplexPageThreshold > 0 && tocReport.PageCount >= profile.RulePack.DuplexPageThreshold {
+		if dhChanged, dhErr := templateapply.ApplyDynamicPerChapterHeadersAndFooters(ctx, outputPath, profile, tocReport.PageCount); dhErr != nil {
+			return nil, fmt.Errorf("switch duplex headers for >=%d pages: %w", profile.RulePack.DuplexPageThreshold, dhErr)
+		} else if dhChanged > 0 {
+			postDocMutated = true
 		}
 	}
 	if gateRepaired, gateErr := runOnlineRenderLayoutGate(ctx, outputPath, profile, roleAssignments, &result); gateErr != nil {
 		return nil, fmt.Errorf("online render layout gate: %w", gateErr)
 	} else if gateRepaired {
+		postDocMutated = true
 		if postGateAST, astErr := paperast.Extract(outputPath); astErr == nil {
 			writtenAST = postGateAST
 		}
+	}
+	if !transplantEnabled && postDocMutated {
+		verifyFinalPostMutationDeliverable(ctx, postMutationGuardInput{
+			OutputPath:             outputPath,
+			Profile:                profile,
+			Contract:               contract,
+			RoleAssignments:        roleAssignments,
+			PreStruct:              prePostMutationStructure,
+			PreStructErr:           prePostStructErr,
+			PreAST:                 prePostMutationAST,
+			PreASTErr:              prePostASTErr,
+			MergedTables:           postMergedTables,
+			RebuiltNativeTOC:       postRebuiltNativeTOC,
+			RefreshedTOCPageCache:  postRefreshedTOCPageCache,
+			AuthorizedTextRewrites: postAuthorizedRewrites,
+		}, &result)
 	}
 	// No document mutations are allowed beyond this point. Bind all final
 	// evidence to the exact bytes offered for download.
@@ -1717,6 +2039,9 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		return nil, fmt.Errorf("extract final rule audit: %w", finalErr)
 	}
 	fileprocessor.FormatLogPrintf(ctx, "最终目录链接与标题核验：问题=%d", applyTOCIntegrityGate(&result, finalAST.Nodes))
+	if !transplantEnabled && postRolesUpdated && profile != nil && len(roleAssignments) > 0 {
+		roleFormatPlan = templateapply.BuildRoleFormatPlan(profile, roleAssignments)
+	}
 	audit := buildWorkflowRuleAuditWithTOCRepairs(profile, rules, roleFormatPlan, ast, writtenAST, finalAST, finalSHA, visualSHA, visual, tocTitleRepairs)
 	appendCaptionBindingAudit(&audit, outputPath, profile, roleAssignments, finalAST)
 	appendTOCNumberRepairAudit(&audit, tocNumberRepairs, finalAST.Nodes)
@@ -1743,8 +2068,12 @@ func (s *paperWorkflowService) RunJob(ctx context.Context, id string, userID uui
 		stage = workflow.StageVerified
 	}
 	fileprocessor.FormatLogPrintf(ctx, "最终规则审计：文件SHA=%s；规则记录=%d；视觉状态=%s；需复核=%t", finalSHA, len(audit.Entries), audit.VisualStatus, audit.NeedsReview)
-	fileprocessor.FormatLogPrintf(ctx, "规则来源→执行→最终验证：%s", string(result.VerifyResult.RuleAudit))
-	if err := workflow.NewStore(s.db).UpdateJobResult(ctx, job.ID, result.Status, stage, downloadPath, result.VerifyResult); err != nil {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("PAPER_DIAG_LOG_FULL_RULE_AUDIT")), "true") {
+		fileprocessor.FormatLogPrintf(ctx, "规则来源→执行→最终验证：%s", string(result.VerifyResult.RuleAudit))
+	} else {
+		fileprocessor.FormatLogPrintf(ctx, "规则来源→执行→最终验证（摘要）：%s", summarizeRuleAuditForLog(audit))
+	}
+	if err := workflow.NewStore(s.db).UpdateJobResultCAS(ctx, job.ID, workflow.StatusRunning, result.Status, stage, downloadPath, result.VerifyResult); err != nil {
 		return nil, err
 	}
 
@@ -1913,6 +2242,45 @@ func (s *paperWorkflowService) persistWorkflowContracts(ctx context.Context, job
 		}).Error
 }
 
+// updateFooterSectionPagesCache 仅刷新 word/footer*.xml 中 SECTIONPAGES 动态域的缓存文本为真实正文总页数，
+// 并确保 begin 节点带有 w:dirty="true"，同时完整保留动态域指令与 <w:rPr> 字体字号格式。
+func updateFooterSectionPagesCache(outputPath string, total int) (bool, error) {
+	if total <= 0 {
+		return false, nil
+	}
+	pkg, err := ooxmlpkg.Open(outputPath)
+	if err != nil {
+		return false, err
+	}
+	totalStr := strconv.Itoa(total)
+	changed := false
+	for _, name := range pkg.Names() {
+		if !strings.HasPrefix(name, "word/footer") || !strings.HasSuffix(name, ".xml") {
+			continue
+		}
+		content, ok := pkg.Get(name)
+		if !ok {
+			continue
+		}
+		src := string(content)
+		if !strings.Contains(src, "SECTIONPAGES") {
+			continue
+		}
+		updated := sectionPagesCacheFieldPattern.ReplaceAllString(src, `${1} w:dirty="true"${3}`+totalStr+`${5}`)
+		if updated == src {
+			continue
+		}
+		if err := pkg.Set(name, []byte(updated)); err != nil {
+			return false, err
+		}
+		changed = true
+	}
+	if !changed {
+		return false, nil
+	}
+	return true, pkg.Write(outputPath)
+}
+
 func repairRenderedPageFooterTotal(outputPath string, result verify.Result) (bool, error) {
 	if !hasWorkflowIssue(result.RepairableIssues, "render_page_footer_total_mismatch") || result.RenderResult == nil {
 		return false, nil
@@ -1925,6 +2293,7 @@ func repairRenderedPageFooterTotal(outputPath string, result verify.Result) (boo
 	if err != nil {
 		return false, err
 	}
+	totalStr := strconv.Itoa(total)
 	changed := false
 	for _, name := range pkg.Names() {
 		if !strings.HasPrefix(name, "word/footer") || !strings.HasSuffix(name, ".xml") {
@@ -1935,10 +2304,14 @@ func repairRenderedPageFooterTotal(outputPath string, result verify.Result) (boo
 			continue
 		}
 		updated := string(content)
-		if strings.Contains(updated, "NUMPAGES") || strings.Contains(updated, "SECTIONPAGES") {
-			updated = totalPagesFieldBlockPattern.ReplaceAllString(updated, `<w:r><w:t>`+strconv.Itoa(total)+`</w:t></w:r>`)
+		if strings.Contains(updated, "SECTIONPAGES") {
+			// SECTIONPAGES 语义精确等同正文节总页数：刷新缓存并标记 dirty，保留动态域本身。
+			updated = sectionPagesCacheFieldPattern.ReplaceAllString(updated, `${1} w:dirty="true"${3}`+totalStr+`${5}`)
+		} else if strings.Contains(updated, "NUMPAGES") {
+			// NUMPAGES 会连带统计封面/目录，无法直接作为正文页数，故替换为已测得的正文总页数。
+			updated = totalPagesFieldBlockPattern.ReplaceAllString(updated, `<w:r><w:t>`+totalStr+`</w:t></w:r>`)
 		} else {
-			updated = materializedTotalPagePattern.ReplaceAllString(updated, `${1}`+strconv.Itoa(total)+`${2}`)
+			updated = materializedTotalPagePattern.ReplaceAllString(updated, `${1}`+totalStr+`${2}`)
 		}
 		if updated == string(content) {
 			continue
@@ -2421,6 +2794,45 @@ func (s *paperWorkflowService) GetJobForUser(id string, userID uuid.UUID) (*Work
 	return s.getJobView("id = ? AND user_id = ?", jobID, userID)
 }
 
+// GetJobMetaForUser 轻量查询任务元数据（不读取 verify_result_json / result_summary_json 大字段与模板全文），
+// 供 /download-status、/unlock、/download、/preview 等高频接口毫秒级校验归属与产物状态。
+func (s *paperWorkflowService) GetJobMetaForUser(id string, userID uuid.UUID) (*WorkflowJobView, error) {
+	if err := s.validateReady(context.Background()); err != nil {
+		return nil, err
+	}
+	jobID, err := uuid.Parse(id)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidJobID, err)
+	}
+	var job model.PaperWorkflowJob
+	if err := s.db.
+		Select("id", "paper_id", "user_id", "compiled_template_id", "status", "stage", "download_path", "confirmed", "created_at", "updated_at").
+		First(&job, "id = ? AND user_id = ?", jobID, userID).Error; err != nil {
+		return nil, err
+	}
+	view := &WorkflowJobView{
+		ID:                 job.ID,
+		PaperID:            job.PaperID,
+		UserID:             job.UserID,
+		CompiledTemplateID: job.CompiledTemplateID,
+		Status:             job.Status,
+		Stage:              job.Stage,
+		DownloadPath:       job.DownloadPath,
+		Confirmed:          job.Confirmed,
+		CreatedAt:          job.CreatedAt,
+		UpdatedAt:          job.UpdatedAt,
+	}
+	view.DownloadReady = workflowDownloadReady(job)
+	if strings.TrimSpace(view.DownloadPath) != "" {
+		view.DownloadURL = workflowJobDownloadURL(view.ID)
+	}
+	view.PreviewURL = workflowJobPreviewURL(view.ID, workflowPreviewSideOriginal)
+	if view.DownloadReady {
+		view.PreviewCorrectedURL = workflowJobPreviewURL(view.ID, workflowPreviewSideCorrected)
+	}
+	return view, nil
+}
+
 func (s *paperWorkflowService) ConfirmJob(id string, userID uuid.UUID, confirmed bool) (*WorkflowJobView, error) {
 	if err := s.validateReady(context.Background()); err != nil {
 		return nil, err
@@ -2431,15 +2843,27 @@ func (s *paperWorkflowService) ConfirmJob(id string, userID uuid.UUID, confirmed
 		return nil, fmt.Errorf("%w: %v", ErrInvalidJobID, err)
 	}
 
-	// 先校验归属：只能确认自己的 job
+	// 先校验归属（仅取状态校验所需轻量列，避免拉取巨型 verify_result_json）
 	var job model.PaperWorkflowJob
-	if err := s.db.First(&job, "id = ? AND user_id = ?", jobID, userID).Error; err != nil {
+	if err := s.db.Select("id", "status", "stage", "download_path", "confirmed").
+		First(&job, "id = ? AND user_id = ?", jobID, userID).Error; err != nil {
 		return nil, err
 	}
 
-	// 更新确认标记
-	if err := s.db.Model(&job).Update("confirmed", confirmed).Error; err != nil {
-		return nil, err
+	// 状态机闸口：仅终态且存在可交付修正稿（.docx）的任务才允许确认下载
+	if confirmed && !WorkflowJobHasDeliverableArtifact(job.Status, job.Stage, job.DownloadPath) {
+		return nil, fmt.Errorf("%w: status=%s stage=%s", ErrJobNotReadyForConfirm, job.Status, job.Stage)
+	}
+
+	// 更新确认标记（带状态 CAS 防止确认瞬间任务状态已变更）
+	res := s.db.Model(&model.PaperWorkflowJob{}).
+		Where("id = ? AND user_id = ? AND status = ?", jobID, userID, job.Status).
+		Update("confirmed", confirmed)
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return nil, workflow.ErrJobStateConflict
 	}
 
 	return s.getJobView("id = ? AND user_id = ?", jobID, userID)
@@ -2465,20 +2889,18 @@ func (s *paperWorkflowService) GetJobDiffForUser(id string, userID uuid.UUID, op
 		return nil, err
 	}
 
-	view, err := s.getJobView("id = ? AND user_id = ?", jobID, userID)
-	if err != nil {
-		return nil, err
-	}
-
+	summary, _, _ := workflowJobSummaryFromJSON(job.ResultSummaryJSON, job.VerifyResultJSON)
 	ruleAuditJSON := ""
 	if raw := strings.TrimSpace(job.VerifyResultJSON); raw != "" && raw != "{}" {
-		var verifyResult verify.Result
-		if err := json.Unmarshal([]byte(raw), &verifyResult); err == nil {
-			ruleAuditJSON = string(verifyResult.RuleAudit)
+		var onlyAudit struct {
+			RuleAudit json.RawMessage `json:"rule_audit"`
+		}
+		if err := json.Unmarshal([]byte(raw), &onlyAudit); err == nil {
+			ruleAuditJSON = string(onlyAudit.RuleAudit)
 		}
 	}
 
-	page := BuildWorkflowDiffPage(job.ID.String(), ruleAuditJSON, view.Summary, opts.Category, opts.Severity, opts.Page, opts.PageSize)
+	page := BuildWorkflowDiffPage(job.ID.String(), ruleAuditJSON, summary, opts.Category, opts.Severity, opts.Page, opts.PageSize)
 	return &page, nil
 }
 
@@ -3240,8 +3662,15 @@ func isASCIIWhitespace(b byte) bool {
 func (s *paperWorkflowService) getJobView(query any, args ...any) (*WorkflowJobView, error) {
 	var job model.PaperWorkflowJob
 	conds := append([]any{query}, args...)
-	// Preload 论文与编译模板：job 视图要带标题/大小/学校模板名，避免前端二次请求。
-	if err := s.db.Preload("Paper").Preload("CompiledTemplate").First(&job, conds...).Error; err != nil {
+	// Preload 论文与编译模板轻量列：避免拉取无关大字段，同时减少二次查询。
+	if err := s.db.
+		Preload("Paper", func(db *gorm.DB) *gorm.DB {
+			return db.Select("id", "title", "file_name", "file_size", "file_type")
+		}).
+		Preload("CompiledTemplate", func(db *gorm.DB) *gorm.DB {
+			return db.Select("id", "school_id", "template_name", "template_version")
+		}).
+		First(&job, conds...).Error; err != nil {
 		return nil, err
 	}
 
@@ -3272,32 +3701,91 @@ func (s *paperWorkflowService) getJobView(query any, args ...any) (*WorkflowJobV
 	if view.DownloadReady {
 		view.PreviewCorrectedURL = workflowJobPreviewURL(view.ID, workflowPreviewSideCorrected)
 	}
-	view.Summary, view.HasDiff, view.VerifyPass = workflowJobSummaryFromJSON(job.ResultSummaryJSON, job.VerifyResultJSON)
-	var verification verify.Result
-	if err := json.Unmarshal([]byte(job.VerifyResultJSON), &verification); err == nil {
-		view.FormatCompliance = verification.FormatCompliance
-		if job.Status == string(workflow.StatusFailed) {
-			if msg := strings.TrimSpace(verification.ComplianceReason); msg != "" {
-				view.ErrorMessage = msg
-			} else if len(verification.FatalIssues) > 0 {
-				view.ErrorMessage = strings.TrimSpace(verification.FatalIssues[0].Message)
-			}
-		}
-	}
+	view.Summary, view.HasDiff, view.VerifyPass, view.FormatCompliance, view.ErrorMessage = projectJobViewVerifyResult(job.Status, job.ResultSummaryJSON, job.VerifyResultJSON)
 	if view.Summary != nil && view.PageCount == 0 {
 		view.PageCount = view.Summary.PageCount
 	}
 	return view, nil
 }
 
-// workflowDownloadReady reports whether a generated DOCX artifact exists.
-// Manual review is an analysis state, not a file-access state.
+// verifyResultViewProjection 仅解码任务视图所需的标量/诊断字段，跳过巨型 rule_audit 字节拷贝。
+type verifyResultViewProjection struct {
+	Passed           bool                `json:"passed"`
+	ComplianceReason string              `json:"compliance_reason,omitempty"`
+	RepairableIssues []json.RawMessage   `json:"repairable_issues,omitempty"`
+	FatalIssues      []verify.Issue      `json:"fatal_issues,omitempty"`
+	Warnings         []json.RawMessage   `json:"warnings,omitempty"`
+	FormatCompliance *formatcheck.Report `json:"format_compliance,omitempty"`
+	RenderResult     *struct {
+		PageCount int `json:"page_count"`
+	} `json:"render_result,omitempty"`
+}
+
+func projectJobViewVerifyResult(status, summaryJSON, verifyJSON string) (*WorkflowJobSummary, bool, bool, *formatcheck.Report, string) {
+	var summary WorkflowJobSummary
+	hasSummary := false
+	if raw := strings.TrimSpace(summaryJSON); raw != "" && raw != "{}" {
+		if err := json.Unmarshal([]byte(raw), &summary); err == nil {
+			hasSummary = true
+		}
+	}
+	var (
+		hasDiff    bool
+		verifyPass bool
+		compliance *formatcheck.Report
+		errMsg     string
+	)
+	if raw := strings.TrimSpace(verifyJSON); raw != "" && raw != "{}" {
+		var proj verifyResultViewProjection
+		if err := json.Unmarshal([]byte(raw), &proj); err == nil {
+			verifyPass = proj.Passed
+			hasDiff = len(proj.RepairableIssues) > 0 || len(proj.FatalIssues) > 0 || len(proj.Warnings) > 0
+			compliance = proj.FormatCompliance
+			if proj.RenderResult != nil && summary.PageCount == 0 {
+				summary.PageCount = proj.RenderResult.PageCount
+			}
+			if status == string(workflow.StatusFailed) {
+				if msg := strings.TrimSpace(proj.ComplianceReason); msg != "" {
+					errMsg = msg
+				} else if len(proj.FatalIssues) > 0 {
+					errMsg = strings.TrimSpace(proj.FatalIssues[0].Message)
+				}
+			}
+		}
+	}
+	if summary.Passed {
+		verifyPass = true
+	}
+	if !hasSummary && summary.PageCount == 0 && !verifyPass {
+		return nil, hasDiff, verifyPass, compliance, errMsg
+	}
+	return &summary, hasDiff, verifyPass, compliance, errMsg
+}
+
+// WorkflowJobHasDeliverableArtifact 统一判定工作流任务是否已进入可交付终态且产物路径为 .docx。
+// 允许 verified_pass/verified 与 manual_review/manual_review 两种终态，拒绝上传中/补丁中/失败等中间状态。
+func WorkflowJobHasDeliverableArtifact(status, stage, downloadPath string) bool {
+	cleanedPath := strings.TrimSpace(downloadPath)
+	if cleanedPath == "" || !strings.EqualFold(filepath.Ext(cleanedPath), ".docx") {
+		return false
+	}
+	switch workflow.Status(strings.TrimSpace(status)) {
+	case workflow.StatusVerifiedPass:
+		return strings.TrimSpace(stage) == workflow.StageVerified
+	case workflow.StatusManualReview:
+		return strings.TrimSpace(stage) == workflow.StageManualReview
+	default:
+		return false
+	}
+}
+
+// workflowDownloadReady 检查任务是否具备可下载的终态 .docx 产物文件。
 func workflowDownloadReady(job model.PaperWorkflowJob) bool {
-	if strings.TrimSpace(job.DownloadPath) == "" {
+	if !WorkflowJobHasDeliverableArtifact(job.Status, job.Stage, job.DownloadPath) {
 		return false
 	}
 	info, err := os.Stat(job.DownloadPath)
-	return err == nil && !info.IsDir() && strings.EqualFold(filepath.Ext(job.DownloadPath), ".docx")
+	return err == nil && !info.IsDir()
 }
 
 func workflowJobDownloadURL(id uuid.UUID) string {
@@ -3317,38 +3805,8 @@ func workflowJobPreviewURL(id uuid.UUID, side string) string {
 // workflowJobSummaryFromJSON 读取聚合统计；老任务没有 result_summary_json，
 // 退化为只从 verify_result_json 里取 page_count / passed，绝不现场重算统计。
 func workflowJobSummaryFromJSON(summaryJSON, verifyJSON string) (*WorkflowJobSummary, bool, bool) {
-	var summary WorkflowJobSummary
-	hasSummary := false
-	if raw := strings.TrimSpace(summaryJSON); raw != "" && raw != "{}" {
-		if err := json.Unmarshal([]byte(raw), &summary); err == nil {
-			hasSummary = true
-		}
-	}
-
-	hasDiff := false
-	verifyPass := false
-	if raw := strings.TrimSpace(verifyJSON); raw != "" && raw != "{}" {
-		var verifyResult verify.Result
-		if err := json.Unmarshal([]byte(raw), &verifyResult); err == nil {
-			verifyPass = verifyResult.Passed
-			hasDiff = len(verifyResult.RepairableIssues) > 0 || len(verifyResult.FatalIssues) > 0 || len(verifyResult.Warnings) > 0
-			if verifyResult.RenderResult != nil && summary.PageCount == 0 {
-				summary.PageCount = verifyResult.RenderResult.PageCount
-			}
-		}
-	}
-	// 聚合统计里的 passed 是判定结论；verify_result_json 缺失或为空时以它为准，
-	// 避免前端拿到 summary.passed=true 却看到 verify_passed=false 的自相矛盾。
-	if summary.Passed {
-		verifyPass = true
-	}
-	if !hasSummary {
-		if summary.PageCount == 0 && !verifyPass {
-			return nil, hasDiff, verifyPass
-		}
-		return &summary, hasDiff, verifyPass
-	}
-	return &summary, hasDiff, verifyPass
+	summary, hasDiff, verifyPass, _, _ := projectJobViewVerifyResult("", summaryJSON, verifyJSON)
+	return summary, hasDiff, verifyPass
 }
 
 func workflowJSON(value any) (string, error) {

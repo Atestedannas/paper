@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
 	"github.com/paper-format-checker/backend/internal/core/roleclassify"
@@ -469,42 +470,75 @@ func intToChineseChapterNumber(n int) string {
 	}
 }
 
-// rewriteSimpleParagraphPreservingBookmarks 在不含复杂域/公式/图片/脚注的普通标题或题注段落上，
-// 100% 保留段落开闭标签（含 w14:paraId）、<w:pPr>、全部 <w:bookmarkStart>/<w:bookmarkEnd> 与首个文本 Run 的 <w:rPr>，
-// 安全地将可见文本更新为 transform 返回的新文本。
+type paraTextSlice struct {
+	tagStart  int
+	tagEnd    int
+	text      string
+	runeStart int
+	runeEnd   int
+	rPrCanon  string
+	bmEpoch   int
+}
+
+type runeEdit struct {
+	oldStart int
+	oldEnd   int
+	newRunes []rune
+}
+
+// rewriteSimpleParagraphPreservingBookmarks 在不含复杂域/公式/图片/脚注/超链接/修订/批注/内容控件的段落上，
+// 通过就地 <w:t> 最小编辑块替换更新可见文本：
+// - 100% 原字节保留所有未改动 Run 及其局部 <w:rPr>（斜体刊名、加粗关键词前缀等）；
+// - 100% 原地保留全部 <w:bookmarkStart>/<w:bookmarkEnd> 位置；
+// - 若某个编辑块横跨不同 <w:rPr> 或书签边界，fail-closed 跳过整段修改，绝不压平混排样式或破坏书签范围。
 func rewriteSimpleParagraphPreservingBookmarks(paraXML string, transform func(visible string) (string, bool)) (string, string, string, bool) {
-	for _, blocked := range []string{"<w:fldChar", "<w:instrText", "<w:fldSimple", "<m:oMath", "<w:drawing", "<w:pict", "<w:footnoteReference", "<w:endnoteReference", "<w:numPr"} {
+	for _, blocked := range []string{
+		"<w:fldChar",
+		"<w:instrText",
+		"<w:fldSimple",
+		"<m:oMath",
+		"<w:drawing",
+		"<w:pict",
+		"<w:footnoteReference",
+		"<w:endnoteReference",
+		"<w:numPr",
+		"<w:hyperlink",
+		"<w:ins ",
+		"<w:ins>",
+		"<w:del ",
+		"<w:del>",
+		"<w:commentRange",
+		"<w:commentReference",
+		"<w:sdt",
+	} {
 		if strings.Contains(paraXML, blocked) {
 			return paraXML, "", "", false
 		}
 	}
-	beforeVis := strings.TrimSpace(paragraphPlainText(paraXML))
-	if beforeVis == "" {
-		return paraXML, "", "", false
-	}
-	afterVis, changed := transform(beforeVis)
-	if !changed || strings.TrimSpace(afterVis) == "" || strings.TrimSpace(afterVis) == beforeVis {
+	if !strings.HasSuffix(strings.TrimSpace(paraXML), "</w:p>") {
 		return paraXML, "", "", false
 	}
 
-	// 验证段落结构合法且提取 pPr、书签标签与首个有效 rPr
 	decoder := xml.NewDecoder(strings.NewReader(paraXML))
 	var (
-		depth       int
-		openPTagEnd = -1
-		pPrRaw      string
-		firstRPrRaw string
-		bookmarks   []string
-	)
-	pOpenIdx := strings.Index(paraXML, ">")
-	if pOpenIdx < 0 || !strings.HasSuffix(strings.TrimSpace(paraXML), "</w:p>") {
-		return paraXML, "", "", false
-	}
-	openPTagEnd = pOpenIdx + 1
+		depth    int
+		bmEpoch  int
+		inRun    bool
+		runDepth int
+		runRPr   string
+		slices   []paraTextSlice
 
-	var elemStart int
-	var elemDepth int
-	var elemLocal string
+		capturingRPr  bool
+		rPrStart      int
+		rPrDepth      int
+		inT           bool
+		tStart        int
+		tDepth        int
+		tBuf          strings.Builder
+		totalRunes    int
+		rawTextJoined strings.Builder
+	)
+
 	for {
 		offsetBefore := int(decoder.InputOffset())
 		tok, err := decoder.Token()
@@ -517,55 +551,289 @@ func rewriteSimpleParagraphPreservingBookmarks(paraXML string, transform func(vi
 		switch el := tok.(type) {
 		case xml.StartElement:
 			depth++
-			if depth == 2 && (el.Name.Local == "pPr" || el.Name.Local == "bookmarkStart" || el.Name.Local == "bookmarkEnd") {
-				elemStart = offsetBefore
-				elemDepth = depth
-				elemLocal = el.Name.Local
-			} else if depth == 3 && el.Name.Local == "rPr" && firstRPrRaw == "" {
-				elemStart = offsetBefore
-				elemDepth = depth
-				elemLocal = "rPr"
+			if depth == 2 {
+				switch el.Name.Local {
+				case "r":
+					inRun = true
+					runDepth = depth
+					runRPr = ""
+				case "bookmarkStart", "bookmarkEnd":
+					bmEpoch++
+				}
+			} else if inRun && depth == runDepth+1 {
+				switch el.Name.Local {
+				case "rPr":
+					capturingRPr = true
+					rPrStart = offsetBefore
+					rPrDepth = depth
+				case "t":
+					inT = true
+					tStart = offsetBefore
+					tDepth = depth
+					tBuf.Reset()
+				case "lastRenderedPageBreak":
+					// 允许 Word 分页提示标记
+				default:
+					// 跳过含 Run 内制表符/软换行/回车/符号等非文本子元素的段落，避免丢失语义
+					return paraXML, "", "", false
+				}
+			}
+		case xml.CharData:
+			if inT {
+				tBuf.Write(el)
 			}
 		case xml.EndElement:
-			if elemLocal != "" && depth == elemDepth && el.Name.Local == elemLocal {
-				offsetAfter := int(decoder.InputOffset())
-				frag := paraXML[elemStart:offsetAfter]
-				switch elemLocal {
-				case "pPr":
-					pPrRaw = frag
-				case "rPr":
-					if firstRPrRaw == "" {
-						firstRPrRaw = frag
-					}
-				case "bookmarkStart", "bookmarkEnd":
-					bookmarks = append(bookmarks, frag)
-				}
-				elemLocal = ""
+			offsetAfter := int(decoder.InputOffset())
+			if capturingRPr && depth == rPrDepth && el.Name.Local == "rPr" {
+				runRPr = strings.Join(strings.Fields(paraXML[rPrStart:offsetAfter]), " ")
+				capturingRPr = false
+			}
+			if inT && depth == tDepth && el.Name.Local == "t" {
+				txt := tBuf.String()
+				rLen := len([]rune(txt))
+				slices = append(slices, paraTextSlice{
+					tagStart:  tStart,
+					tagEnd:    offsetAfter,
+					text:      txt,
+					runeStart: totalRunes,
+					runeEnd:   totalRunes + rLen,
+					rPrCanon:  runRPr,
+					bmEpoch:   bmEpoch,
+				})
+				totalRunes += rLen
+				rawTextJoined.WriteString(txt)
+				inT = false
+			}
+			if inRun && depth == runDepth && el.Name.Local == "r" {
+				inRun = false
 			}
 			depth--
 		}
 	}
 
-	var startBookmarks, endBookmarks strings.Builder
-	for _, bm := range bookmarks {
-		if strings.Contains(bm, "bookmarkStart") {
-			startBookmarks.WriteString(bm)
+	if len(slices) == 0 {
+		return paraXML, "", "", false
+	}
+	beforeRaw := rawTextJoined.String()
+	beforeVis := strings.TrimSpace(beforeRaw)
+	if beforeVis == "" {
+		return paraXML, "", "", false
+	}
+	afterVis, changed := transform(beforeVis)
+	afterVis = strings.TrimSpace(afterVis)
+	if !changed || afterVis == "" || afterVis == beforeVis {
+		return paraXML, "", "", false
+	}
+
+	beforeRunes := []rune(beforeRaw)
+	// 计算 beforeRaw 中去除前后空白的区间，保留段落外围可能存在的前导/尾随空白
+	trimStart := 0
+	for trimStart < len(beforeRunes) && unicode.IsSpace(beforeRunes[trimStart]) {
+		trimStart++
+	}
+	trimEnd := len(beforeRunes)
+	for trimEnd > trimStart && unicode.IsSpace(beforeRunes[trimEnd-1]) {
+		trimEnd--
+	}
+	afterRunes := make([]rune, 0, trimStart+len([]rune(afterVis))+(len(beforeRunes)-trimEnd))
+	afterRunes = append(afterRunes, beforeRunes[:trimStart]...)
+	afterRunes = append(afterRunes, []rune(afterVis)...)
+	afterRunes = append(afterRunes, beforeRunes[trimEnd:]...)
+
+	edits := computeRuneEdits(beforeRunes, afterRunes)
+	if len(edits) == 0 {
+		return paraXML, "", "", false
+	}
+
+	// 将每条 edit 映射到具体 <w:t> slice；若跨不同 rPr 或书签边界，fail-closed 放弃重写。
+	sliceEdits := make([][]runeEdit, len(slices))
+	for _, ed := range edits {
+		var hitIdx []int
+		if ed.oldStart == ed.oldEnd {
+			// 纯插入：优先落入包含该偏移的 slice，或贴合前一个 slice 末尾
+			pos := ed.oldStart
+			target := -1
+			for i, s := range slices {
+				if pos >= s.runeStart && pos <= s.runeEnd {
+					target = i
+					// 若正好落在边界，优先与前一 slice 同样式或非空 slice
+					if pos == s.runeStart && i > 0 && slices[i-1].runeEnd == pos {
+						target = i - 1
+					}
+					break
+				}
+			}
+			if target < 0 {
+				target = len(slices) - 1
+			}
+			hitIdx = []int{target}
 		} else {
-			endBookmarks.WriteString(bm)
+			for i, s := range slices {
+				if s.runeEnd > ed.oldStart && s.runeStart < ed.oldEnd {
+					hitIdx = append(hitIdx, i)
+				}
+			}
+		}
+		if len(hitIdx) == 0 {
+			return paraXML, "", "", false
+		}
+		first := slices[hitIdx[0]]
+		for _, idx := range hitIdx[1:] {
+			if slices[idx].rPrCanon != first.rPrCanon || slices[idx].bmEpoch != first.bmEpoch {
+				// 编辑块横跨不同 Run 样式或书签边界，拒绝压平以保护局部样式与书签覆盖范围
+				return paraXML, "", "", false
+			}
+		}
+		for k, idx := range hitIdx {
+			s := slices[idx]
+			localStart := ed.oldStart - s.runeStart
+			if localStart < 0 {
+				localStart = 0
+			}
+			localEnd := ed.oldEnd - s.runeStart
+			sLen := s.runeEnd - s.runeStart
+			if localEnd > sLen {
+				localEnd = sLen
+			}
+			var repl []rune
+			if k == 0 {
+				repl = ed.newRunes
+			}
+			sliceEdits[idx] = append(sliceEdits[idx], runeEdit{
+				oldStart: localStart,
+				oldEnd:   localEnd,
+				newRunes: repl,
+			})
 		}
 	}
 
-	escaped := html.EscapeString(afterVis)
-	tTag := `<w:t>` + escaped + `</w:t>`
-	if strings.Contains(afterVis, "  ") || strings.HasPrefix(afterVis, " ") || strings.HasSuffix(afterVis, " ") {
-		tTag = `<w:t xml:space="preserve">` + escaped + `</w:t>`
+	// 按字节偏移逆序就地替换发生变化的 <w:t> 标签
+	var out strings.Builder
+	type xmlReplacement struct {
+		start int
+		end   int
+		xml   string
+	}
+	var reps []xmlReplacement
+	for i, s := range slices {
+		if len(sliceEdits[i]) == 0 {
+			continue
+		}
+		nextText := applyRuneEdits([]rune(s.text), sliceEdits[i])
+		if nextText == s.text {
+			continue
+		}
+		reps = append(reps, xmlReplacement{
+			start: s.tagStart,
+			end:   s.tagEnd,
+			xml:   formatWTElement(nextText),
+		})
+	}
+	if len(reps) == 0 {
+		return paraXML, "", "", false
+	}
+	out.Grow(len(paraXML) + 32)
+	cursor := 0
+	for _, r := range reps {
+		out.WriteString(paraXML[cursor:r.start])
+		out.WriteString(r.xml)
+		cursor = r.end
+	}
+	out.WriteString(paraXML[cursor:])
+	return out.String(), beforeVis, afterVis, true
+}
+
+func formatWTElement(text string) string {
+	escaped := html.EscapeString(text)
+	if text == "" {
+		return `<w:t></w:t>`
+	}
+	if strings.Contains(text, "  ") || strings.HasPrefix(text, " ") || strings.HasSuffix(text, " ") ||
+		strings.Contains(text, "\t") || strings.HasPrefix(text, "\u3000") || strings.HasSuffix(text, "\u3000") {
+		return `<w:t xml:space="preserve">` + escaped + `</w:t>`
+	}
+	return `<w:t>` + escaped + `</w:t>`
+}
+
+func applyRuneEdits(src []rune, edits []runeEdit) string {
+	var out []rune
+	cursor := 0
+	for _, ed := range edits {
+		if ed.oldStart < cursor {
+			continue
+		}
+		out = append(out, src[cursor:ed.oldStart]...)
+		out = append(out, ed.newRunes...)
+		cursor = ed.oldEnd
+	}
+	out = append(out, src[cursor:]...)
+	return string(out)
+}
+
+func computeRuneEdits(before, after []rune) []runeEdit {
+	lcp := 0
+	for lcp < len(before) && lcp < len(after) && before[lcp] == after[lcp] {
+		lcp++
+	}
+	lcs := 0
+	for lcs < len(before)-lcp && lcs < len(after)-lcp && before[len(before)-1-lcs] == after[len(after)-1-lcs] {
+		lcs++
+	}
+	if lcp == len(before) && lcp == len(after) {
+		return nil
+	}
+	midA := before[lcp : len(before)-lcs]
+	midB := after[lcp : len(after)-lcs]
+	m, n := len(midA), len(midB)
+	if m == 0 || n == 0 || m*n > 250000 {
+		return []runeEdit{{
+			oldStart: lcp,
+			oldEnd:   len(before) - lcs,
+			newRunes: append([]rune(nil), midB...),
+		}}
 	}
 
-	rebuilt := paraXML[:openPTagEnd] +
-		pPrRaw +
-		startBookmarks.String() +
-		`<w:r>` + firstRPrRaw + tTag + `</w:r>` +
-		endBookmarks.String() +
-		`</w:p>`
-	return rebuilt, beforeVis, strings.TrimSpace(afterVis), true
+	// 标准 LCS DP 计算字符级公共锚点，将相邻变动合并为最小连续 runeEdit。
+	dp := make([][]int, m+1)
+	for i := range dp {
+		dp[i] = make([]int, n+1)
+	}
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if midA[i] == midB[j] {
+				dp[i][j] = dp[i+1][j+1] + 1
+			} else if dp[i+1][j] >= dp[i][j+1] {
+				dp[i][j] = dp[i+1][j]
+			} else {
+				dp[i][j] = dp[i][j+1]
+			}
+		}
+	}
+
+	var edits []runeEdit
+	i, j := 0, 0
+	for i < m || j < n {
+		if i < m && j < n && midA[i] == midB[j] {
+			i++
+			j++
+			continue
+		}
+		startI, startJ := i, j
+		for i < m || j < n {
+			if i < m && j < n && midA[i] == midB[j] {
+				break
+			}
+			if i < m && (j == n || dp[i+1][j] >= dp[i][j+1]) {
+				i++
+			} else if j < n {
+				j++
+			}
+		}
+		edits = append(edits, runeEdit{
+			oldStart: lcp + startI,
+			oldEnd:   lcp + i,
+			newRunes: append([]rune(nil), midB[startJ:j]...),
+		})
+	}
+	return edits
 }

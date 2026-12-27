@@ -173,6 +173,39 @@ func TestGraftFrontMatter_SimpleCoverWithoutEmblem_RebuiltAndHeaderFilled(t *tes
 	}
 }
 
+func TestFillCoverElements_ExtendedPlaceholdersAndTextBox(t *testing.T) {
+	coverElems := []string{
+		`<w:p><w:r><w:t>20XX年XX月</w:t></w:r></w:p>`,
+		`<w:p><w:r><w:t>二〇二X年</w:t></w:r></w:p>`,
+		`<w:p><w:r><w:t>[请在此填写副标题]</w:t></w:r></w:p>`,
+		`<w:p><w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>姓名：___</w:t></w:r></w:p><w:p><w:r><w:t>学号：___</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r></w:p>`,
+	}
+	fields := map[string]string{
+		"date":       "2026年5月",
+		"author":     "张三",
+		"student_id": "20220001",
+	}
+	filled, _ := fillCoverElements(coverElems, nil, fields)
+	joined := strings.Join(filled, "\n")
+	if !strings.Contains(joined, "2026年5月") {
+		t.Fatalf("expected date placeholder replaced with 2026年5月, got: %s", joined)
+	}
+	if strings.Contains(joined, "20XX") || strings.Contains(joined, "请在此填写副标题") {
+		t.Fatalf("expected generic placeholders cleaned, got: %s", joined)
+	}
+	if !strings.Contains(joined, "姓名：张三") || !strings.Contains(joined, "学号：20220001") {
+		t.Fatalf("expected textbox fields replaced, got: %s", joined)
+	}
+
+	// 验证扩展后的页眉占位符正则
+	if !headerPlaceholderYearRegex.MatchString("XXXX届") || !headerPlaceholderYearRegex.MatchString("20XX 届") {
+		t.Fatalf("headerPlaceholderYearRegex failed to match extended year placeholders")
+	}
+	if !headerPlaceholderMajorRegex.MatchString("××××专业") || !headerPlaceholderMajorRegex.MatchString("请填写专业") {
+		t.Fatalf("headerPlaceholderMajorRegex failed to match extended major placeholders")
+	}
+}
+
 func TestGraftFrontMatter_CompleteCoverMatchingTemplate_StyledInPlace(t *testing.T) {
 	ctx := context.Background()
 	tplPath := filepath.Join(t.TempDir(), "school_template.docx")

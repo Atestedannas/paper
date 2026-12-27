@@ -145,7 +145,7 @@ def page_label(text):
     if value and (value.isupper() or value.islower()) and ROMAN.fullmatch(value.upper()):
         return value
     match = re.fullmatch(r"第([1-9][0-9]*)页共([1-9][0-9]*)页", value)
-    if match and int(match[1]) <= int(match[2]):
+    if match:
         return match[1]
     raise Unavailable("printed_footer_page_label_missing_or_ambiguous")
 

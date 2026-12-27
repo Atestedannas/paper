@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
 	"github.com/paper-format-checker/backend/internal/database"
 	"github.com/paper-format-checker/backend/internal/model"
 	"github.com/paper-format-checker/backend/internal/service"
@@ -106,8 +107,9 @@ func (h *AdminUniversityHandler) GetUniversities(c *gin.Context) {
 	db := database.DB.Model(&model.University{})
 
 	if q != "" {
-		like := "%" + q + "%"
-		db = db.Where("name LIKE ? OR abbr LIKE ?", like, like)
+		if cond, args := database.BuildMultiColSearch(database.DB, []string{"name", "abbr"}, q); cond != "" {
+			db = db.Where(cond, args...)
+		}
 	}
 	if subject != "" {
 		db = db.Where("EXISTS (SELECT 1 FROM format_templates ft WHERE ft.university_id = universities.id AND ft.subject = ?)", subject)
@@ -547,7 +549,12 @@ func (h *AdminUniversityHandler) ParseTemplate(c *gin.Context) {
 	}
 
 	// 2. 检查文件类型
-	ext := strings.ToLower(filepath.Ext(file.Filename))
+	safeName, nameErr := sanitizeUploadedFilename(file.Filename)
+	if nameErr != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, "无效的文件名", "文件名包含非法路径字符")
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(safeName))
 	if ext != ".docx" {
 		utils.ErrorResponse(c, http.StatusBadRequest, "不支持的文件类型", "仅支持 .docx 文件")
 		return
@@ -559,20 +566,35 @@ func (h *AdminUniversityHandler) ParseTemplate(c *gin.Context) {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "创建临时目录失败", err.Error())
 		return
 	}
+	absTempDir, err := filepath.Abs(tempDir)
+	if err != nil {
+		utils.ErrorResponse(c, http.StatusInternalServerError, "解析临时目录失败", err.Error())
+		return
+	}
 
-	filename := fmt.Sprintf("%s_%s", uuid.New().String(), file.Filename)
-	filePath := filepath.Join(tempDir, filename)
+	filename := fmt.Sprintf("%s_%s", uuid.New().String(), safeName)
+	filePath := filepath.Join(absTempDir, filename)
+	absFilePath, err := filepath.Abs(filePath)
+	if err != nil || !pathWithinRoot(absFilePath, absTempDir) {
+		utils.ErrorResponse(c, http.StatusBadRequest, "非法的文件路径", "")
+		return
+	}
 
-	if err := c.SaveUploadedFile(file, filePath); err != nil {
+	if err := c.SaveUploadedFile(file, absFilePath); err != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "保存文件失败", err.Error())
 		return
 	}
 	// 解析完成后删除临时文件
-	defer os.Remove(filePath)
+	defer os.Remove(absFilePath)
+
+	if err := ooxmlpkg.Validate(absFilePath); err != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, "模板文件无效或已损坏", err.Error())
+		return
+	}
 
 	// 4. 调用服务解析模板
 	svc := service.NewTemplateParserService()
-	standard, err := svc.ParseTemplateFromFile(filePath)
+	standard, err := svc.ParseTemplateFromFile(absFilePath)
 	if err != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "解析模板失败", err.Error())
 		return

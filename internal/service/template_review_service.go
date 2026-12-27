@@ -33,6 +33,48 @@ type TemplateReviewItem struct {
 	Suggestions    []string `json:"suggestions,omitempty"`
 }
 
+// TemplateReviewSummary 是上传 .docx 模板后立即返回给前端的轻量规则审核摘要。
+type TemplateReviewSummary struct {
+	TemplateID         uuid.UUID            `json:"template_id"`
+	Confidence         float64              `json:"confidence"`
+	NeedsReview        bool                 `json:"needs_review"`
+	MissingCount       int                  `json:"missing_count"`
+	ConflictCount      int                  `json:"conflict_count"`
+	LowConfidenceCount int                  `json:"low_confidence_count"`
+	ReviewItems        []TemplateReviewItem `json:"review_items"`
+	ReviewEndpoint     string               `json:"review_endpoint"`
+}
+
+// BuildTemplateReviewSummary 基于已提取的模板画像统计缺失、冲突与低置信项，生成前端审核提示摘要。
+func BuildTemplateReviewSummary(templateID uuid.UUID, profile *templateprofile.Profile) TemplateReviewSummary {
+	items := CollectTemplateReviewItems(profile)
+	var missingCount, conflictCount, lowConfCount int
+	for _, item := range items {
+		switch item.Status {
+		case "missing":
+			missingCount++
+		case "conflict":
+			conflictCount++
+		case "low_confidence":
+			lowConfCount++
+		}
+	}
+	conf := 0.0
+	if profile != nil {
+		conf = profile.Confidence
+	}
+	return TemplateReviewSummary{
+		TemplateID:         templateID,
+		Confidence:         conf,
+		NeedsReview:        len(items) > 0 || conf < 0.85,
+		MissingCount:       missingCount,
+		ConflictCount:      conflictCount,
+		LowConfidenceCount: lowConfCount,
+		ReviewItems:        items,
+		ReviewEndpoint:     fmt.Sprintf("/api/v2/paper/templates/%s/profile", templateID.String()),
+	}
+}
+
 // TemplateProfileReviewView 是展示给前端规则确认界面的完整数据结构。
 type TemplateProfileReviewView struct {
 	TemplateID            uuid.UUID                `json:"template_id"`
@@ -286,6 +328,7 @@ func (s *paperWorkflowService) GetTemplateProfileForReview(ctx context.Context, 
 	if err != nil {
 		return nil, fmt.Errorf("extract template profile: %w", err)
 	}
+	templateprofile.ApplyExemplarClusterAndPrecedence(profile, templatePath, "")
 	overrides, hasConfirmed := loadConfirmedTemplateOverrides(tpl.FormatRules)
 	if hasConfirmed {
 		applyConfirmedOverridesToProfile(profile, overrides)
@@ -335,6 +378,7 @@ func (s *paperWorkflowService) ConfirmTemplateProfile(ctx context.Context, input
 	if err != nil {
 		return nil, fmt.Errorf("extract template profile: %w", err)
 	}
+	templateprofile.ApplyExemplarClusterAndPrecedence(profile, templatePath, "")
 
 	existing, hasExisting := loadConfirmedTemplateOverrides(tpl.FormatRules)
 	mergedOverrides := mergeConfirmedOverrides(existing, hasExisting, input)

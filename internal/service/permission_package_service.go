@@ -76,8 +76,9 @@ func (s *permissionPackageService) GetPackages(query string, page, pageSize int)
 	db := database.DB.Model(&model.PermissionPackage{})
 
 	if query != "" {
-		db = db.Where("name LIKE ? OR code LIKE ? OR description LIKE ?",
-			"%"+query+"%", "%"+query+"%", "%"+query+"%")
+		if cond, args := database.BuildMultiColSearch(database.DB, []string{"name", "code", "description"}, query); cond != "" {
+			db = db.Where(cond, args...)
+		}
 	}
 
 	if err := db.Count(&total).Error; err != nil {

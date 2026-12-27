@@ -230,6 +230,7 @@ type PageSetupRule struct {
 type RulePack struct {
 	CitationStyle              string   `json:"citation_style,omitempty"`
 	ReferenceStandard          string   `json:"reference_standard,omitempty"`
+	ReferencePunctuationMode   string   `json:"reference_punctuation_mode,omitempty"`
 	FigureNumbering            string   `json:"figure_numbering,omitempty"`
 	TableNumbering             string   `json:"table_numbering,omitempty"`
 	FormulaNumbering           string   `json:"formula_numbering,omitempty"`
@@ -241,6 +242,10 @@ type RulePack struct {
 	TitleMaxENWords            int      `json:"title_max_en_words,omitempty"`
 	KeywordMin                 int      `json:"keyword_min,omitempty"`
 	KeywordMax                 int      `json:"keyword_max,omitempty"`
+	KeywordSeparatorCN         string   `json:"keyword_separator_cn,omitempty"`
+	KeywordSeparatorEN         string   `json:"keyword_separator_en,omitempty"`
+	KeywordLabelCN             string   `json:"keyword_label_cn,omitempty"`
+	KeywordLabelEN             string   `json:"keyword_label_en,omitempty"`
 	HeadingNumbering           string   `json:"heading_numbering,omitempty"`
 	BodyMinChars               int      `json:"body_min_chars,omitempty"`
 	ReferenceMinCount          int      `json:"reference_min_count,omitempty"`
@@ -1959,6 +1964,9 @@ func mergeRulePack(base RulePack, override RulePack) RulePack {
 	if override.ReferenceStandard != "" {
 		base.ReferenceStandard = override.ReferenceStandard
 	}
+	if override.ReferencePunctuationMode != "" {
+		base.ReferencePunctuationMode = override.ReferencePunctuationMode
+	}
 	if override.FigureNumbering != "" {
 		base.FigureNumbering = override.FigureNumbering
 	}
@@ -1991,6 +1999,18 @@ func mergeRulePack(base RulePack, override RulePack) RulePack {
 	}
 	if override.KeywordMax > 0 {
 		base.KeywordMax = override.KeywordMax
+	}
+	if override.KeywordSeparatorCN != "" {
+		base.KeywordSeparatorCN = override.KeywordSeparatorCN
+	}
+	if override.KeywordSeparatorEN != "" {
+		base.KeywordSeparatorEN = override.KeywordSeparatorEN
+	}
+	if override.KeywordLabelCN != "" {
+		base.KeywordLabelCN = override.KeywordLabelCN
+	}
+	if override.KeywordLabelEN != "" {
+		base.KeywordLabelEN = override.KeywordLabelEN
 	}
 	if override.HeadingNumbering != "" {
 		base.HeadingNumbering = override.HeadingNumbering
@@ -2043,8 +2063,68 @@ func mergeRulePack(base RulePack, override RulePack) RulePack {
 	if override.CaptionStyleKey != "" {
 		base.CaptionStyleKey = override.CaptionStyleKey
 	}
+	if override.CaptionSeparator != "" {
+		base.CaptionSeparator = override.CaptionSeparator
+	}
+	if override.Heading1StylePattern != "" {
+		base.Heading1StylePattern = override.Heading1StylePattern
+	}
+	if override.TwoCharTitleSpaced {
+		base.TwoCharTitleSpaced = true
+	}
+	if override.TableTopBorderEighthPt > 0 {
+		base.TableTopBorderEighthPt = override.TableTopBorderEighthPt
+	}
+	if override.TableHeaderBorderEighthPt > 0 {
+		base.TableHeaderBorderEighthPt = override.TableHeaderBorderEighthPt
+	}
+	if override.TableBottomBorderEighthPt > 0 {
+		base.TableBottomBorderEighthPt = override.TableBottomBorderEighthPt
+	}
+	if override.TableContinuedCaption {
+		base.TableContinuedCaption = true
+	}
+	if override.TableContinuedCaptionStyle != "" {
+		base.TableContinuedCaptionStyle = override.TableContinuedCaptionStyle
+	}
 	if override.ReferenceStyle != "" {
 		base.ReferenceStyle = override.ReferenceStyle
+	}
+	if override.ChapterBlankLineBefore {
+		base.ChapterBlankLineBefore = true
+	}
+	if override.ChapterBlankLineAfter {
+		base.ChapterBlankLineAfter = true
+	}
+	if override.DynamicChapterHeader {
+		base.DynamicChapterHeader = true
+	}
+	if override.HeaderLeftText != "" {
+		base.HeaderLeftText = override.HeaderLeftText
+	}
+	if override.DuplexPageThreshold > 0 {
+		base.DuplexPageThreshold = override.DuplexPageThreshold
+	}
+	if override.KeywordsPrefixBold {
+		base.KeywordsPrefixBold = true
+	}
+	if len(override.CoverRequiredFields) > 0 {
+		base.CoverRequiredFields = append([]string(nil), override.CoverRequiredFields...)
+	}
+	if override.HeaderStartsAtAbstract {
+		base.HeaderStartsAtAbstract = true
+	}
+	if override.TOCNoFooter {
+		base.TOCNoFooter = true
+	}
+	if override.StaticHeaderText != "" {
+		base.StaticHeaderText = override.StaticHeaderText
+	}
+	if override.TwoCharTitleSpaces > 0 {
+		base.TwoCharTitleSpaces = override.TwoCharTitleSpaces
+	}
+	if override.FooterFontSizeHalfPt != "" {
+		base.FooterFontSizeHalfPt = override.FooterFontSizeHalfPt
 	}
 	if override.BlindReviewSet {
 		base.BlindReview = override.BlindReview

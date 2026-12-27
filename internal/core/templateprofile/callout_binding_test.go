@@ -127,9 +127,14 @@ func TestExtractAllTemplateAnnotationsAndMultiSubjectRouting(t *testing.T) {
 			}
 		}
 	}
-	for _, wantRole := range []string{"title", "subtitle", "cover_title", "toc_title", "toc_entry", "heading_2", "heading_3", "references_title", "acknowledgements_title", "acknowledgements", "appendix_title"} {
+	for _, wantRole := range []string{"title", "subtitle", "cover_title", "toc_title", "toc_entry", "references_title", "acknowledgements_title", "acknowledgements", "appendix_title"} {
 		if !routedRoles[wantRole] {
 			t.Errorf("ExtractAllTemplateAnnotations() missing routed role %q (got=%v)", wantRole, routedRoles)
+		}
+	}
+	for _, forbiddenRole := range []string{"heading_2", "heading_3"} {
+		if routedRoles[forbiddenRole] {
+			t.Errorf("ExtractAllTemplateAnnotations() unexpectedly mis-routed object mention into %q", forbiddenRole)
 		}
 	}
 
@@ -248,5 +253,19 @@ func TestExtractHeaderFooterRuleStripsInstructionCalloutAndKeepsSize(t *testing.
 	}
 	if rule.FontSizeHalfPt != "18" {
 		t.Fatalf("expected fallback FontSizeHalfPt=18 from stripped header callout, got %q", rule.FontSizeHalfPt)
+	}
+}
+
+func TestSplitMultiSubjectCalloutClausesIgnoresObjectMentions(t *testing.T) {
+	raw := "“目录”二字：黑体，三号，居中排列，两字间空6个空格，在“段落”设置段后2行。  目录内容：目录要求自动生成，两端对齐，写到二级标题或三级标题为止。宋体五号字体，1.5倍行距。"
+	clauses := SplitMultiSubjectCalloutClauses(raw)
+	if len(clauses) != 2 {
+		t.Fatalf("SplitMultiSubjectCalloutClauses() len = %d, want 2: %+v", len(clauses), clauses)
+	}
+	if clauses[0].TargetRole != "toc_title" || clauses[1].TargetRole != "toc_entry" {
+		t.Fatalf("unexpected roles: %+v", clauses)
+	}
+	if clauses[1].Parsed.FontSizeHalfPt != "21" || !strings.Contains(clauses[1].ClauseText, "三级标题为止") {
+		t.Fatalf("toc_entry clause lost trailing rule text: %+v", clauses[1])
 	}
 }

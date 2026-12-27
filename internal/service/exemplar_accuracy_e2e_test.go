@@ -18,6 +18,9 @@ import (
 )
 
 func TestExemplarPipelineAchievesOver95PercentComplianceOnCorruptedThesis(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skip slow real-document diagnostic test in -short mode")
+	}
 	cqTpl := filepath.Join("..", "..", "uploads", "cq", "template.docx")
 	if _, err := os.Stat(cqTpl); err != nil {
 		t.Skipf("real CQ template unavailable: %v", err)
@@ -207,6 +210,9 @@ func TestExemplarPipelineAchievesOver95PercentComplianceOnCorruptedThesis(t *tes
 }
 
 func TestMultiSchoolExemplarDynamicExtractionZeroHardcoding(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skip slow real-document diagnostic test in -short mode")
+	}
 	samples := []struct {
 		name string
 		rel  string
@@ -243,6 +249,9 @@ func TestMultiSchoolExemplarDynamicExtractionZeroHardcoding(t *testing.T) {
 }
 
 func TestRealStudentThesisWithCQExemplarAchievesOver95Percent(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skip slow real-document diagnostic test in -short mode")
+	}
 	cqTpl := filepath.Join("..", "..", "uploads", "cq", "template.docx")
 	luSrc := filepath.Join("..", "..", "uploads", "cq", "19软工9半卢堰鑫.docx")
 	if _, err := os.Stat(cqTpl); err != nil {

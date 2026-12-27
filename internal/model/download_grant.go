@@ -31,10 +31,12 @@ const DownloadGrantTTL = 30 * time.Minute
 
 // 授权来源常量。前端展示「本次为何免费」时直接用这些值。
 const (
-	DownloadSourceOrder       = "order"
-	DownloadSourcePromo       = "promo"
-	DownloadSourceFreeQuota   = "free_quota"
-	DownloadSourceMember      = "member"
-	DownloadSourceAdmin       = "admin"
-	DownloadSourceFreeService = "free_service"
+	DownloadSourceOrder        = "order"
+	DownloadSourcePromo        = "promo"
+	DownloadSourceFreeQuota    = "free_quota"
+	DownloadSourceQuotaBalance = "quota_balance"
+	DownloadSourceBatch        = "batch"
+	DownloadSourceMember       = "member"
+	DownloadSourceAdmin        = "admin"
+	DownloadSourceFreeService  = "free_service"
 )

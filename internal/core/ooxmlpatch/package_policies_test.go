@@ -99,6 +99,7 @@ func TestBuildHeaderFooterXMLSupportsDoubleHeaderAndChineseTotalPages(t *testing
 
 	footer := BuildPageFooterXML(PageNumberingPolicySpec{BodyWrapper: "chinese_total"})
 	for _, want := range []string{
+		`w:fldCharType="begin" w:dirty="true"`,
 		`第 `,
 		` PAGE \* MERGEFORMAT `,
 		` 页 共 `,

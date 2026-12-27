@@ -30,8 +30,18 @@ RUN dotnet publish -c Release -r ${OPENXML_RUNTIME_ID} --self-contained true \
 # 使用轻量级的 Alpine 镜像作为运行环境
 FROM alpine:latest
 
+ARG ENABLE_LOCAL_RENDER=true
+
 # 安装 curl 用于健康检查
 RUN apk add --no-cache ca-certificates curl icu-libs libgcc libstdc++
+
+COPY deploy/fonts/local.conf /etc/fonts/local.conf
+
+# 可选：部署常驻 unoserver（参考 Stirling-PDF 架构），优先走 unoconvert 减少冷启动耗时
+RUN if [ "$ENABLE_LOCAL_RENDER" = "true" ]; then \
+        apk add --no-cache libreoffice-writer fontconfig font-noto-cjk ttf-liberation python3 py3-pypdf && \
+        fc-cache -f; \
+    fi
 
 # 设置工作目录
 WORKDIR /app
@@ -41,10 +51,12 @@ COPY --from=builder /app/paper-service .
 COPY --from=openxml-builder /out/OpenXmlValidator /app/openxml-validator
 
 ENV OPENXML_VALIDATOR_BIN=/app/openxml-validator \
-    OPENXML_VALIDATOR_REQUIRED=true
+    OPENXML_VALIDATOR_REQUIRED=true \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    HOME=/tmp
 
-# 复制配置文件
-COPY --from=builder /app/.env .
+# 配置必须通过运行时环境变量或只读挂载注入，禁止将 .env 打入镜像
 
 # 创建必要的目录
 RUN mkdir -p /app/uploads /app/logs

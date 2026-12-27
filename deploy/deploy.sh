@@ -73,4 +73,4 @@ echo -e "常用命令:"
 echo -e "  查看日志: docker-compose logs -f"
 echo -e "  重启服务: docker-compose restart"
 echo -e "  停止服务: docker-compose down"
-echo -e "========================================="${NC}
+echo -e "=========================================${NC}"

@@ -46,7 +46,7 @@ func collectWorkflowFinalPDF(ctx context.Context, path string, result *workflow.
 	}
 	rendered, renderErr := renderverify.Check(ctx, path, renderverify.Options{
 		Enabled: true, Strict: true, OutputDir: dir,
-		Renderer:              renderverify.LibreOfficeRenderer{Binary: renderer},
+		Renderer:              cachedPreflightRenderer{expectedSHA: before, fallback: renderverify.LibreOfficeRenderer{Binary: renderer}},
 		TextExtractor:         renderverify.PythonPDFTextExtractor{Binary: python},
 		PDFPreflightInspector: pdfpreflight.BinaryInspector{Python: python},
 	})
@@ -85,6 +85,31 @@ func collectWorkflowFinalPDF(ctx context.Context, path string, result *workflow.
 		markWorkflowPDFReview(result, "pdf_page_bounds_review", "PDF text or image bounds extend outside a visible page box; inspect the affected pages", rendered.PDFPath)
 	}
 	return nil
+}
+
+// cachedPreflightRenderer 优先复用按源 DOCX SHA256 命中的共享渲染 PDF 缓存，
+// 避免 RunJob 内 layout_render_gate 与最终 PDF 预检对同一字节流重复冷启动 LibreOffice。
+type cachedPreflightRenderer struct {
+	cacheDir    string
+	expectedSHA string
+	fallback    renderverify.LibreOfficeRenderer
+}
+
+func (r cachedPreflightRenderer) RenderPDF(ctx context.Context, path, output string) (renderverify.PDFArtifact, error) {
+	pdfPath := filepath.Join(output, strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))+".pdf")
+	if r.expectedSHA != "" {
+		if ok, err := renderverify.LoadSharedPDFCache(r.cacheDir, r.expectedSHA, pdfPath); err == nil && ok {
+			return renderverify.PDFArtifact{Path: pdfPath}, nil
+		}
+	}
+	artifact, err := r.fallback.RenderPDF(ctx, path, output)
+	if err != nil {
+		return renderverify.PDFArtifact{}, err
+	}
+	if r.expectedSHA != "" {
+		_ = renderverify.StoreSharedPDFCache(r.cacheDir, r.expectedSHA, artifact.Path)
+	}
+	return artifact, nil
 }
 
 func markWorkflowPDFReview(result *workflow.RunResult, kind, message, target string) {

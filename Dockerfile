@@ -30,7 +30,16 @@ RUN dotnet publish -c Release -r ${OPENXML_RUNTIME_ID} --self-contained true \
 # 使用轻量级的 Alpine 镜像作为运行环境
 FROM alpine:latest
 
+ARG ENABLE_LOCAL_RENDER=true
+
 RUN apk add --no-cache ca-certificates icu-libs libgcc libstdc++
+
+COPY deploy/fonts/local.conf /etc/fonts/local.conf
+
+RUN if [ "$ENABLE_LOCAL_RENDER" = "true" ]; then \
+        apk add --no-cache libreoffice-writer fontconfig font-noto-cjk ttf-liberation python3 py3-pypdf && \
+        fc-cache -f; \
+    fi
 
 # 设置工作目录
 WORKDIR /app
@@ -40,10 +49,13 @@ COPY --from=builder /app/main .
 COPY --from=openxml-builder /out/OpenXmlValidator /app/openxml-validator
 
 ENV OPENXML_VALIDATOR_BIN=/app/openxml-validator \
-    OPENXML_VALIDATOR_REQUIRED=true
+    OPENXML_VALIDATOR_REQUIRED=true \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    HOME=/tmp
 
 # 复制必要的配置文件或静态资源（如果有）
-COPY --from=builder /app/.env .
+# 配置必须通过运行时环境变量或只读挂载注入，禁止将 .env 打入镜像
 # COPY --from=builder /app/config.yaml . 
 
 # 暴露端口

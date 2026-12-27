@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -29,7 +30,7 @@ func (h *PaperHandler) ParseFormatRequirements(c *gin.Context) {
 	parsedFormat := h.parseDetailedFormatText(req.FormatText)
 	parseResult, err := h.formatParserService.ParseFormatFromTextDetailed(req.FormatText)
 	if err != nil {
-		utils.InternalServerError(c, fmt.Sprintf("failed to parse format requirements: %v", err))
+		utils.ErrorResponse(c, http.StatusInternalServerError, "解析格式要求失败", err.Error())
 		return
 	}
 
@@ -39,7 +40,7 @@ func (h *PaperHandler) ParseFormatRequirements(c *gin.Context) {
 	// 将汉字键值对结构转换为JSON字符串，以便保存到数据库
 	settingsJSON, err := json.Marshal(formatRules)
 	if err != nil {
-		utils.InternalServerError(c, fmt.Sprintf("failed to marshal format settings: %v", err))
+		utils.ErrorResponse(c, http.StatusInternalServerError, "序列化格式配置失败", err.Error())
 		return
 	}
 
@@ -67,7 +68,7 @@ func (h *PaperHandler) ParseFormatRequirements(c *gin.Context) {
 
 	// 保存到数据库
 	if err := database.DB.Create(&formatTemplate).Error; err != nil {
-		utils.InternalServerError(c, fmt.Sprintf("failed to create format template: %v", err))
+		utils.ErrorResponse(c, http.StatusInternalServerError, "创建格式模板失败", err.Error())
 		return
 	}
 

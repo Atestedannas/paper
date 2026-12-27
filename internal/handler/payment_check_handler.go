@@ -76,6 +76,15 @@ func parsePriceFloat(raw interface{}) float64 {
 	}
 }
 
+func isValidPaperServiceType(serviceType string) bool {
+	switch serviceType {
+	case "paper_download", "format_check", "format_fix", "check_and_fix":
+		return true
+	default:
+		return false
+	}
+}
+
 func paperServicePrice(config map[string]interface{}, serviceType string) float64 {
 	formatCheck := parsePriceFloat(config["format_check"])
 	formatFix := parsePriceFloat(config["format_fix"])

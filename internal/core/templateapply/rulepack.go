@@ -948,12 +948,12 @@ func applyStructuralParagraphRules(content string) (string, int) {
 
 func isStructuredFrontMatterParagraph(paragraph string, text string) bool {
 	trimmed := strings.TrimSpace(text)
+	_, _, isAbstractEN := matchEnglishAbstractInlineLabel(trimmed)
 	if !(strings.HasPrefix(trimmed, "关键词：") ||
 		strings.HasPrefix(trimmed, "关键词:") ||
 		strings.HasPrefix(trimmed, "摘要：") ||
 		strings.HasPrefix(trimmed, "摘要:") ||
-		strings.HasPrefix(trimmed, "Abstract:") ||
-		strings.HasPrefix(trimmed, "Abstract：") ||
+		isAbstractEN ||
 		strings.HasPrefix(trimmed, "Key words:") ||
 		strings.HasPrefix(trimmed, "Key words：") ||
 		strings.HasPrefix(trimmed, "Keywords:") ||
@@ -979,7 +979,7 @@ func structuredFrontMatterParagraph(text string) (string, bool) {
 		}
 		return buildKeywordParagraphXML(label, body, true), true
 	}
-	if label, body, ok := splitLabeledParagraph(trimmed, []string{"Abstract：", "Abstract:", "ABSTRACT：", "ABSTRACT:"}); ok {
+	if label, body, ok := matchEnglishAbstractInlineLabel(trimmed); ok {
 		if isLikelyTOCPageReference(body) {
 			return "", false
 		}

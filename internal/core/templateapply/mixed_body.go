@@ -6,12 +6,32 @@ import (
 	"io"
 	"maps"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/paper-format-checker/backend/internal/core/roleclassify"
 	"github.com/paper-format-checker/backend/internal/core/templateprofile"
 )
+
+var benignMarkerPattern = regexp.MustCompile(`<w:(?:bookmarkStart|bookmarkEnd|lastRenderedPageBreak)\b[^>]*/>|<w:(?:bookmarkStart|bookmarkEnd|lastRenderedPageBreak)\b[^>]*></w:(?:bookmarkStart|bookmarkEnd|lastRenderedPageBreak)>`)
+
+func extractBenignMarkersSignature(raw string) string {
+	return strings.Join(benignMarkerPattern.FindAllString(raw, -1), "|")
+}
+
+func isBenignTempBookmarkName(name string) bool {
+	return name == "_GoBack" || strings.HasPrefix(name, "_Hlk")
+}
+
+func xmlAttrValue(attrs []xml.Attr, local string) string {
+	for _, attr := range attrs {
+		if attr.Name.Local == local && (attr.Name.Space == "http://schemas.openxmlformats.org/wordprocessingml/2006/main" || attr.Name.Space == "w" || attr.Name.Space == "") {
+			return attr.Value
+		}
+	}
+	return ""
+}
 
 // 仅靠模板采样不足以授权混排段落改写；但只要当前模板或用户审订提供了权威规则，
 // 即可在保留局部加粗/斜体/颜色/上下标等 run 级语义的前提下统一段属性与基础字体字号。
@@ -126,6 +146,7 @@ func mixedBodySection(raw string) (string, bool) {
 	input := prefix + raw + `</root>`
 	decoder := xml.NewDecoder(strings.NewReader(input))
 	stack := []string{}
+	benignBookmarkIDs := map[string]bool{}
 	sectionStart, sectionEnd, paragraphs := -1, -1, 0
 	for {
 		offset := int(decoder.InputOffset())
@@ -182,6 +203,18 @@ func mixedBodySection(raw string) (string, bool) {
 						default:
 							return "", false
 						}
+					} else if name == "bookmarkStart" {
+						id := xmlAttrValue(token.Attr, "id")
+						bmName := xmlAttrValue(token.Attr, "name")
+						if id == "" || !isBenignTempBookmarkName(bmName) {
+							return "", false
+						}
+						benignBookmarkIDs[id] = true
+					} else if name == "bookmarkEnd" {
+						id := xmlAttrValue(token.Attr, "id")
+						if id == "" || !benignBookmarkIDs[id] {
+							return "", false
+						}
 					} else if name != "pPr" && name != "r" && name != "hyperlink" {
 						return "", false
 					}
@@ -190,11 +223,11 @@ func mixedBodySection(raw string) (string, bool) {
 					if name != "r" && name != "proofErr" {
 						return "", false
 					}
-				case "proofErr":
+				case "proofErr", "bookmarkStart", "bookmarkEnd", "lastRenderedPageBreak":
 					return "", false
 				case "r":
 					switch name {
-					case "rPr", "t", "tab", "br", "cr", "noBreakHyphen", "softHyphen":
+					case "rPr", "t", "tab", "br", "cr", "noBreakHyphen", "softHyphen", "lastRenderedPageBreak":
 					default:
 						return "", false
 					}
@@ -225,8 +258,11 @@ func mixedBodySection(raw string) (string, bool) {
 		case xml.Comment, xml.Directive, xml.ProcInst:
 			return "", false
 		case xml.CharData:
-			if len(stack) > 0 && stack[len(stack)-1] == "proofErr" && strings.TrimSpace(string(token)) != "" {
-				return "", false
+			if len(stack) > 0 {
+				parent := stack[len(stack)-1]
+				if (parent == "proofErr" || parent == "bookmarkStart" || parent == "bookmarkEnd" || parent == "lastRenderedPageBreak") && strings.TrimSpace(string(token)) != "" {
+					return "", false
+				}
 			}
 		}
 	}
@@ -239,6 +275,7 @@ func applyMixedBodyStyle(raw string, style paragraphStyle) string {
 	if !safe {
 		return raw
 	}
+	markersBefore := extractBenignMarkersSignature(raw)
 	before := runPattern.FindAllString(raw, -1)
 	style.complexFont, style.complexSize, style.fontHint = "", "", ""
 	next := applyParagraphProperties(raw, style)
@@ -258,7 +295,7 @@ func applyMixedBodyStyle(raw string, style paragraphStyle) string {
 	})
 	after := runPattern.FindAllString(next, -1)
 	sectionAfter, safe := mixedBodySection(next)
-	if !safe || sectionBefore != sectionAfter {
+	if !safe || sectionBefore != sectionAfter || markersBefore != extractBenignMarkersSignature(next) {
 		return raw
 	}
 	if len(before) != len(after) {

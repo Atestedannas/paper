@@ -30,6 +30,91 @@ var (
 	inheritLvlPattern           = regexp.MustCompile(`(?s)<w:lvl\b[^>]*\bw:ilvl="(\d+)"[^>]*>.*?</w:lvl>`)
 )
 
+// styleNumberingIndex 封装 word/styles.xml 的样式块与 basedOn 继承链，用于统一解析段落直接或样式继承的列表编号。
+type styleNumberingIndex struct {
+	styleBlocks      map[string]string
+	basedOn          map[string]string
+	defaultParaStyle string
+}
+
+func parseStyleNumberingIndex(stylesXML string) styleNumberingIndex {
+	idx := styleNumberingIndex{
+		styleBlocks: map[string]string{},
+		basedOn:     map[string]string{},
+	}
+	if strings.TrimSpace(stylesXML) == "" {
+		return idx
+	}
+	for _, blk := range inheritStyleBlockPattern.FindAllString(stylesXML, -1) {
+		idM := inheritStyleIDAttrPattern.FindStringSubmatch(blk)
+		if len(idM) != 2 {
+			continue
+		}
+		id := idM[1]
+		idx.styleBlocks[id] = blk
+		if bm := inheritBasedOnPattern.FindStringSubmatch(blk); len(bm) == 2 {
+			idx.basedOn[id] = bm[1]
+		}
+		if idx.defaultParaStyle == "" && strings.Contains(blk, `w:type="paragraph"`) && inheritStyleDefAttrPattern.MatchString(blk) {
+			idx.defaultParaStyle = id
+		}
+	}
+	return idx
+}
+
+// resolveParaNumRef 严格按 OOXML 语义解析段落生效的 (numId, ilvl)：
+// 1. 优先读段落直接 <w:pPr>/<w:numPr>；若显式声明 numId="0"，直接返回 ("0", "")，不再回退样式继承；
+// 2. 否则提取 pStyle（或默认段落样式）沿 basedOn 链向上查找首个声明了 <w:numPr>/<w:numId> 的样式块。
+func (idx styleNumberingIndex) resolveParaNumRef(paraXML string) (string, string) {
+	pPr := directParaPPr(paraXML)
+	if pPr != "" {
+		if numPr := rolePlanNumPrBlockPattern.FindString(pPr); numPr != "" {
+			if numID, ilvl := extractParaNumRef(numPr); numID != "" {
+				if numID == "0" {
+					return "0", ""
+				}
+				return numID, ilvl
+			}
+		}
+	}
+	if len(idx.styleBlocks) == 0 {
+		return "", ""
+	}
+	sid := idx.defaultParaStyle
+	if pPr != "" {
+		if pm := inheritPStylePattern.FindStringSubmatch(pPr); len(pm) == 2 {
+			sid = pm[1]
+		}
+	}
+	seen := map[string]bool{}
+	for cur := sid; cur != "" && !seen[cur]; cur = idx.basedOn[cur] {
+		seen[cur] = true
+		stBlk, ok := idx.styleBlocks[cur]
+		if !ok {
+			continue
+		}
+		stPPr := inheritPPrBlockPattern.FindString(stBlk)
+		if stPPr == "" {
+			continue
+		}
+		if numPr := rolePlanNumPrBlockPattern.FindString(stPPr); numPr != "" {
+			if numID, ilvl := extractParaNumRef(numPr); numID != "" {
+				if numID == "0" {
+					return "0", ""
+				}
+				return numID, ilvl
+			}
+		}
+	}
+	return "", ""
+}
+
+func (idx styleNumberingIndex) hasActiveListNumbering(paraXML string) bool {
+	numID, _ := idx.resolveParaNumRef(paraXML)
+	numID = strings.TrimSpace(numID)
+	return numID != "" && numID != "0"
+}
+
 // normalizeInheritedIndentUnitsInPackage 消除学生原稿 word/styles.xml 或 word/numbering.xml 中
 // 继承的 *Chars 缩进属性对模板物理 Twips 缩进规则的覆盖，保证 ValidateRoleFormatPlan 与 CheckRoleFormatPlan 一致通过。
 func normalizeInheritedIndentUnitsInPackage(
@@ -61,25 +146,10 @@ func normalizeInheritedIndentUnitsInPackage(
 		}
 	}
 
-	styleBlocks := map[string]string{}
-	basedOn := map[string]string{}
-	defaultParaStyle := ""
-	if hasStyles {
-		for _, blk := range inheritStyleBlockPattern.FindAllString(stylesXML, -1) {
-			idM := inheritStyleIDAttrPattern.FindStringSubmatch(blk)
-			if len(idM) != 2 {
-				continue
-			}
-			id := idM[1]
-			styleBlocks[id] = blk
-			if bm := inheritBasedOnPattern.FindStringSubmatch(blk); len(bm) == 2 {
-				basedOn[id] = bm[1]
-			}
-			if defaultParaStyle == "" && strings.Contains(blk, `w:type="paragraph"`) && inheritStyleDefAttrPattern.MatchString(blk) {
-				defaultParaStyle = id
-			}
-		}
-	}
+	styleNumIdx := parseStyleNumberingIndex(stylesXML)
+	styleBlocks := styleNumIdx.styleBlocks
+	basedOn := styleNumIdx.basedOn
+	defaultParaStyle := styleNumIdx.defaultParaStyle
 
 	elements := templateProfileDocElementPattern.FindAllStringIndex(documentXML, -1)
 	paraStripAttrs := map[int]map[string]bool{}
@@ -114,12 +184,7 @@ func normalizeInheritedIndentUnitsInPackage(
 		}
 		paraStyleID[idx] = sid
 
-		numID, ilvl := extractParaNumRef(directParaPPr(elem))
-		if numID == "" && sid != "" {
-			if stBlk, ok := styleBlocks[sid]; ok {
-				numID, ilvl = extractParaNumRef(stBlk)
-			}
-		}
+		numID, ilvl := styleNumIdx.resolveParaNumRef(elem)
 		if numID != "" && numID != "0" {
 			if ilvl == "" {
 				ilvl = "0"
@@ -141,6 +206,9 @@ func normalizeInheritedIndentUnitsInPackage(
 				}
 				if item.PreserveRunSemantics {
 					rule = mixedBodyRule(rule)
+				}
+				if isListIndentProtectedRole(item.Role) && styleNumIdx.hasActiveListNumbering(elem) {
+					rule = stripIndentFieldsForListParagraph(rule)
 				}
 				rule, _ = templateprofile.ExecutableStyle(rule)
 				strip = conflictingCharsAttrsForRule(rule)

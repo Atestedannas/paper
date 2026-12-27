@@ -28,7 +28,8 @@ func openGuardTestDB(t *testing.T) *gorm.DB {
 		`CREATE TABLE users (
 			id text PRIMARY KEY, username text, email text, password_hash text,
 			full_name text, avatar text, status text, role text,
-			free_checks integer DEFAULT 0, is_free_user integer DEFAULT 0,
+			token_version integer DEFAULT 0,
+			free_checks integer DEFAULT 0, paper_quota integer DEFAULT 0, is_free_user integer DEFAULT 0,
 			wechat_open_id text, alipay_open_id text,
 			created_at datetime, updated_at datetime
 		)`,
@@ -53,7 +54,7 @@ func openGuardTestDB(t *testing.T) *gorm.DB {
 		)`,
 		`CREATE TABLE promo_codes (
 			id text PRIMARY KEY, campaign_name text NOT NULL, code_hash text UNIQUE NOT NULL,
-			code_mask text NOT NULL, service_type text NOT NULL, max_uses integer NOT NULL,
+			code_mask text NOT NULL, code_kind text DEFAULT 'single_grant', quota_amount integer DEFAULT 0, service_type text NOT NULL, max_uses integer NOT NULL,
 			used_count integer DEFAULT 0 NOT NULL, per_user_limit integer DEFAULT 1 NOT NULL,
 			expires_at datetime, is_active integer DEFAULT 1 NOT NULL, created_by text NOT NULL,
 			created_at datetime, updated_at datetime
@@ -66,7 +67,7 @@ func openGuardTestDB(t *testing.T) *gorm.DB {
 		`CREATE TABLE orders (
 			id text PRIMARY KEY, user_id text, member_level_id text, order_no text,
 			total_amount real, payment_method text, payment_status text, order_status text,
-			service_type text, paper_id text, used_at datetime, expired_at datetime,
+			service_type text, paper_id text, quota_package_id text, used_at datetime, expired_at datetime,
 			created_at datetime, updated_at datetime
 		)`,
 		`CREATE TABLE member_levels (

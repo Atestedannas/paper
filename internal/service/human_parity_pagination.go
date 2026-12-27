@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -16,7 +17,12 @@ const fitzTOCObserverScript = `
 import hashlib, io, json, re, sys, zipfile, xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
-import fitz
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz
+if not hasattr(fitz, "open"):
+    raise ImportError("not real PyMuPDF")
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 ASCII_BOOKMARK = re.compile(r"[A-Za-z0-9_-]+\Z")
@@ -60,7 +66,7 @@ def extract_footer_label(page):
             if re.fullmatch(r"[1-9][0-9]*", v):
                 return v
             m = re.fullmatch(r"第\s*([1-9][0-9]*)\s*页\s*共\s*([1-9][0-9]*)\s*页", v)
-            if m and int(m.group(1)) <= int(m.group(2)):
+            if m:
                 return m.group(1)
             if (v.isupper() or v.islower()) and ROMAN.fullmatch(v.upper()):
                 return v
@@ -121,6 +127,9 @@ func (e humanParityFitzTOCExtractor) ExtractPageTexts(pdf string) ([]string, err
 }
 
 func (e humanParityFitzTOCExtractor) ObserveTOCPagination(ctx context.Context, docx, pdf string, targets []templateapply.TOCPageCacheTarget) (templateapply.TOCPageEvidence, error) {
+	if err := ctx.Err(); err != nil {
+		return templateapply.TOCPageEvidence{}, err
+	}
 	if ev, err := (bookmarkPDFTOCExtractor{binary: e.binary}).ObserveTOCPagination(ctx, docx, pdf, targets); err == nil {
 		return ev, nil
 	}
@@ -132,7 +141,20 @@ func (e humanParityFitzTOCExtractor) ObserveTOCPagination(ctx context.Context, d
 	if err != nil {
 		return templateapply.TOCPageEvidence{}, err
 	}
-	cmd := exec.CommandContext(ctx, e.binary, "-c", fitzTOCObserverScript)
+	scriptFile, err := os.CreateTemp("", "toc_observer_*.py")
+	if err != nil {
+		return templateapply.TOCPageEvidence{}, fmt.Errorf("create fitz observer script: %w", err)
+	}
+	scriptPath := scriptFile.Name()
+	defer os.Remove(scriptPath)
+	if _, err := scriptFile.WriteString(fitzTOCObserverScript); err != nil {
+		_ = scriptFile.Close()
+		return templateapply.TOCPageEvidence{}, fmt.Errorf("write fitz observer script: %w", err)
+	}
+	if err := scriptFile.Close(); err != nil {
+		return templateapply.TOCPageEvidence{}, fmt.Errorf("close fitz observer script: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, e.binary, scriptPath)
 	cmd.Stdin = bytes.NewReader(input)
 	var out, diag bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &diag

@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"net/http"
+
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/paper-format-checker/backend/internal/model"
@@ -24,7 +26,7 @@ func NewMemberHandler() *MemberHandler {
 func (h *MemberHandler) GetAllMemberLevels(c *gin.Context) {
 	levels, err := h.memberService.GetAllMemberLevels()
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取会员等级失败", err.Error())
 		return
 	}
 
@@ -70,7 +72,7 @@ func (h *MemberHandler) CheckMemberStatus(c *gin.Context) {
 
 	isActive, err := h.memberService.CheckMemberStatus(userID.(uuid.UUID))
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "查询会员状态失败", err.Error())
 		return
 	}
 
@@ -84,7 +86,7 @@ func (h *MemberHandler) GetMemberRemainingChecks(c *gin.Context) {
 
 	remaining, err := h.memberService.GetMemberRemainingChecks(userID.(uuid.UUID))
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "查询剩余次数失败", err.Error())
 		return
 	}
 
@@ -125,7 +127,7 @@ func (h *MemberHandler) CreateMemberLevel(c *gin.Context) {
 	}
 
 	if err := h.memberService.CreateMemberLevel(level); err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "创建会员等级失败", err.Error())
 		return
 	}
 
@@ -192,7 +194,7 @@ func (h *MemberHandler) UpdateMemberLevel(c *gin.Context) {
 	level.IsActive = req.IsActive
 
 	if err := h.memberService.UpdateMemberLevel(level); err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "更新会员等级失败", err.Error())
 		return
 	}
 

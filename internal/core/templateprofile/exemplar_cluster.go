@@ -33,7 +33,12 @@ var (
 	clusterBodyPlaceholderPat  = regexp.MustCompile(`(?:正文|论文内容|内容文字|××××|xxxx|XXXX)`)
 	clusterCompactDecimalH1Pat = regexp.MustCompile(`^[1-9]\d*[\p{Han}]{2,24}$`)
 	clusterDuplexThresholdPat  = regexp.MustCompile(`(\d+)\s*页以上的?用双面`)
-	clusterDynamicHeaderReqPat = regexp.MustCompile(`(?:右对齐为各章章名|页眉为一级标题|右页居中为各章章名)`)
+	clusterDynamicHeaderReqPat = regexp.MustCompile(`(?:右对齐为各章章名|页眉为(?:一级标题|各章章名|各章标题|本章标题|章节标题)|(?:奇|右)页(?:页眉)?(?:居中|右对齐|左对齐)?为(?:各章章名|各章标题|本章标题|章标题|一级标题|论文各章标题)|奇数页页眉(?:为|写|标注)?(?:各章|本章|当前)?(?:章名|标题|一级标题)|单数页(?:页眉)?(?:为|写)?(?:各章|本章)?(?:章名|标题))`)
+	clusterEvenHeaderTextPat   = regexp.MustCompile(`(?:偶(?:数)?页(?:页眉)?(?:居中|左对齐)?|双数页(?:页眉)?)(?:为|写|标注)?[“"]([^”"]+)[”"]`)
+	clusterStyleRefH1Pat       = regexp.MustCompile(`(?i)STYLEREF\s+(?:\\[a-z]\s+)*"?(?:1|Heading\s*1|标题\s*1)"?`)
+	clusterInstrTextTagPat     = regexp.MustCompile(`(?s)<w:instrText\b[^>]*>(.*?)</w:instrText>`)
+	clusterFldSimpleInstrPat   = regexp.MustCompile(`\bw:instr="([^"]*)"`)
+	clusterFieldBlockPat       = regexp.MustCompile(`(?s)<w:fldSimple\b[^>]*>.*?</w:fldSimple>|<w:r\b[^>]*>\s*<w:fldChar\b[^>]*w:fldCharType="begin".*?<w:fldChar\b[^>]*w:fldCharType="end"[^>]*/>\s*</w:r>`)
 )
 
 // DetectStudentPreferredSample 根据学生原稿的一级标题特征自动判断应匹配范例中的理工(science)还是文科(arts)区间。
@@ -552,6 +557,18 @@ func extractExemplarTableAndNumberingRules(
 				headerReqPrefix = strings.TrimSpace(m[1])
 			}
 		}
+		if em := clusterEvenHeaderTextPat.FindStringSubmatch(compact); len(em) == 2 {
+			evenVal := strings.TrimSpace(em[1])
+			if evenVal != "" && evenVal != "论文题目" && evenVal != "毕业论文题目" && evenVal != "题目" {
+				if headerReqPrefix == "" {
+					headerReqPrefix = evenVal
+				}
+				if profile.HeaderEven.Text == "" {
+					profile.HeaderEven.Exists = true
+					profile.HeaderEven.Text = evenVal
+				}
+			}
+		}
 	}
 	if headerReqPrefix != "" && profile.RulePack.HeaderLeftText == "" {
 		profile.RulePack.HeaderLeftText = headerReqPrefix
@@ -590,6 +607,7 @@ func extractExemplarTableAndNumberingRules(
 			}
 		}
 	}
+	extractKeywordFormatFromExemplars(profile, rawParas, startIdx, endIdx)
 
 	// 2. 图表题注分隔符（严格从模板明文示例或范本实例投票得出）
 	plainDoc, _ := StripInstructionCalloutsFromXML(docXML)
@@ -1897,7 +1915,51 @@ func reconcileClusterReviewFlags(styles map[string]StyleRule) {
 }
 
 func detectDynamicChapterHeaderFromParts(profile *Profile, headers []templatePart) {
-	if profile == nil || len(headers) < 2 {
+	if profile == nil || len(headers) == 0 {
+		return
+	}
+	// 1. 即使只有单份页眉部件，也先检测原生 STYLEREF 一级标题域
+	hasStyleRef := false
+	styleRefPrefix := ""
+	evenStaticText := ""
+	for _, h := range headers {
+		cleanHdrXML, _ := StripInstructionCalloutsFromXML(h.XML)
+		if headerPartContainsStyleRefH1(cleanHdrXML) {
+			hasStyleRef = true
+			if styleRefPrefix == "" {
+				// 去除 STYLEREF 域块后提取同页眉左侧固定校名/前缀文本
+				withoutFields := clusterFieldBlockPat.ReplaceAllString(cleanHdrXML, "")
+				prefixCandidate := strings.TrimSpace(strings.Join(strings.Fields(extractText(withoutFields)), " "))
+				prefixCandidate = strings.Trim(prefixCandidate, " \t\u3000-—|·")
+				if len([]rune(prefixCandidate)) >= 4 {
+					styleRefPrefix = prefixCandidate
+				}
+			}
+			continue
+		}
+		txt := strings.TrimSpace(strings.Join(strings.Fields(extractText(cleanHdrXML)), " "))
+		if len([]rune(txt)) >= 4 && len([]rune(txt)) > len([]rune(evenStaticText)) {
+			evenStaticText = txt
+		}
+	}
+	if hasStyleRef {
+		profile.RulePack.DynamicChapterHeader = true
+		if profile.RulePack.HeaderLeftText == "" {
+			if styleRefPrefix != "" {
+				profile.RulePack.HeaderLeftText = styleRefPrefix
+			} else if len(headers) >= 2 && evenStaticText != "" {
+				profile.RulePack.HeaderLeftText = evenStaticText
+			}
+		}
+		if len(headers) >= 2 && evenStaticText != "" && profile.HeaderEven.Text == "" {
+			profile.HeaderEven.Exists = true
+			profile.HeaderEven.Text = evenStaticText
+		}
+		return
+	}
+
+	// 2. 兜底：多份页眉包含相同左侧前缀且右侧章名各不相同
+	if len(headers) < 2 {
 		return
 	}
 	var nonEmpty []string
@@ -1937,6 +1999,26 @@ func detectDynamicChapterHeaderFromParts(profile *Profile, headers []templatePar
 			profile.RulePack.HeaderLeftText = bestPrefix
 		}
 	}
+}
+
+func headerPartContainsStyleRefH1(hdrXML string) bool {
+	if clusterStyleRefH1Pat.MatchString(hdrXML) {
+		return true
+	}
+	var instrBuf strings.Builder
+	for _, m := range clusterInstrTextTagPat.FindAllStringSubmatch(hdrXML, -1) {
+		if len(m) == 2 {
+			instrBuf.WriteString(html.UnescapeString(m[1]))
+			instrBuf.WriteByte(' ')
+		}
+	}
+	for _, m := range clusterFldSimpleInstrPat.FindAllStringSubmatch(hdrXML, -1) {
+		if len(m) == 2 {
+			instrBuf.WriteString(html.UnescapeString(m[1]))
+			instrBuf.WriteByte(' ')
+		}
+	}
+	return clusterStyleRefH1Pat.MatchString(instrBuf.String())
 }
 
 func extractCoverFieldLabelsFromTable(tableXML string) []string {
@@ -2240,16 +2322,20 @@ func supplementMissingRolesFromGuideAndStyleDefs(
 	}
 
 	coreTargets := []string{"abstract_body", "heading_1", "heading_2", "heading_3", "body", "table_caption", "figure_caption", "references"}
+	needGuide := map[string]bool{}
 	need := map[string]bool{}
 	for _, r := range coreTargets {
 		sr, ok := profile.Styles[r]
 		if !ok || (sr.FontEastAsia == "" && sr.FontSizeHalfPt == "" && sr.Line == "") {
 			need[r] = true
 		}
+		if !ok || sr.FontEastAsia == "" || sr.FontSizeHalfPt == "" || sr.Line == "" || !sr.BoldSet || sr.ReviewRequired {
+			needGuide[r] = true
+		}
 	}
 
-	// A. 按分号/句号拆分规范说明条款，精准绑定单主语条款到缺失角色
-	if len(need) > 0 {
+	// A. 按分号/句号拆分规范说明条款，精准绑定单主语条款以补全缺失或消歧冲突属性（不覆盖已确认或气泡规则）
+	if len(needGuide) > 0 {
 		splitter := func(r rune) bool {
 			return r == '；' || r == ';' || r == '。' || r == '\n'
 		}
@@ -2262,21 +2348,86 @@ func supplementMissingRolesFromGuideAndStyleDefs(
 				}
 				compact := strings.ReplaceAll(clause, " ", "")
 				role := matchSingleSubjectGuideClause(compact)
-				if role == "" || !need[role] {
+				if role == "" || !needGuide[role] {
 					continue
 				}
 				parsed := ParseCalloutFormatRule(clause)
 				if parsed.FontEastAsia == "" && parsed.FontASCII == "" && parsed.FontSizeHalfPt == "" && !parsed.BoldSet && parsed.Alignment == "" && parsed.Line == "" && parsed.FirstLineChars == "" {
 					continue
 				}
-				applyCalloutBindingsToStyles(profile, []CalloutRoleBinding{{
-					Role:        role,
-					CalloutText: clause,
-					Parsed:      parsed,
-				}})
-				sr := profile.Styles[role]
-				if sr.FontEastAsia != "" || sr.FontSizeHalfPt != "" || sr.Line != "" {
+				rule := profile.Styles[role]
+				if rule.Label == "" {
+					rule.Label = role
+				}
+				if rule.PropertyEvidence == nil {
+					rule.PropertyEvidence = map[string]PropertyEvidence{}
+				}
+				canFillGuide := func(prop string) bool {
+					ev := rule.PropertyEvidence[prop]
+					if ev.State != "resolved" {
+						return true
+					}
+					return !strings.HasPrefix(ev.Source, "user_reviewed_requirement:") &&
+						!strings.HasPrefix(ev.Source, "explicit_requirement:") &&
+						!strings.HasPrefix(ev.Source, "callout_requirement:")
+				}
+				src := "guide_single_subject:" + clause
+				fillStr := func(prop, val string) {
+					if val == "" || !canFillGuide(prop) {
+						return
+					}
+					rv := reflect.ValueOf(&rule).Elem().FieldByName(prop)
+					if !rv.IsValid() || !rv.CanSet() {
+						return
+					}
+					if cur := strings.TrimSpace(rv.String()); cur != "" && rule.PropertyEvidence[prop].State == "resolved" {
+						return
+					}
+					rv.SetString(val)
+					rule.PropertyEvidence[prop] = PropertyEvidence{
+						Value:  val,
+						State:  "resolved",
+						Source: src,
+					}
+					clearSupersededFontThemeEvidence(&rule, prop)
+				}
+				fillStr("FontEastAsia", parsed.FontEastAsia)
+				if parsed.FontASCII != "" {
+					fillStr("FontASCII", parsed.FontASCII)
+					fillStr("FontHAnsi", parsed.FontASCII)
+				}
+				fillStr("FontSizeHalfPt", parsed.FontSizeHalfPt)
+				fillStr("ComplexSizeHalfPt", parsed.FontSizeHalfPt)
+				fillStr("Alignment", parsed.Alignment)
+				if parsed.Line != "" && parsed.LineRule != "" {
+					fillStr("Line", parsed.Line)
+					fillStr("LineRule", parsed.LineRule)
+				}
+				if parsed.BoldSet && canFillGuide("Bold") {
+					ev := rule.PropertyEvidence["Bold"]
+					if !rule.BoldSet || ev.State != "resolved" || strings.HasPrefix(ev.Source, "unresolved") || strings.Contains(rule.BoldEvidence, "conflict") {
+						rule.Bold = parsed.Bold
+						rule.BoldSet = true
+						rule.BoldEvidence = src
+						rule.PropertyEvidence["Bold"] = PropertyEvidence{
+							Value:  strconv.FormatBool(parsed.Bold),
+							State:  "resolved",
+							Source: src,
+						}
+					}
+				}
+				if parsed.FirstLineChars != "" {
+					fillStr("FirstLineChars", parsed.FirstLineChars)
+					clearSupersededPartnerEvidence(&rule, "FirstLineChars", "FirstLineTwips")
+				}
+				_, blocked := ExecutableStyle(rule)
+				rule.ReviewRequired = len(blocked) > 0
+				profile.Styles[role] = rule
+				if rule.FontEastAsia != "" || rule.FontSizeHalfPt != "" || rule.Line != "" {
 					delete(need, role)
+				}
+				if rule.FontEastAsia != "" && rule.FontSizeHalfPt != "" && rule.Line != "" && rule.BoldSet && !rule.ReviewRequired {
+					delete(needGuide, role)
 				}
 			}
 		}
@@ -2331,6 +2482,161 @@ func supplementMissingRolesFromGuideAndStyleDefs(
 func isBackmatterHeading(compact string) bool {
 	return compact == "附录" || compact == "作者简介" || compact == "个人简历" ||
 		compact == "科研成果" || strings.HasPrefix(compact, "攻读学位期间")
+}
+
+var (
+	exemplarKeywordCNPat      = regexp.MustCompile(`^(关键词|关键字)(?:[（(]([^）)]{1,50})[）)])?\s*([:：])\s*(.+)$`)
+	exemplarKeywordENPat      = regexp.MustCompile(`(?i)^(key\s*words?)(?:[（(]([^）)]{1,60})[）)])?\s*([:：])\s*(.+)$`)
+	exemplarKeywordENHintPat  = regexp.MustCompile(`(?i)(?:用['‘"“]([;, ]{1,3})['’"”]|;\s|,\s{2}|,\s|;|,)`)
+	exemplarKeywordCNHintPat  = regexp.MustCompile(`(?:用['‘"“]([；，、\s\x{3000}]{1,3})['’"”])`)
+	exemplarKeywordWS2PlusPat = regexp.MustCompile(`[ \t]{2,}`)
+)
+
+// extractKeywordFormatFromExemplars 从模板范例中的真实中英文关键词示例行自动探测分隔符与标签写法，
+// 仅在规范说明未明确声明（字段为空）时回填，避免覆盖权威条款。
+func extractKeywordFormatFromExemplars(profile *Profile, rawParas []outerParagraphSpan, startIdx, endIdx int) {
+	if profile == nil {
+		return
+	}
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if endIdx <= startIdx || endIdx > len(rawParas) {
+		endIdx = len(rawParas)
+	}
+	for i := startIdx; i < endIdx; i++ {
+		if rawParas[i].inTable {
+			continue
+		}
+		host, _ := ExtractParagraphHostAndCallouts(rawParas[i].raw)
+		trimmed := strings.TrimSpace(host)
+		if trimmed == "" || len([]rune(trimmed)) > 160 {
+			continue
+		}
+		if m := exemplarKeywordCNPat.FindStringSubmatch(trimmed); len(m) == 5 {
+			label, parenNote, body := strings.TrimSpace(m[1]), strings.TrimSpace(m[2]), strings.TrimSpace(m[4])
+			if profile.RulePack.KeywordLabelCN == "" && label != "" {
+				profile.RulePack.KeywordLabelCN = label
+			}
+			if profile.RulePack.KeywordSeparatorCN == "" {
+				if hm := exemplarKeywordCNHintPat.FindStringSubmatch(body); len(hm) == 2 {
+					profile.RulePack.KeywordSeparatorCN = hm[1]
+				} else if hm := exemplarKeywordCNHintPat.FindStringSubmatch(parenNote); len(hm) == 2 {
+					profile.RulePack.KeywordSeparatorCN = hm[1]
+				} else if !isKeywordInstructionOnlyBody(body) {
+					if sep := detectChineseKeywordSeparatorSample(body); sep != "" {
+						profile.RulePack.KeywordSeparatorCN = sep
+					}
+				}
+			}
+			continue
+		}
+		if m := exemplarKeywordENPat.FindStringSubmatch(trimmed); len(m) == 5 {
+			label, parenNote, body := strings.TrimSpace(m[1]), strings.TrimSpace(m[2]), strings.TrimSpace(m[4])
+			if profile.RulePack.KeywordLabelEN == "" && label != "" {
+				profile.RulePack.KeywordLabelEN = label
+			}
+			if profile.RulePack.KeywordSeparatorEN == "" {
+				if hm := exemplarKeywordENHintPat.FindStringSubmatch(body); len(hm) == 2 && strings.Contains(body, "隔开") {
+					if hm[1] == ";" {
+						profile.RulePack.KeywordSeparatorEN = "; "
+					} else {
+						profile.RulePack.KeywordSeparatorEN = hm[1]
+					}
+				} else if hm := exemplarKeywordENHintPat.FindStringSubmatch(parenNote); len(hm) == 2 && strings.Contains(parenNote, "隔开") {
+					if hm[1] == ";" {
+						profile.RulePack.KeywordSeparatorEN = "; "
+					} else {
+						profile.RulePack.KeywordSeparatorEN = hm[1]
+					}
+				} else if !isKeywordInstructionOnlyBody(body) {
+					if sep := detectEnglishKeywordSeparatorSample(body); sep != "" {
+						profile.RulePack.KeywordSeparatorEN = sep
+					}
+				}
+			}
+		}
+	}
+}
+
+func isKeywordInstructionOnlyBody(body string) bool {
+	if strings.Contains(body, "建议") || strings.Contains(body, "内容") || strings.Contains(body, "个，") || strings.Contains(body, "隔开") || strings.Contains(body, "分隔") || strings.Contains(body, "字体") || strings.Contains(body, "小四") || strings.Contains(body, "宋体") || strings.Contains(body, "Times New Roman") {
+		return true
+	}
+	return false
+}
+
+func detectChineseKeywordSeparatorSample(body string) string {
+	// 去除括号内说明文字与末尾标点/省略号
+	cleaned := regexp.MustCompile(`[（(][^）)]*[）)]`).ReplaceAllString(body, "")
+	cleaned = strings.TrimRight(strings.TrimSpace(cleaned), "。；;.,，、… \t\u3000")
+	if cleaned == "" || strings.Contains(cleaned, "……") {
+		return ""
+	}
+	counts := map[string]int{
+		"；": strings.Count(cleaned, "；"),
+		"、": strings.Count(cleaned, "、"),
+		"，": strings.Count(cleaned, "，"),
+	}
+	bestSep, bestCnt := "", 0
+	for _, cand := range []string{"；", "、", "，"} {
+		if counts[cand] > bestCnt {
+			bestSep, bestCnt = cand, counts[cand]
+		}
+	}
+	if bestCnt >= 1 {
+		return bestSep
+	}
+	if strings.Count(cleaned, "\u3000") >= 1 {
+		return "\u3000"
+	}
+	if len(exemplarKeywordWS2PlusPat.FindAllString(cleaned, -1)) >= 1 {
+		return "  "
+	}
+	// 无标点且至少出现 2 个以上空白分隔词条（如 "深度学习 格式检查 自动化"）
+	fields := strings.Fields(cleaned)
+	if len(fields) >= 2 && !strings.ContainsAny(cleaned, ";,") {
+		hasHan := false
+		for _, r := range cleaned {
+			if unicode.Is(unicode.Han, r) {
+				hasHan = true
+				break
+			}
+		}
+		if hasHan {
+			return " "
+		}
+	}
+	return ""
+}
+
+func detectEnglishKeywordSeparatorSample(body string) string {
+	cleaned := regexp.MustCompile(`[（(][^）)]*[）)]`).ReplaceAllString(body, "")
+	cleaned = strings.TrimRight(strings.TrimSpace(cleaned), ".;；,，… \t")
+	if cleaned == "" || strings.Contains(cleaned, "……") {
+		return ""
+	}
+	candidates := []struct {
+		sep string
+		re  *regexp.Regexp
+	}{
+		{"; ", regexp.MustCompile(`;[ ]+`)},
+		{";", regexp.MustCompile(`;[^\s]`)},
+		{",  ", regexp.MustCompile(`,[ ]{2,}`)},
+		{", ", regexp.MustCompile(`,[ ][^\s]`)},
+		{",", regexp.MustCompile(`,[^\s]`)},
+		{"  ", regexp.MustCompile(`[ ]{2,}`)},
+	}
+	bestSep, bestCnt := "", 0
+	for _, c := range candidates {
+		if cnt := len(c.re.FindAllString(cleaned, -1)); cnt > bestCnt {
+			bestSep, bestCnt = c.sep, cnt
+		}
+	}
+	if bestCnt >= 1 {
+		return bestSep
+	}
+	return ""
 }
 
 func matchSingleSubjectGuideClause(compact string) string {

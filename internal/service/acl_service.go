@@ -229,13 +229,28 @@ func (s *aclService) GetUserACLs(userID uuid.UUID, resourceType string) ([]model
 		return nil, fmt.Errorf("查询ACL列表失败: %w", err)
 	}
 
-	for _, r := range resources {
-		var users []model.ACLUser
-		database.DB.Where("acl_id = ?", r.ID).Find(&users)
+	if len(resources) == 0 {
+		return []model.ACLWithUsers{}, nil
+	}
 
+	aclIDs := make([]uuid.UUID, 0, len(resources))
+	for _, r := range resources {
+		aclIDs = append(aclIDs, r.ID)
+	}
+	var allUsers []model.ACLUser
+	if err := database.DB.Where("acl_id IN ?", aclIDs).Find(&allUsers).Error; err != nil {
+		return nil, fmt.Errorf("批量查询ACL授权用户失败: %w", err)
+	}
+	usersByACL := make(map[uuid.UUID][]model.ACLUser, len(resources))
+	for _, u := range allUsers {
+		usersByACL[u.ACLID] = append(usersByACL[u.ACLID], u)
+	}
+
+	acls = make([]model.ACLWithUsers, 0, len(resources))
+	for _, r := range resources {
 		acls = append(acls, model.ACLWithUsers{
 			ResourceACL: r,
-			Users:       users,
+			Users:       usersByACL[r.ID],
 		})
 	}
 

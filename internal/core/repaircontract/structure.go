@@ -94,7 +94,7 @@ func CaptureStructure(docxPath string) (StructureSnapshot, error) {
 	}
 	snapshot := newStructureSnapshot()
 	names := pkg.Names()
-	mutableParts := map[string]bool{"word/document.xml": true}
+	mutableParts := map[string]bool{"word/document.xml": true, "word/footnotes.xml": true}
 	for _, name := range names {
 		if strings.HasSuffix(name, ".rels") {
 			if err := captureRelationshipTargets(pkg, name, mutableParts, &snapshot); err != nil {

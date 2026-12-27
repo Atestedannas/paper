@@ -16,42 +16,81 @@ import (
 var (
 	dirtyFirstTextElementPattern = regexp.MustCompile(`(?s)<w:t(?:\s+[^>]*)?>(.*?)</w:t>`)
 	dirtyCodeLineStartPattern    = regexp.MustCompile(`^(?:(?://|/\*|\*|#include\b|import\b|package\b|func\b|public\b|private\b|protected\b|class\b|def\b|if\s*\(|for\s*\(|while\s*\(|return\b|SELECT\b|INSERT\b|CREATE\b)|[\{\}\[\];<>])`)
+	dirtyPPrBlockPattern         = regexp.MustCompile(`(?s)<w:pPr\b[^>]*>.*?</w:pPr>`)
+	dirtyPBdrPattern             = regexp.MustCompile(`(?s)<w:pBdr\b[^>]*>.*?</w:pBdr>|<w:pBdr\b[^>]*/>`)
+	dirtyShdPattern              = regexp.MustCompile(`<w:shd\b([^>]*)/>`)
+	dirtyShdFillAttrPattern      = regexp.MustCompile(`\bw:fill="([^"]+)"`)
+	dirtyHyperlinkOrRunPattern   = regexp.MustCompile(`(?s)<w:hyperlink\b[^>]*>.*?</w:hyperlink>|<w:r\b[^>]*>.*?</w:r>`)
+	dirtyRPrBlockPattern         = regexp.MustCompile(`(?s)<w:rPr\b[^>]*>.*?</w:rPr>`)
+	dirtyHighlightPattern        = regexp.MustCompile(`<w:highlight\b[^>]*/>`)
+	dirtyColorPattern            = regexp.MustCompile(`<w:color\b([^>]*)/>`)
+	dirtyColorValAttrPattern     = regexp.MustCompile(`\bw:val="([^"]+)"`)
+	dirtyCharScalePattern        = regexp.MustCompile(`<w:w\b([^>]*)/>`)
+	dirtyVanishPattern           = regexp.MustCompile(`<w:vanish\b[^>]*/>`)
+	dirtySoftBreakTagPattern     = regexp.MustCompile(`<w:br(?:\s+w:type="textWrapping")?\s*/>`)
 )
+
+var dirtyNeutralShadingFills = map[string]bool{
+	"FFFFFF": true, "F8F9FA": true, "F5F5F5": true, "F7F7F7": true,
+	"FAFAFA": true, "F0F0F0": true, "EEEEEE": true, "F2F2F2": true,
+	"F4F4F4": true, "F9F9F9": true, "FCFCFC": true, "ECECEC": true,
+	"E8E8E8": true, "AUTO": true,
+}
+
+var dirtyPasteDarkGrayColors = map[string]bool{
+	"333333": true, "222222": true, "262626": true, "2C2C2C": true,
+	"303133": true, "404040": true, "444444": true, "555555": true,
+	"595959": true, "666666": true, "1F1F1F": true, "1A1A1A": true,
+	"2B2B2B": true, "3C3C3C": true,
+}
 
 // CleanDirtyFormatting 在应用模板首行缩进前清洗学生原稿正文/摘要/致谢段落首部的手敲全角/连续半角空格伪缩进，
 // 防止套用模板 firstLineChars="200" 后产生“4 字符双倍缩进”的高频排版缺陷，同时严格跳过代码段落与表格段落。
 func CleanDirtyFormatting(ctx context.Context, path string, profile *templateprofile.Profile, assignments []roleclassify.Assignment) (int, error) {
+	count, _, err := CleanDirtyFormattingWithRewrites(ctx, path, profile, assignments)
+	return count, err
+}
+
+// CleanDirtyFormattingWithRewrites 执行脏格式、隐形零宽字符/异常空格与段尾悬空软回车清洗，
+// 返回修改段落数及受控文本重写账本（供内容保全门禁放行零宽字符清洗）。
+func CleanDirtyFormattingWithRewrites(ctx context.Context, path string, profile *templateprofile.Profile, assignments []roleclassify.Assignment) (int, []NumberingRewrite, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if profile == nil || len(assignments) == 0 {
-		return 0, nil
+		return 0, nil, nil
 	}
 	pkg, err := ooxmlpkg.Open(path)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	content, ok := pkg.Get(documentTarget)
 	if !ok {
-		return 0, fmt.Errorf("missing %s", documentTarget)
+		return 0, nil, fmt.Errorf("missing %s", documentTarget)
 	}
-	updated, count := CleanDirtyFormattingInDocumentXML(string(content), profile, assignments)
+	updated, count, rewrites := CleanDirtyFormattingInDocumentXMLWithRewrites(string(content), profile, assignments)
 	if count == 0 || updated == string(content) {
-		return 0, nil
+		return 0, nil, nil
 	}
 	if err := pkg.Set(documentTarget, []byte(updated)); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if err := pkg.Write(path); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return count, nil
+	return count, rewrites, nil
 }
 
 // CleanDirtyFormattingInDocumentXML 对 document.xml 执行段首伪缩进空格清洗并返回修改段落数。
 func CleanDirtyFormattingInDocumentXML(documentXML string, profile *templateprofile.Profile, assignments []roleclassify.Assignment) (string, int) {
+	updated, count, _ := CleanDirtyFormattingInDocumentXMLWithRewrites(documentXML, profile, assignments)
+	return updated, count
+}
+
+// CleanDirtyFormattingInDocumentXMLWithRewrites 对 document.xml 执行脏属性、零宽字符/异常空格与段尾悬空软回车清洗。
+func CleanDirtyFormattingInDocumentXMLWithRewrites(documentXML string, profile *templateprofile.Profile, assignments []roleclassify.Assignment) (string, int, []NumberingRewrite) {
 	if profile == nil || strings.TrimSpace(documentXML) == "" || len(assignments) == 0 {
-		return documentXML, 0
+		return documentXML, 0, nil
 	}
 	remapped := remapRoleAssignments(documentXML, assignments)
 	roleByParaID := map[string]string{}
@@ -66,6 +105,7 @@ func CleanDirtyFormattingInDocumentXML(documentXML string, profile *templateprof
 	}
 
 	changes := 0
+	var rewrites []NumberingRewrite
 	elemIdx := -1
 	updated := templateProfileDocElementPattern.ReplaceAllStringFunc(documentXML, func(elem string) string {
 		elemIdx++
@@ -79,17 +119,43 @@ func CleanDirtyFormattingInDocumentXML(documentXML string, profile *templateprof
 		if role == "" {
 			role = roleByIndex[elemIdx]
 		}
-		if !roleRequiresCleanLeadingSpaces(role, profile) || looksLikeCodeParagraph(elem) {
+		if looksLikeCodeParagraph(elem) {
 			return elem
 		}
-		cleaned, changed := stripParagraphLeadingManualIndentSpaces(elem)
+		origVis := strings.TrimSpace(html.UnescapeString(paragraphPlainText(elem)))
+		current := elem
+		changed := false
+		if roleRequiresCleanLeadingSpaces(role, profile) {
+			if cleaned, ok := stripParagraphLeadingManualIndentSpaces(current); ok {
+				current = cleaned
+				changed = true
+			}
+		}
+		if roleAllowsDirtyPropertySanitize(role) && isSafeForDirtyPropertySanitize(current) {
+			if sanitized, ok := sanitizePastedDirtyProperties(current, role); ok {
+				current = sanitized
+				changed = true
+			}
+			if cleanedInv, ok := sanitizeInvisibleCharsAndTrailingBreaks(current); ok {
+				current = cleanedInv
+				changed = true
+			}
+		}
 		if changed {
 			changes++
-			return cleaned
+			afterVis := strings.TrimSpace(html.UnescapeString(paragraphPlainText(current)))
+			if origVis != "" && afterVis != "" && origVis != afterVis {
+				rewrites = append(rewrites, NumberingRewrite{
+					Before: origVis,
+					After:  afterVis,
+					Reason: "dirty_invisible_chars_cleanup",
+				})
+			}
+			return current
 		}
 		return elem
 	})
-	return updated, changes
+	return updated, changes, rewrites
 }
 
 func roleRequiresCleanLeadingSpaces(role string, profile *templateprofile.Profile) bool {
@@ -109,6 +175,216 @@ func roleRequiresCleanLeadingSpaces(role string, profile *templateprofile.Profil
 		return false
 	}
 	return (rule.FirstLineChars != "" && rule.FirstLineChars != "0") || (rule.FirstLineTwips != "" && rule.FirstLineTwips != "0")
+}
+
+func roleAllowsDirtyPropertySanitize(role string) bool {
+	switch role {
+	case "body", "abstract_body", "abstract_en_body", "acknowledgements", "references", "appendix",
+		"heading_1", "heading_2", "heading_3", "heading_4":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDirtyHeadingRole(role string) bool {
+	return strings.HasPrefix(role, "heading_")
+}
+
+func isSafeForDirtyPropertySanitize(paraXML string) bool {
+	for _, blocked := range []string{"<m:oMath", "<w:fldChar", "<w:instrText", "<w:drawing", "<w:pict", "<w:txbxContent"} {
+		if strings.Contains(paraXML, blocked) {
+			return false
+		}
+	}
+	return true
+}
+
+func removeNeutralShading(xmlFragment string) string {
+	return dirtyShdPattern.ReplaceAllStringFunc(xmlFragment, func(match string) string {
+		m := dirtyShdFillAttrPattern.FindStringSubmatch(match)
+		if len(m) != 2 {
+			return match
+		}
+		if dirtyNeutralShadingFills[strings.ToUpper(strings.TrimSpace(m[1]))] {
+			return ""
+		}
+		return match
+	})
+}
+
+func sanitizePastedDirtyProperties(paraXML string, role string) (string, bool) {
+	next := paraXML
+	// 1. 段落级（仅非标题正文类角色）：剥离粘贴残留段落边框与白/浅灰底纹
+	if !isDirtyHeadingRole(role) {
+		pPrLoc := dirtyPPrBlockPattern.FindStringIndex(next)
+		if pPrLoc != nil {
+			pPr := next[pPrLoc[0]:pPrLoc[1]]
+			updatedPPr := dirtyPBdrPattern.ReplaceAllString(pPr, "")
+			updatedPPr = removeNeutralShading(updatedPPr)
+			if updatedPPr != pPr {
+				next = next[:pPrLoc[0]] + updatedPPr + next[pPrLoc[1]:]
+			}
+		}
+	}
+
+	// 2. Run 级：跳过超链接内部，仅净化普通 run 的直接 <w:rPr>
+	next = dirtyHyperlinkOrRunPattern.ReplaceAllStringFunc(next, func(block string) string {
+		if strings.HasPrefix(block, "<w:hyperlink") {
+			return block
+		}
+		return dirtyRPrBlockPattern.ReplaceAllStringFunc(block, func(rPr string) string {
+			updated := dirtyHighlightPattern.ReplaceAllString(rPr, "")
+			updated = removeNeutralShading(updated)
+			updated = dirtyVanishPattern.ReplaceAllString(updated, "")
+			updated = dirtyCharScalePattern.ReplaceAllStringFunc(updated, func(tag string) string {
+				m := dirtyColorValAttrPattern.FindStringSubmatch(tag)
+				if len(m) == 2 && strings.TrimSpace(m[1]) != "100" {
+					return ""
+				}
+				return tag
+			})
+			updated = dirtyColorPattern.ReplaceAllStringFunc(updated, func(tag string) string {
+				m := dirtyColorValAttrPattern.FindStringSubmatch(tag)
+				if len(m) == 2 && dirtyPasteDarkGrayColors[strings.ToUpper(strings.TrimSpace(m[1]))] {
+					return `<w:color w:val="000000"/>`
+				}
+				return tag
+			})
+			return updated
+		})
+	})
+
+	return next, next != paraXML
+}
+
+func isZeroWidthInvisibleRune(r rune) bool {
+	return r == '\u200B' || r == '\u200C' || r == '\u200D' || r == '\uFEFF'
+}
+
+func isCJKOrChinesePunct(r rune) bool {
+	return (r >= 0x4E00 && r <= 0x9FFF) ||
+		(r >= 0x3400 && r <= 0x4DBF) ||
+		strings.ContainsRune("。，、；：？！（）《》【】“”‘’—…·", r)
+}
+
+func cleanInvisibleRunText(raw string) (string, bool) {
+	runes := []rune(raw)
+	out := make([]rune, 0, len(runes))
+	changed := false
+	for i, r := range runes {
+		if isZeroWidthInvisibleRune(r) {
+			changed = true
+			continue
+		}
+		if r == '\u00A0' {
+			changed = true
+			prevCJK := len(out) > 0 && isCJKOrChinesePunct(out[len(out)-1])
+			nextCJK := false
+			for j := i + 1; j < len(runes); j++ {
+				if isZeroWidthInvisibleRune(runes[j]) {
+					continue
+				}
+				if runes[j] == '\u00A0' {
+					continue
+				}
+				nextCJK = isCJKOrChinesePunct(runes[j])
+				break
+			}
+			if prevCJK || nextCJK {
+				continue
+			}
+			out = append(out, ' ')
+			continue
+		}
+		out = append(out, r)
+	}
+	if !changed {
+		return raw, false
+	}
+	return string(out), true
+}
+
+func isDanglingSoftBreakOnlyRun(runXML string) bool {
+	for _, forbidden := range []string{
+		"<w:t", "<w:drawing", "<w:pict", "<w:object",
+		"<w:fldChar", "<w:instrText", "<w:tab",
+		"<w:footnoteReference", "<w:endnoteReference",
+		`w:type="page"`, `w:type="column"`,
+	} {
+		if strings.Contains(runXML, forbidden) {
+			return false
+		}
+	}
+	return dirtySoftBreakTagPattern.MatchString(runXML)
+}
+
+// sanitizeInvisibleCharsAndTrailingBreaks 安全剥离零宽字符、中文相邻 NBSP 及段尾悬空软回车 run，
+// 跳过超链接内部、分页符与分栏符。
+func sanitizeInvisibleCharsAndTrailingBreaks(paraXML string) (string, bool) {
+	next := paraXML
+	next = dirtyHyperlinkOrRunPattern.ReplaceAllStringFunc(next, func(block string) string {
+		if strings.HasPrefix(block, "<w:hyperlink") {
+			return block
+		}
+		return dirtyFirstTextElementPattern.ReplaceAllStringFunc(block, func(tElem string) string {
+			m := dirtyFirstTextElementPattern.FindStringSubmatch(tElem)
+			if len(m) != 2 {
+				return tElem
+			}
+			decoded := html.UnescapeString(m[1])
+			cleaned, changed := cleanInvisibleRunText(decoded)
+			if !changed {
+				return tElem
+			}
+			escaped := html.EscapeString(cleaned)
+			if strings.HasPrefix(cleaned, " ") || strings.HasSuffix(cleaned, " ") || strings.Contains(cleaned, "  ") {
+				return `<w:t xml:space="preserve">` + escaped + `</w:t>`
+			}
+			return `<w:t>` + escaped + `</w:t>`
+		})
+	})
+
+	for {
+		closeIdx := strings.LastIndex(next, "</w:p>")
+		if closeIdx < 0 {
+			break
+		}
+		beforeClose := strings.TrimRight(next[:closeIdx], " \t\r\n")
+		if !strings.HasSuffix(beforeClose, "</w:r>") {
+			break
+		}
+		runStart := lastWordRunStart(beforeClose)
+		if runStart < 0 {
+			break
+		}
+		prefix := beforeClose[:runStart]
+		if strings.LastIndex(prefix, "<w:hyperlink") > strings.LastIndex(prefix, "</w:hyperlink>") {
+			break
+		}
+		lastRun := beforeClose[runStart:]
+		if !isDanglingSoftBreakOnlyRun(lastRun) {
+			break
+		}
+		next = prefix + next[closeIdx:]
+	}
+
+	return next, next != paraXML
+}
+
+func lastWordRunStart(s string) int {
+	end := len(s)
+	for {
+		idx := strings.LastIndex(s[:end], "<w:r")
+		if idx < 0 {
+			return -1
+		}
+		after := idx + len("<w:r")
+		if after < len(s) && (s[after] == '>' || s[after] == ' ' || s[after] == '\t' || s[after] == '\r' || s[after] == '\n') {
+			return idx
+		}
+		end = idx
+	}
 }
 
 func looksLikeCodeParagraph(paraXML string) bool {

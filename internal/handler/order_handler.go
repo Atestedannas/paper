@@ -4,12 +4,15 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/paper-format-checker/backend/internal/database"
+	"github.com/paper-format-checker/backend/internal/model"
 	"github.com/paper-format-checker/backend/internal/service"
 	"github.com/paper-format-checker/backend/internal/utils"
 )
@@ -52,7 +55,11 @@ func (h *OrderHandler) CreateOrder(c *gin.Context) {
 		TemplateID    string
 		PaymentMethod string
 	}
-	req.ServiceType = rawReq.ServiceType
+	req.ServiceType = strings.TrimSpace(rawReq.ServiceType)
+	if !isValidPaperServiceType(req.ServiceType) {
+		utils.BadRequest(c, "不支持的服务类型")
+		return
+	}
 	req.Amount = rawReq.Amount
 	req.PaperID = rawReq.PaperID
 	req.PaymentMethod = rawReq.PaymentMethod
@@ -81,13 +88,17 @@ func (h *OrderHandler) CreateOrder(c *gin.Context) {
 		config, config["is_check_free"], config["format_check"], config["format_fix"])
 
 	amount := paperServicePrice(config, req.ServiceType)
+	if amount <= 0 {
+		utils.BadRequest(c, "当前服务免费或未配置收费金额，无需创建支付订单")
+		return
+	}
 
 	log.Printf("[CreateOrder] 服务类型: %s, 最终金额: %.2f", req.ServiceType, amount)
 
 	// 创建论文检查订单（使用计算后的金额）
 	order, err := h.orderService.CreatePaperCheckOrder(userID.(uuid.UUID), req.ServiceType, amount, req.PaperID, req.TemplateID, req.PaymentMethod)
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "创建订单失败，请稍后重试", err.Error())
 		return
 	}
 
@@ -118,28 +129,182 @@ func (h *OrderHandler) GetOrderByID(c *gin.Context) {
 	utils.Success(c, order)
 }
 
-// GetOrdersByUserID 获取用户所有订单
+// userOrderSummaryDTO 在保留 model.Order 全部原始字段的同时，附加论文任务、下载状态与最新申诉摘要。
+type userOrderSummaryDTO struct {
+	model.Order
+	PaperTitle        string                 `json:"paper_title,omitempty"`
+	JobID             *uuid.UUID             `json:"job_id,omitempty"`
+	DownloadUnlocked  bool                   `json:"download_unlocked"`
+	DownloadExpiresAt *time.Time             `json:"download_expires_at,omitempty"`
+	DownloadCount     int                    `json:"download_count"`
+	FileExpired       bool                   `json:"file_expired"`
+	LatestAppeal      *userOrderAppealDigest `json:"latest_appeal,omitempty"`
+}
+
+type userOrderAppealDigest struct {
+	ID              uuid.UUID  `json:"id"`
+	Status          string     `json:"status"`
+	ReasonType      string     `json:"reason_type"`
+	AdminReply      string     `json:"admin_reply"`
+	ReissuedGrantAt *time.Time `json:"reissued_grant_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	HandledAt       *time.Time `json:"handled_at,omitempty"`
+}
+
+// GetOrdersByUserID 获取用户所有订单（附带任务下载状态与最新申诉进展）
 func (h *OrderHandler) GetOrdersByUserID(c *gin.Context) {
 	// 从上下文获取用户ID
-	userID, _ := c.Get("user_id")
+	rawUserID, _ := c.Get("user_id")
+	userID, _ := rawUserID.(uuid.UUID)
 
 	// 解析分页参数
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "10"))
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 || pageSize > 50 {
+		pageSize = 10
+	}
 
 	// 调用服务获取订单列表
-	orders, total, err := h.orderService.GetOrdersByUserID(userID.(uuid.UUID), page, pageSize)
+	orders, total, err := h.orderService.GetOrdersByUserID(userID, page, pageSize)
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取订单列表失败", err.Error())
 		return
 	}
 
+	enriched := enrichUserOrders(c, userID, orders)
+
 	utils.Success(c, gin.H{
-		"orders":    orders,
+		"orders":    enriched,
 		"total":     total,
 		"page":      page,
 		"page_size": pageSize,
 	})
+}
+
+func enrichUserOrders(c *gin.Context, userID uuid.UUID, orders []model.Order) []userOrderSummaryDTO {
+	out := make([]userOrderSummaryDTO, 0, len(orders))
+	if len(orders) == 0 {
+		return out
+	}
+
+	orderIDs := make([]uuid.UUID, 0, len(orders))
+	paperIDs := make([]uuid.UUID, 0, len(orders))
+	seenPaper := map[uuid.UUID]bool{}
+	for _, o := range orders {
+		orderIDs = append(orderIDs, o.ID)
+		if o.PaperID != nil && *o.PaperID != uuid.Nil && !seenPaper[*o.PaperID] {
+			seenPaper[*o.PaperID] = true
+			paperIDs = append(paperIDs, *o.PaperID)
+		}
+	}
+
+	paperMap := map[uuid.UUID]model.Paper{}
+	jobIDs := make([]uuid.UUID, 0)
+	if database.DB != nil && len(paperIDs) > 0 && database.DB.Migrator().HasTable(&model.Paper{}) {
+		var papers []model.Paper
+		if err := database.DB.WithContext(c.Request.Context()).
+			Select("id, title, file_name, latest_job_id").
+			Where("id IN ?", paperIDs).Find(&papers).Error; err == nil {
+			for _, p := range papers {
+				paperMap[p.ID] = p
+				if p.LatestJobID != nil && *p.LatestJobID != uuid.Nil {
+					jobIDs = append(jobIDs, *p.LatestJobID)
+				}
+			}
+		}
+	}
+
+	jobPathMap := map[uuid.UUID]string{}
+	if database.DB != nil && len(jobIDs) > 0 && database.DB.Migrator().HasTable(&model.PaperWorkflowJob{}) {
+		var jobs []model.PaperWorkflowJob
+		if err := database.DB.WithContext(c.Request.Context()).
+			Select("id, download_path").
+			Where("id IN ?", jobIDs).Find(&jobs).Error; err == nil {
+			for _, j := range jobs {
+				jobPathMap[j.ID] = strings.TrimSpace(j.DownloadPath)
+			}
+		}
+	}
+
+	grantByJob := map[uuid.UUID]model.DownloadGrant{}
+	if database.DB != nil && len(jobIDs) > 0 && database.DB.Migrator().HasTable(&model.DownloadGrant{}) {
+		var grants []model.DownloadGrant
+		if err := database.DB.WithContext(c.Request.Context()).
+			Where("user_id = ? AND job_id IN ?", userID, jobIDs).
+			Find(&grants).Error; err == nil {
+			for _, g := range grants {
+				grantByJob[g.JobID] = g
+			}
+		}
+	}
+
+	appealByOrder := map[uuid.UUID]*userOrderAppealDigest{}
+	if database.DB != nil && len(orderIDs) > 0 && database.DB.Migrator().HasTable(&model.OrderAppeal{}) {
+		var appeals []model.OrderAppeal
+		if err := database.DB.WithContext(c.Request.Context()).
+			Where("user_id = ? AND order_id IN ?", userID, orderIDs).
+			Order("created_at DESC").
+			Find(&appeals).Error; err == nil {
+			for _, a := range appeals {
+				if _, exists := appealByOrder[a.OrderID]; !exists {
+					appealByOrder[a.OrderID] = &userOrderAppealDigest{
+						ID:              a.ID,
+						Status:          a.Status,
+						ReasonType:      a.ReasonType,
+						AdminReply:      a.AdminReply,
+						ReissuedGrantAt: a.ReissuedGrantAt,
+						CreatedAt:       a.CreatedAt,
+						HandledAt:       a.HandledAt,
+					}
+				}
+			}
+		}
+	}
+
+	now := time.Now()
+	for _, o := range orders {
+		item := userOrderSummaryDTO{
+			Order:        o,
+			LatestAppeal: appealByOrder[o.ID],
+		}
+		if o.PaperID != nil && *o.PaperID != uuid.Nil {
+			if p, ok := paperMap[*o.PaperID]; ok {
+				if strings.TrimSpace(p.Title) != "" {
+					item.PaperTitle = p.Title
+				} else {
+					item.PaperTitle = p.FileName
+				}
+				if p.LatestJobID != nil && *p.LatestJobID != uuid.Nil {
+					jid := *p.LatestJobID
+					item.JobID = &jid
+					dlPath := jobPathMap[jid]
+					if dlPath == "" {
+						item.FileExpired = true
+					} else if _, statErr := os.Stat(dlPath); statErr != nil {
+						item.FileExpired = true
+					}
+					if g, ok := grantByJob[jid]; ok {
+						item.DownloadCount = g.DownloadCount
+						exp := g.CreatedAt.Add(model.DownloadGrantTTL)
+						if g.ExpiresAt != nil && !g.ExpiresAt.IsZero() {
+							exp = *g.ExpiresAt
+						}
+						item.DownloadExpiresAt = &exp
+						if exp.After(now) || (g.Source == model.DownloadSourceOrder && g.DownloadCount == 0 && !item.FileExpired) {
+							item.DownloadUnlocked = true
+						}
+					} else if o.PaymentStatus == "paid" && o.UsedAt == nil && !item.FileExpired {
+						item.DownloadUnlocked = true
+					}
+				}
+			}
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 // UpdateOrderStatus 更新订单状态（仅限管理员调用，纵深防御校验权限与订单ID一致性）
@@ -180,7 +345,7 @@ func (h *OrderHandler) UpdateOrderStatus(c *gin.Context) {
 	}
 
 	if err := h.orderService.UpdateOrderStatus(targetOrderID, req.OrderStatus, req.PaymentStatus); err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "更新订单状态失败", err.Error())
 		return
 	}
 
@@ -222,7 +387,7 @@ func (h *OrderHandler) GetOrderStatistics(c *gin.Context) {
 
 	stats, err := h.orderService.GetOrderStatistics(userID.(uuid.UUID))
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取订单统计失败", err.Error())
 		return
 	}
 
@@ -262,7 +427,7 @@ func (h *OrderHandler) GetOrders(c *gin.Context) {
 	// 调用服务获取所有订单
 	orders, total, err := h.orderService.GetAllOrders(page, pageSize, statusFilter)
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取订单列表失败", err.Error())
 		return
 	}
 
@@ -301,7 +466,7 @@ func (h *OrderHandler) GetOrderStatisticsForAdmin(c *gin.Context) {
 
 	stats, err := h.orderService.GetOrderStatisticsForAdmin()
 	if err != nil {
-		utils.InternalServerError(c, err.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "获取订单统计失败", err.Error())
 		return
 	}
 

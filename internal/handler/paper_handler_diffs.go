@@ -86,7 +86,7 @@ func (h *PaperHandler) ApplySelectedDiffs(c *gin.Context) {
 
 	result, fixErr := h.paperService.FixPaperFormat(uid, paperID, checkResult.ID)
 	if fixErr != nil {
-		utils.InternalServerError(c, "应用修正失败: "+fixErr.Error())
+		utils.ErrorResponse(c, http.StatusInternalServerError, "应用修正失败", fixErr.Error())
 		return
 	}
 

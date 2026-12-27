@@ -1,3 +1,4 @@
+# 仅作示例配置；生产环境推荐使用 deploy/docker-compose.centos.yml
 version: '3.8'
 
 services:
@@ -16,7 +17,7 @@ services:
       - DATABASE_HOST=10.0.0.1
       - DATABASE_PORT=5432
       - DATABASE_USER=postgres
-      - DATABASE_PASSWORD=postgres
+      - DATABASE_PASSWORD=${DATABASE_PASSWORD:?DATABASE_PASSWORD is required}
       - DATABASE_NAME=paper_checker
       - REDIS_ADDR=10.0.0.2:6379
     volumes:

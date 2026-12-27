@@ -240,16 +240,23 @@ func RebuildManualTOCToNativeFieldInXML(
 		if lvl == 0 {
 			continue
 		}
-		title := strings.TrimSpace(paragraphPlainText(elem))
+		title := strings.TrimSpace(html.UnescapeString(paragraphPlainText(elem)))
 		if title == "" {
 			continue
 		}
 		seq++
 		anchor := ""
-		// 若该段已有唯一合法书签，直接复用；否则注入新书签
-		existingNames := nativeBookmarkNamePattern.FindAllStringSubmatch(elem, -1)
-		if len(existingNames) == 1 && existingNames[0][1] != "" && strings.Contains(elem, "<w:bookmarkEnd") {
-			anchor = existingNames[0][1]
+		// 仅复用稳定的非临时唯一书签；过滤 Word/WPS 自动生成的 _GoBack / _Hlk* 易失书签
+		var stableBookmarks []string
+		for _, bm := range nativeBookmarkNamePattern.FindAllStringSubmatch(elem, -1) {
+			name := bm[1]
+			if name == "" || name == "_GoBack" || strings.HasPrefix(name, "_Hlk") {
+				continue
+			}
+			stableBookmarks = append(stableBookmarks, name)
+		}
+		if len(stableBookmarks) == 1 && strings.Contains(elem, "<w:bookmarkEnd") {
+			anchor = stableBookmarks[0]
 		} else {
 			maxBmID++
 			anchor = fmt.Sprintf("_TocAuto%04d", seq)

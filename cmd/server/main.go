@@ -98,13 +98,18 @@ func main() {
 	rbacHandler := handler.NewRBACHandler()
 	configHandler := handler.NewConfigHandler()
 	billingHandler := handler.NewBillingHandler()
-	paperWorkflowHandler := handler.NewPaperWorkflowHandler(service.NewPaperWorkflowService(database.DB))
+	workflowSvc := service.NewPaperWorkflowService(database.DB)
+	batchWorkflowSvc := service.NewBatchWorkflowService(database.DB, workflowSvc)
+	paperWorkflowHandler := handler.NewPaperWorkflowHandler(workflowSvc)
 	paperWorkflowHandler.SetPaymentConfig(cfg)
+	batchWorkflowHandler := handler.NewBatchWorkflowHandler(batchWorkflowSvc)
+	quotaHandler := handler.NewQuotaHandler(cfg)
 	dataPermissionHandler := handler.NewDataPermissionHandler()
 	permissionPackageHandler := handler.NewPermissionPackageHandler()
 
 	// New handlers
-	adminOrderHandler := handler.NewAdminOrderHandler()
+	adminOrderHandler := handler.NewAdminOrderHandlerWithConfig(cfg)
+	orderAppealHandler := handler.NewOrderAppealHandlerWithConfig(cfg)
 	paperHistoryHandler := handler.NewPaperHistoryHandler()
 	batchHandler := handler.NewBatchHandler()
 	paymentCheckHandler := handler.NewPaymentCheckHandler()
@@ -118,8 +123,11 @@ func main() {
 	// ACL handlers
 	aclHandler := handler.NewACLHandler()
 
-	// 静态文件访问：同时暴露 /uploads 与 /api/v1/uploads，确保仅反代 /api 的生产环境也能加载头像与二维码图片
-	router.Static("/uploads", "./uploads")
+	// 静态文件仅白名单暴露公开图片与头像目录，学生原稿/修正稿/预览缓存/模板必须走鉴权业务接口
+	// （在创建 apiV1 后通过 registerPublicUploadRoutes 统一注册）
+
+	legacyParseUserLimiter := middleware.NewUserWindowRateLimiter(envIntOrDefault("LEGACY_PARSE_USER_HOURLY_LIMIT", 30), time.Hour)
+	workflowRunUserLimiter := middleware.NewUserWindowRateLimiter(envIntOrDefault("WORKFLOW_RUN_USER_HOURLY_LIMIT", 30), time.Hour)
 
 	// API routes - keep original route structure, add v1 version support
 	api := router.Group("/api")
@@ -139,12 +147,15 @@ func main() {
 		// Authentication routes
 		auth := api.Group("/auth")
 		{
-			auth.POST("/register", authHandler.Register)
+			auth.POST("/register", middleware.RegisterRateLimitMiddleware(), authHandler.Register)
 			auth.POST("/login", middleware.LoginRateLimitMiddleware(), authHandler.Login)
+			auth.GET("/admin/captcha", middleware.LoginRateLimitMiddleware(), authHandler.GetAdminCaptcha)
+			auth.POST("/admin/login", middleware.LoginRateLimitMiddleware(), authHandler.AdminLogin)
+			auth.GET("/session-check", middleware.AuthMiddleware(cfg, database.DB), authHandler.SessionCheck)
 			auth.POST("/refresh", authHandler.RefreshToken) // Add refresh token route
-			auth.POST("/forgot-password", authHandler.SendResetCode)
-			auth.POST("/verify-reset-code", authHandler.VerifyResetCode)
-			auth.POST("/reset-password", authHandler.ResetPasswordByCode)
+			auth.POST("/forgot-password", middleware.LoginRateLimitMiddleware(), authHandler.SendResetCode)
+			auth.POST("/verify-reset-code", middleware.LoginRateLimitMiddleware(), authHandler.VerifyResetCode)
+			auth.POST("/reset-password", middleware.LoginRateLimitMiddleware(), authHandler.ResetPasswordByCode)
 			auth.POST("/logout", middleware.AuthMiddleware(cfg, database.DB), authHandler.Logout) // Add logout route
 			auth.GET("/profile", middleware.AuthMiddleware(cfg, database.DB), authHandler.GetProfile)
 			auth.PUT("/profile", middleware.AuthMiddleware(cfg, database.DB), authHandler.UpdateProfile)
@@ -200,11 +211,13 @@ func main() {
 		order := api.Group("/order", middleware.AuthMiddleware(cfg, database.DB))
 		{
 			order.POST("", orderHandler.CreateOrder)
+			order.GET("/appeals", orderAppealHandler.GetMyOrderAppeals)
+			order.GET("/statistics", orderHandler.GetOrderStatistics)
 			order.GET("/:id", orderHandler.GetOrderByID)
 			order.GET("", orderHandler.GetOrdersByUserID)
 			order.PUT("/:id/cancel", orderHandler.CancelOrder)
 			order.POST("/:id/sync-payment", paymentHandler.SyncOrderPayment)
-			order.GET("/statistics", orderHandler.GetOrderStatistics)
+			order.POST("/:id/appeal", orderAppealHandler.CreateOrderAppeal)
 		}
 
 		// Payment routes
@@ -232,16 +245,16 @@ func main() {
 		// Paper routes
 		paper := api.Group("/paper", middleware.AuthMiddleware(cfg, database.DB))
 		{
-			paper.POST("/parse-format-requirements", paperHandler.ParseFormatRequirements)
+			paper.POST("/parse-format-requirements", legacyParseUserLimiter.Limit(), paperHandler.ParseFormatRequirements)
 
 			// Chongqing Institute of Technology format processing
-			paper.POST("/cqcec-format", paperHandler.HandleCQCECFormat)
+			paper.POST("/cqcec-format", legacyParseUserLimiter.Limit(), paperHandler.HandleCQCECFormat)
 
 			// Format standard related
 			paper.GET("/standards", paperHandler.GetFormatStandards)
 
 			// Upload and parse template file
-			paper.POST("/upload-template", paperHandler.UploadTemplate)
+			paper.POST("/upload-template", legacyParseUserLimiter.Limit(), paperHandler.UploadTemplate)
 
 			// Paper upload and management
 			// POST /upload → PaperHandler.UploadPaper：multipart 上传论文文件，付费门闸、校验、落库后异步格式检查/修正
@@ -282,7 +295,7 @@ func main() {
 		{
 			contact.POST("/messages", contactHandler.CreateContactMessage) // Create contact message (no authentication)
 			// Add admin authentication middleware to following routes
-			adminContact := contact.Group("", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware())
+			adminContact := contact.Group("", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware(), middleware.AdminRBACMiddleware())
 			{
 				adminContact.GET("/messages", contactHandler.GetContactMessages)          // Get all contact messages
 				adminContact.GET("/messages/:id", contactHandler.GetContactMessageByID)   // Get single contact message
@@ -399,6 +412,10 @@ func main() {
 			admin.GET("/acl/resource", aclHandler.GetResourceACL)
 			admin.GET("/acl/user/:user_id", aclHandler.GetUserACLs)
 			admin.DELETE("/acl/resource", aclHandler.DeleteResourceACL)
+
+			// 订单申诉管理
+			admin.GET("/order-appeals", orderAppealHandler.GetAdminOrderAppeals)
+			admin.PUT("/order-appeals/:id", orderAppealHandler.HandleAdminOrderAppeal)
 		}
 	}
 
@@ -406,7 +423,7 @@ func main() {
 	apiV1 := router.Group("/api/v1")
 	{
 		// Public routes (no authentication)
-		apiV1.Static("/uploads", "./uploads")
+		registerPublicUploadRoutes(router, apiV1, "./uploads")
 		apiV1.GET("/config/public/paper-check", configHandler.GetPaperCheckConfigPublic) // Publicly get paper format check config
 		apiV1.GET("/config/public/contact", configHandler.GetContactInfo)                // Publicly get contact info
 		apiV1.GET("/config/public/billing", billingHandler.GetServiceConfig)
@@ -417,15 +434,26 @@ func main() {
 		apiV1.GET("/payment/channels", paymentHandler.GetEnabledChannels)
 		apiV1.POST("/promo-codes/redeem", middleware.AuthMiddleware(cfg, database.DB), promoCodeHandler.Redeem)
 
+		// 账户次数余额、次卡包购买与充值卡密兑换（登录态）
+		quota := apiV1.Group("/quota", middleware.AuthMiddleware(cfg, database.DB))
+		{
+			quota.GET("/overview", quotaHandler.GetOverview)
+			quota.POST("/orders", quotaHandler.CreatePackageOrder)
+			quota.POST("/redeem", quotaHandler.RedeemQuotaCode)
+		}
+
 		// Authentication routes
 		auth := apiV1.Group("/auth")
 		{
-			auth.POST("/register", authHandler.Register)
+			auth.POST("/register", middleware.RegisterRateLimitMiddleware(), authHandler.Register)
 			auth.POST("/login", middleware.LoginRateLimitMiddleware(), authHandler.Login)
+			auth.GET("/admin/captcha", middleware.LoginRateLimitMiddleware(), authHandler.GetAdminCaptcha)
+			auth.POST("/admin/login", middleware.LoginRateLimitMiddleware(), authHandler.AdminLogin)
+			auth.GET("/session-check", middleware.AuthMiddleware(cfg, database.DB), authHandler.SessionCheck)
 			auth.POST("/refresh", authHandler.RefreshToken)
-			auth.POST("/forgot-password", authHandler.SendResetCode)
-			auth.POST("/verify-reset-code", authHandler.VerifyResetCode)
-			auth.POST("/reset-password", authHandler.ResetPasswordByCode)
+			auth.POST("/forgot-password", middleware.LoginRateLimitMiddleware(), authHandler.SendResetCode)
+			auth.POST("/verify-reset-code", middleware.LoginRateLimitMiddleware(), authHandler.VerifyResetCode)
+			auth.POST("/reset-password", middleware.LoginRateLimitMiddleware(), authHandler.ResetPasswordByCode)
 			auth.POST("/logout", middleware.AuthMiddleware(cfg, database.DB), authHandler.Logout)
 			auth.GET("/profile", middleware.AuthMiddleware(cfg, database.DB), authHandler.GetProfile)
 			auth.PUT("/profile", middleware.AuthMiddleware(cfg, database.DB), authHandler.UpdateProfile)
@@ -480,22 +508,33 @@ func main() {
 		order := apiV1.Group("/order", middleware.AuthMiddleware(cfg, database.DB))
 		{
 			order.POST("", orderHandler.CreateOrder)
+			order.GET("/appeals", orderAppealHandler.GetMyOrderAppeals)
+			order.GET("/statistics", orderHandler.GetOrderStatistics)
 			order.GET("/:id", orderHandler.GetOrderByID)
 			order.GET("", orderHandler.GetOrdersByUserID)
 			order.PUT("/:id/cancel", orderHandler.CancelOrder)
 			order.POST("/:id/sync-payment", paymentHandler.SyncOrderPayment)
-			order.GET("/statistics", orderHandler.GetOrderStatistics)
+			order.POST("/:id/appeal", orderAppealHandler.CreateOrderAppeal)
 		}
 
 		// Admin order routes
-		adminOrder := apiV1.Group("/admin/orders", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware())
+		adminOrder := apiV1.Group("/admin/orders", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware(), middleware.AdminRBACMiddleware())
 		{
 			adminOrder.GET("", adminOrderHandler.GetOrders)
 			adminOrder.GET("/statistics", adminOrderHandler.GetOrderStatisticsForAdmin)
 			adminOrder.GET("/:id", adminOrderHandler.GetOrderByID)
 			adminOrder.PUT("/:id", adminOrderHandler.UpdateOrderStatus)
+			adminOrder.PUT("/:id/status", adminOrderHandler.UpdateOrderStatus)
+			adminOrder.POST("/:id/refund", adminOrderHandler.RefundOrder)
 			adminOrder.DELETE("/:id", adminOrderHandler.DeleteOrder)
 			adminOrder.PUT("/batch-update-status", adminOrderHandler.BatchUpdateOrderStatus)
+		}
+
+		// Admin order appeals routes (RBAC)
+		adminAppeals := apiV1.Group("/admin/order-appeals", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware(), middleware.AdminRBACMiddleware())
+		{
+			adminAppeals.GET("", orderAppealHandler.GetAdminOrderAppeals)
+			adminAppeals.PUT("/:id", orderAppealHandler.HandleAdminOrderAppeal)
 		}
 
 		// Payment routes
@@ -522,12 +561,12 @@ func main() {
 		// Paper routes
 		paper := apiV1.Group("/paper", middleware.AuthMiddleware(cfg, database.DB))
 		{
-			paper.POST("/parse-format-requirements", paperHandler.ParseFormatRequirements)
-			paper.POST("/cqcec-format", paperHandler.HandleCQCECFormat)
+			paper.POST("/parse-format-requirements", legacyParseUserLimiter.Limit(), paperHandler.ParseFormatRequirements)
+			paper.POST("/cqcec-format", legacyParseUserLimiter.Limit(), paperHandler.HandleCQCECFormat)
 			paper.GET("/standards", paperHandler.GetFormatStandards)
 
 			// Upload and parse template file
-			paper.POST("/upload-template", paperHandler.UploadTemplate)
+			paper.POST("/upload-template", legacyParseUserLimiter.Limit(), paperHandler.UploadTemplate)
 
 			// Paper upload and management
 			// POST /upload → PaperHandler.UploadPaper：multipart 上传论文文件，付费门闸、校验、落库后异步格式检查/修正
@@ -550,7 +589,7 @@ func main() {
 		}
 
 		// Admin paper history record routes
-		adminPaperHistory := apiV1.Group("/admin/paper-history", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware())
+		adminPaperHistory := apiV1.Group("/admin/paper-history", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware(), middleware.AdminRBACMiddleware())
 		{
 			adminPaperHistory.GET("", paperHistoryHandler.GetPaperCheckRecordsForAdmin)
 			adminPaperHistory.GET("/:id", paperHistoryHandler.GetPaperCheckRecordByIDForAdmin)
@@ -587,7 +626,7 @@ func main() {
 		{
 			contact.POST("/messages", contactHandler.CreateContactMessage) // Create contact message (no authentication)
 			// Add admin authentication middleware to following routes
-			adminContact := contact.Group("", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware())
+			adminContact := contact.Group("", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware(), middleware.AdminRBACMiddleware())
 			{
 				adminContact.GET("/messages", contactHandler.GetContactMessages)
 				adminContact.GET("/messages/:id", contactHandler.GetContactMessageByID)
@@ -617,7 +656,7 @@ func main() {
 		}
 
 		// Batch operation routes
-		batch := apiV1.Group("/batch", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware())
+		batch := apiV1.Group("/batch", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware(), middleware.AdminRBACMiddleware())
 		{
 			batch.PUT("/update-status", batchHandler.BatchUpdateStatus)
 			batch.DELETE("/delete", batchHandler.BatchDelete)
@@ -657,16 +696,25 @@ func main() {
 			admin.GET("/promo-codes", promoCodeHandler.List)
 			admin.PATCH("/promo-codes/:id/status", promoCodeHandler.SetActive)
 			admin.GET("/promo-codes/:id/grants", promoCodeHandler.ListGrants)
+			admin.GET("/billing/quota-packages", quotaHandler.AdminListPackages)
+			admin.POST("/billing/quota-packages", quotaHandler.AdminCreatePackage)
+			admin.PUT("/billing/quota-packages/:id", quotaHandler.AdminUpdatePackage)
+			admin.DELETE("/billing/quota-packages/:id", quotaHandler.AdminDeletePackage)
+			admin.PUT("/billing/batch-config", quotaHandler.AdminUpdateBatchConfig)
 			admin.GET("/stats", adminHandler.GetSystemStats)
 
 			admin.GET("/users", adminHandler.GetUsers)
+			admin.POST("/users/:id/quota-adjust", quotaHandler.AdminAdjustUserQuota)
+			admin.GET("/users/:id/quota-ledger", quotaHandler.AdminGetUserQuotaLedger)
 			admin.POST("/users", adminHandler.CreateUser)                                    // Create user
 			admin.PUT("/users/:id", adminHandler.UpdateUser)                                 // Update user
-			admin.GET("/users/:id/roles", rbacHandler.GetUserRolesByID)                      // 閼惧嘲褰囥劍鍩涚憴鎺曞閸掓銆?			admin.GET("/users/:id/permissions", rbacHandler.GetUserPermissionsByID) // 閼惧嘲褰囬悽銊﹀煕閺夊啴閸掓
-			admin.GET("/users/:id/direct-permissions", rbacHandler.GetUserDirectPermissions) // 鑾峰彇鐢ㄦ埛鐩存帴鍒嗛厤鐨勬潈闄?			admin.PUT("/users/:id/role", adminHandler.UpdateUserRole)
+			admin.GET("/users/:id/roles", rbacHandler.GetUserRolesByID)                      // 获取用户角色列表
+			admin.GET("/users/:id/permissions", rbacHandler.GetUserPermissionsByID)          // 获取用户权限列表
+			admin.GET("/users/:id/direct-permissions", rbacHandler.GetUserDirectPermissions) // 获取用户直接分配的权限
+			admin.PUT("/users/:id/role", adminHandler.UpdateUserRole)                        // 更新用户角色
 			admin.PUT("/users/:id/status", adminHandler.UpdateUserStatus)
 			admin.DELETE("/users/:id", adminHandler.DeleteUser)
-			admin.POST("/users/set-super-admin", adminHandler.SetUserAsSuperAdmin) // 璁剧疆鐢ㄦ埛涓鸿秴绾х鐞嗗憳
+			admin.POST("/users/set-super-admin", adminHandler.SetUserAsSuperAdmin) // 设置用户为超级管理员
 			admin.GET("/papers", adminHandler.GetPapers)
 			admin.DELETE("/papers/:id", adminHandler.DeletePaper)
 			admin.POST("/papers/batch-delete", adminHandler.BatchDeletePapers)
@@ -824,7 +872,7 @@ func main() {
 		apiV1.GET("/universities/:id/download-template", middleware.AuthMiddleware(cfg, database.DB), universityHandler.DownloadTemplate)
 
 		// Admin university management routes
-		adminUniversities := apiV1.Group("/admin/universities", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware())
+		adminUniversities := apiV1.Group("/admin/universities", middleware.AuthMiddleware(cfg, database.DB), middleware.AdminMiddleware(), middleware.AdminRBACMiddleware())
 		{
 			adminUniversities.GET("", adminUniversityHandler.GetUniversities)
 			adminUniversities.GET("/:id/template-file", adminUniversityHandler.DownloadTemplateFile)
@@ -843,9 +891,9 @@ func main() {
 		apiV2.GET("/templates/:template_id/profile", paperWorkflowHandler.GetTemplateProfile)
 		apiV2.PUT("/templates/:template_id/profile/confirm", paperWorkflowHandler.ConfirmTemplateProfile)
 		apiV2.POST("/papers", paperWorkflowHandler.CreatePaperJob)
-		apiV2.POST("/jobs/:job_id/run", paperWorkflowHandler.RunJob)
+		apiV2.POST("/jobs/:job_id/run", workflowRunUserLimiter.Limit(), paperWorkflowHandler.RunJob)
 		apiV2.GET("/jobs/:job_id", paperWorkflowHandler.GetJob)
-		// 预览：只校验登录+归属，永不收费（Content-Disposition: inline）
+		// 预览：原稿免费；修正稿未解锁时默认仅提供带水印 PDF 预览，禁止直出完整可编辑 .docx
 		apiV2.GET("/jobs/:job_id/preview", paperWorkflowHandler.PreviewJob)
 		// 差异明细：分页返回，数据源是 job 的 rule_audit（v2 不写 check_results）
 		apiV2.GET("/jobs/:job_id/diff", paperWorkflowHandler.GetJobDiff)
@@ -855,17 +903,20 @@ func main() {
 		apiV2.POST("/jobs/:job_id/send-email", paperWorkflowHandler.SendJobEmail)
 		apiV2.GET("/jobs/:job_id/download", paperWorkflowHandler.DownloadJob)
 		apiV2.PATCH("/jobs/:job_id/confirm", paperWorkflowHandler.ConfirmJob)
+
+		// 批量论文排版（独立单路异步排队 + 流式 ZIP 打包下载）
+		apiV2.POST("/batches", batchWorkflowHandler.CreateBatch)
+		apiV2.GET("/batches", batchWorkflowHandler.ListBatches)
+		apiV2.GET("/batches/:batch_id", batchWorkflowHandler.GetBatchDetail)
+		apiV2.GET("/batches/:batch_id/download-zip", batchWorkflowHandler.DownloadBatchZIP)
 	}
 
-	// Health check route
+	// Health check route：仅返回最小存活信息，避免向公网暴露 RBAC 模型、数据库或内部表结构
 	router.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
-			"status": "ok",
-			"rbac":   database.GetRBACHealthStatus(cfg.RBAC.Model),
+			"status":  "ok",
+			"message": "服务正常",
 		})
-	})
-	router.GET("/health/rbac", func(c *gin.Context) {
-		c.JSON(http.StatusOK, database.GetRBACHealthStatus(cfg.RBAC.Model))
 	})
 
 	// Start server
@@ -874,11 +925,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go service.StartOrderExpirationTask(ctx, time.Minute)
+	batchWorkflowSvc.StartWorker(ctx)
 	service.StartFileCleanupWorker(ctx, service.DefaultPaperCleanupDirs(), service.PaperFileRetentionDuration(), time.Hour)
 
 	server := &http.Server{Addr: serverAddr, Handler: router}
 	go func() {
 		<-ctx.Done()
+		middleware.GlobalTokenBlacklist.Stop()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
@@ -950,6 +1003,17 @@ func buildAllowedOriginMatcher(cfg *config.Config) func(string) bool {
 		}
 		return false
 	}
+}
+
+func envIntOrDefault(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+		return v
+	}
+	return fallback
 }
 
 func extractNormalizedOrigin(raw string) string {

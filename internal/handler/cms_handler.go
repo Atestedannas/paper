@@ -91,7 +91,7 @@ func (h *CmsHandler) GetPost(c *gin.Context) {
 		return
 	}
 
-	database.DB.Model(&post).UpdateColumn("view_count", post.ViewCount+1)
+	database.DB.Model(&model.CmsPost{}).Where("id = ?", post.ID).UpdateColumn("view_count", gorm.Expr("view_count + 1"))
 	post.ViewCount++
 
 	utils.SuccessResponse(c, "获取成功", post)

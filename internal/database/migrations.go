@@ -25,6 +25,15 @@ type MigrationRecord struct {
 	AppliedAt time.Time `gorm:"default:CURRENT_TIMESTAMP"`
 }
 
+// criticalMigrationNames 列出必须 fail-fast 的关键迁移名称。
+// 这些迁移若失败，服务不得带病启动，避免运行时才以 500 或安全策略失效暴露。
+var criticalMigrationNames = map[string]bool{
+	"20261217_add_token_version":              true,
+	"20261221_admin_menus_and_appeals":        true,
+	"20261224_add_payment_refund_idempotency": true,
+	"20261225_concurrency_and_query_indexes":  true,
+}
+
 // RunMigrations 运行所有迁移
 func RunMigrations() error {
 	// 确保迁移记录表存在
@@ -95,15 +104,27 @@ func RunMigrations() error {
 		&Migration20261211DownloadGrantExpiry{},
 		// 会话版本列：后登录挤掉前登录，旧 refresh token 不可续命
 		&Migration20261217AddTokenVersion{},
+		// 标准后台菜单与权限记录补齐 + 订单申诉表
+		&Migration20261221AdminMenusAndAppeals{},
+		// 支付退款幂等单号与退款状态列
+		&Migration20261224AddPaymentRefundIdempotency{},
+		// 并发与慢查询复合索引 + PostgreSQL pg_trgm GIN 索引
+		&Migration20261225ConcurrencyAndQueryIndexes{},
 	}
 
-	// 按顺序执行迁移。单个迁移失败不阻止后续，也不阻断启动：
-	// 这些历史迁移大量硬编码依赖 check_results / format_templates 等表，
-	// 而它们跑在 AutoMigrate 之前（见 PerformMigration），空库上必然失败。
-	// 真正的建表由随后的 AutoMigrate 完成，因此这里只记录失败清单。
+	return runMigrationList(DB, migrations)
+}
+
+// runMigrationList 按顺序执行迁移列表。
+// 历史非关键迁移失败仅记告警（兼容空库 AutoMigrate 前的执行顺序）；
+// 关键迁移（见 criticalMigrationNames）失败则立即返回错误以阻断启动。
+func runMigrationList(db *gorm.DB, list []Migration) error {
 	var failed []string
-	for _, migration := range migrations {
-		if err := runMigration(migration); err != nil {
+	for _, migration := range list {
+		if err := runMigrationWithDB(db, migration); err != nil {
+			if criticalMigrationNames[migration.Name()] {
+				return fmt.Errorf("critical migration %s failed: %w", migration.Name(), err)
+			}
 			log.Printf("⚠️  Migration %s failed (non-fatal, continuing): %v", migration.Name(), err)
 			failed = append(failed, migration.Name())
 		}
@@ -114,18 +135,21 @@ func RunMigrations() error {
 	} else {
 		log.Println("All migrations completed successfully")
 	}
-	// 迁移失败不再向上返回错误：表结构由 PerformMigration 里的 AutoMigrate 兜底。
-	// 若这里返回 error，main.go 会 log.Fatalf 直接退出，全新环境永远起不来。
 	return nil
 }
 
 // runMigration 运行单个迁移
 func runMigration(migration Migration) error {
+	return runMigrationWithDB(DB, migration)
+}
+
+// runMigrationWithDB 在指定数据库连接上执行单个迁移
+func runMigrationWithDB(db *gorm.DB, migration Migration) error {
 	name := migration.Name()
 
 	// 检查迁移是否已执行
 	var record MigrationRecord
-	result := DB.Where("name = ?", name).First(&record)
+	result := db.Where("name = ?", name).First(&record)
 	if result.Error == nil {
 		log.Printf("Migration %s already applied, skipping", name)
 		return nil
@@ -135,7 +159,7 @@ func runMigration(migration Migration) error {
 	startTime := time.Now()
 
 	// 在事务中执行迁移
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	err := db.Transaction(func(tx *gorm.DB) error {
 		// 执行迁移
 		if err := migration.Up(tx); err != nil {
 			log.Printf("Migration %s failed: %v", name, err)

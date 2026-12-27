@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/paper-format-checker/backend/internal/model"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
@@ -78,57 +79,97 @@ func (s *RefreshTokenService) ValidateRefreshToken(token string, maxRefreshCount
 }
 
 func (s *RefreshTokenService) RefreshToken(oldToken string, newToken string, newExpiresAt time.Time, tokenVersion int64, maxRefreshCount int) (*model.RefreshToken, error) {
-	oldRefreshToken, err := s.ValidateRefreshToken(oldToken, maxRefreshCount)
+	// Rotation is bounded by session expiry/revocation, not by a refresh-count
+	// cap. Keep the parameter for API compatibility with older callers.
+	_ = maxRefreshCount
+
+	var newRefreshToken *model.RefreshToken
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var oldRefreshToken model.RefreshToken
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("token = ?", oldToken).
+			First(&oldRefreshToken).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrRefreshTokenNotFound
+			}
+			return err
+		}
+		if oldRefreshToken.IsExpired() {
+			return ErrRefreshTokenExpired
+		}
+		if oldRefreshToken.IsRevoked() {
+			return ErrRefreshTokenRevoked
+		}
+		if oldRefreshToken.TokenVersion != tokenVersion {
+			return ErrRefreshTokenRevoked
+		}
+
+		// 再次校验用户当前 token_version，确保会话已被新登录挤掉后旧 refresh token 不可续命。
+		var user model.User
+		if err := tx.Select("id", "token_version").First(&user, "id = ?", oldRefreshToken.UserID).Error; err == nil {
+			if user.TokenVersion != oldRefreshToken.TokenVersion {
+				return ErrRefreshTokenRevoked
+			}
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+
+		now := time.Now()
+		res := tx.Model(&model.RefreshToken{}).
+			Where("id = ? AND revoked = ?", oldRefreshToken.ID, false).
+			Updates(map[string]interface{}{
+				"revoked":        true,
+				"revoked_at":     now,
+				"revoked_reason": "token refreshed",
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrRefreshTokenRevoked
+		}
+
+		newRefreshToken = &model.RefreshToken{
+			Token:           newToken,
+			UserID:          oldRefreshToken.UserID,
+			TokenVersion:    tokenVersion,
+			RefreshCount:    oldRefreshToken.RefreshCount + 1,
+			ExpiresAt:       newExpiresAt,
+			LastRefreshedAt: now,
+			Revoked:         false,
+		}
+		return tx.Create(newRefreshToken).Error
+	})
 	if err != nil {
 		return nil, err
 	}
-	if oldRefreshToken.TokenVersion != tokenVersion {
-		return nil, ErrRefreshTokenRevoked
-	}
-
-	tx := s.db.Begin()
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-		}
-	}()
-
-	oldRefreshToken.Revoke("token refreshed")
-	if err := tx.Save(oldRefreshToken).Error; err != nil {
-		tx.Rollback()
-		return nil, err
-	}
-
-	newRefreshToken := &model.RefreshToken{
-		Token:           newToken,
-		UserID:          oldRefreshToken.UserID,
-		TokenVersion:    tokenVersion,
-		RefreshCount:    oldRefreshToken.RefreshCount + 1,
-		ExpiresAt:       newExpiresAt,
-		LastRefreshedAt: time.Now(),
-		Revoked:         false,
-	}
-
-	if err := tx.Create(newRefreshToken).Error; err != nil {
-		tx.Rollback()
-		return nil, err
-	}
-
-	if err := tx.Commit().Error; err != nil {
-		return nil, err
-	}
-
 	return newRefreshToken, nil
 }
 
 func (s *RefreshTokenService) RevokeRefreshToken(token string, reason string) error {
-	refreshToken, err := s.GetRefreshToken(token)
-	if err != nil {
+	now := time.Now()
+	res := s.db.Model(&model.RefreshToken{}).
+		Where("token = ? AND revoked = ?", token, false).
+		Updates(map[string]interface{}{
+			"revoked":        true,
+			"revoked_at":     now,
+			"revoked_reason": reason,
+		})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected > 0 {
+		return nil
+	}
+	// 区分记录不存在与已撤销：保持原契约对不存在返回 ErrRefreshTokenNotFound，对已撤销幂等返回 nil。
+	var exists int64
+	if err := s.db.Model(&model.RefreshToken{}).Where("token = ?", token).Count(&exists).Error; err != nil {
 		return err
 	}
-
-	refreshToken.Revoke(reason)
-	return s.db.Save(refreshToken).Error
+	if exists == 0 {
+		return ErrRefreshTokenNotFound
+	}
+	return nil
 }
 
 func (s *RefreshTokenService) RevokeUserRefreshTokens(userID uuid.UUID, reason string) error {
@@ -175,9 +216,11 @@ func (s *RefreshTokenService) StartCleanupTask(ctx context.Context, interval tim
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := s.CleanupExpiredTokens(); err != nil {
-					log.Printf("component=refresh_token_cleanup error=%q", err)
-				}
+				runWithPanicRecovery("REFRESH_TOKEN_CLEANUP", func() {
+					if err := s.CleanupExpiredTokens(); err != nil {
+						log.Printf("component=refresh_token_cleanup error=%q", err)
+					}
+				})
 			}
 		}
 	}()

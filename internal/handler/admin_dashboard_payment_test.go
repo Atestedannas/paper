@@ -36,7 +36,8 @@ func openDashboardPaymentTestDB(t *testing.T) *gorm.DB {
 		)`,
 		`CREATE TABLE payment_records (
 			id text PRIMARY KEY, order_id text, transaction_id text, payment_amount real,
-			payment_method text, payment_status text, payment_time datetime, extra_data text,
+			payment_method text, payment_status text, refund_no text, refund_status text DEFAULT '',
+			payment_time datetime, extra_data text,
 			created_at datetime, updated_at datetime
 		)`,
 	}

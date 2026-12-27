@@ -105,6 +105,39 @@ func TestCollectTemplateReviewItemsAndApplyConfirmedOverrides(t *testing.T) {
 	}
 }
 
+func TestBuildTemplateReviewSummary(t *testing.T) {
+	tplID := uuid.New()
+	profile := &templateprofile.Profile{
+		Confidence: 0.72,
+		Styles: map[string]templateprofile.StyleRule{
+			"body": {
+				FontEastAsia:   "宋体",
+				FontSizeHalfPt: "24",
+				ReviewRequired: true,
+				PropertyEvidence: map[string]templateprofile.PropertyEvidence{
+					"FontSizeHalfPt": {Value: "24", State: "conflict", Source: "conflict_between_samples"},
+				},
+			},
+			"heading_2": {
+				FontEastAsia:   "黑体",
+				FontSizeHalfPt: "28",
+				Confidence:     0.65,
+			},
+		},
+	}
+	summary := BuildTemplateReviewSummary(tplID, profile)
+	if summary.TemplateID != tplID || !summary.NeedsReview {
+		t.Fatalf("unexpected summary header: %+v", summary)
+	}
+	if summary.MissingCount == 0 || summary.ConflictCount == 0 || summary.LowConfidenceCount == 0 {
+		t.Fatalf("expected non-zero missing/conflict/low_confidence counts, got %+v", summary)
+	}
+	wantEndpoint := "/api/v2/paper/templates/" + tplID.String() + "/profile"
+	if summary.ReviewEndpoint != wantEndpoint {
+		t.Fatalf("ReviewEndpoint = %q, want %q", summary.ReviewEndpoint, wantEndpoint)
+	}
+}
+
 func TestConfirmTemplateProfilePermissions(t *testing.T) {
 	t.Chdir(t.TempDir())
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})

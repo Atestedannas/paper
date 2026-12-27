@@ -12,6 +12,7 @@ import (
 	"github.com/paper-format-checker/backend/internal/database"
 	"github.com/paper-format-checker/backend/internal/model"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // OrderService 订单服务接口
@@ -56,12 +57,17 @@ func ExpirePendingOrders() (int64, error) {
 }
 
 func StartOrderExpirationTask(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Minute
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		if _, err := ExpirePendingOrders(); err != nil {
-			log.Printf("expire pending orders: %v", err)
-		}
+		runWithPanicRecovery("ORDER_EXPIRATION", func() {
+			if _, err := ExpirePendingOrders(); err != nil {
+				log.Printf("expire pending orders: %v", err)
+			}
+		})
 		select {
 		case <-ctx.Done():
 			return
@@ -70,7 +76,7 @@ func StartOrderExpirationTask(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// CreateOrder 创建订单
+// CreateOrder 创建订单（事务内锁用户行防并发双建同等级未过期 pending 订单）
 func (s *orderService) CreateOrder(userID, memberLevelID uuid.UUID, paymentMethod string) (*model.Order, error) {
 	// 获取会员等级
 	memberService := NewMemberService()
@@ -78,50 +84,51 @@ func (s *orderService) CreateOrder(userID, memberLevelID uuid.UUID, paymentMetho
 	if err != nil {
 		return nil, err
 	}
-	var existing model.Order
-	if err := database.DB.Preload("MemberLevel").Where(
-		"user_id = ? AND member_level_id = ? AND order_status = ? AND payment_status = ? AND expired_at > ?",
-		userID, memberLevelID, "created", "pending", time.Now(),
-	).Order("created_at DESC").First(&existing).Error; err == nil {
-		return &existing, nil
-	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+
+	var resultOrder *model.Order
+	err = database.DB.Transaction(func(tx *gorm.DB) error {
+		lockUserRowIfExists(tx, userID)
+
+		var existing model.Order
+		if err := tx.Preload("MemberLevel").Where(
+			"user_id = ? AND member_level_id = ? AND order_status = ? AND payment_status = ? AND expired_at > ?",
+			userID, memberLevelID, "created", "pending", time.Now(),
+		).Order("created_at DESC").First(&existing).Error; err == nil {
+			resultOrder = &existing
+			return nil
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+
+		now := time.Now()
+		order := &model.Order{
+			UserID:        userID,
+			MemberLevelID: memberLevelID,
+			OrderNo:       generateOrderNo(),
+			TotalAmount:   level.Price,
+			PaymentMethod: paymentMethod,
+			PaymentStatus: "pending",
+			OrderStatus:   "created",
+			ExpiredAt:     now.Add(30 * time.Minute), // 订单30分钟后过期
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}
+		if err := tx.Create(order).Error; err != nil {
+			return err
+		}
+		if err := tx.Preload("MemberLevel").First(order, order.ID).Error; err != nil {
+			return err
+		}
+		resultOrder = order
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-
-	// 生成订单号
-	orderNo := generateOrderNo()
-
-	// 计算订单过期时间
-	startDate := time.Now()
-
-	// 创建订单
-	order := &model.Order{
-		UserID:        userID,
-		MemberLevelID: memberLevelID,
-		OrderNo:       orderNo,
-		TotalAmount:   level.Price,
-		PaymentMethod: paymentMethod,
-		PaymentStatus: "pending",
-		OrderStatus:   "created",
-		ExpiredAt:     startDate.Add(30 * time.Minute), // 订单30分钟后过期
-		CreatedAt:     time.Now(),
-		UpdatedAt:     time.Now(),
-	}
-
-	// 保存到数据库
-	if err := database.DB.Create(order).Error; err != nil {
-		return nil, err
-	}
-
-	// 加载关联数据
-	if err := database.DB.Preload("MemberLevel").First(order, order.ID).Error; err != nil {
-		return nil, err
-	}
-
-	return order, nil
+	return resultOrder, nil
 }
 
-// CreatePaperCheckOrder 创建论文检查订单
+// CreatePaperCheckOrder 创建论文检查订单（事务内锁用户行防并发双建同参数未过期 pending 订单）
 func (s *orderService) CreatePaperCheckOrder(userID uuid.UUID, serviceType string, amount float64, paperID, templateID, paymentMethod string) (*model.Order, error) {
 	var parsedPaperID *uuid.UUID
 	if value := strings.TrimSpace(paperID); value != "" {
@@ -130,46 +137,60 @@ func (s *orderService) CreatePaperCheckOrder(userID uuid.UUID, serviceType strin
 			return nil, fmt.Errorf("invalid paper id: %w", err)
 		}
 		parsedPaperID = &id
-		var existing model.Order
-		if err := database.DB.Where(
-			"user_id = ? AND service_type = ? AND paper_id = ? AND order_status = ? AND payment_status = ? AND expired_at > ? AND ABS(total_amount - ?) < 0.001",
-			userID, serviceType, id, "created", "pending", time.Now(), amount,
-		).Order("created_at DESC").First(&existing).Error; err == nil {
-			return &existing, nil
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, err
+	}
+
+	var resultOrder *model.Order
+	err := database.DB.Transaction(func(tx *gorm.DB) error {
+		lockUserRowIfExists(tx, userID)
+
+		if parsedPaperID != nil {
+			var existing model.Order
+			if err := tx.Where(
+				"user_id = ? AND service_type = ? AND paper_id = ? AND order_status = ? AND payment_status = ? AND expired_at > ? AND ABS(total_amount - ?) < 0.001",
+				userID, serviceType, *parsedPaperID, "created", "pending", time.Now(), amount,
+			).Order("created_at DESC").First(&existing).Error; err == nil {
+				resultOrder = &existing
+				return nil
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
 		}
-	}
-	// 生成订单号
-	orderNo := generateOrderNo()
 
-	// 计算订单过期时间
-	startDate := time.Now()
-
-	// 创建订单（论文检查订单不需要会员等级，设置一个默认的空 UUID）
-	memberLevelID := uuid.Nil
-
-	order := &model.Order{
-		UserID:        userID,
-		MemberLevelID: memberLevelID,
-		OrderNo:       orderNo,
-		TotalAmount:   amount,
-		PaymentMethod: paymentMethod,
-		PaymentStatus: "pending",
-		OrderStatus:   "created",
-		ServiceType:   serviceType,
-		PaperID:       parsedPaperID,
-		ExpiredAt:     startDate.Add(30 * time.Minute), // 订单30分钟后过期
-		CreatedAt:     time.Now(),
-		UpdatedAt:     time.Now(),
-	}
-
-	// 保存到数据库
-	if err := database.DB.Create(order).Error; err != nil {
+		now := time.Now()
+		order := &model.Order{
+			UserID:        userID,
+			MemberLevelID: uuid.Nil,
+			OrderNo:       generateOrderNo(),
+			TotalAmount:   amount,
+			PaymentMethod: paymentMethod,
+			PaymentStatus: "pending",
+			OrderStatus:   "created",
+			ServiceType:   serviceType,
+			PaperID:       parsedPaperID,
+			ExpiredAt:     now.Add(30 * time.Minute), // 订单30分钟后过期
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}
+		if err := tx.Create(order).Error; err != nil {
+			return err
+		}
+		resultOrder = order
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
+	return resultOrder, nil
+}
 
-	return order, nil
+// lockUserRowIfExists 在支持行锁的数据库（PostgreSQL）上串行化同一用户的并发建单请求；
+// 若用户表或记录在精简单元测试中不存在，则跳过行锁以免影响测试。
+func lockUserRowIfExists(tx *gorm.DB, userID uuid.UUID) {
+	if tx == nil || !tx.Migrator().HasTable(&model.User{}) {
+		return
+	}
+	var u model.User
+	_ = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("id = ?", userID).First(&u).Error
 }
 
 // GetOrderByID 根据ID获取订单
@@ -256,7 +277,14 @@ func (s *orderService) GetAllOrders(page, pageSize int, statusFilter string) ([]
 
 	baseQuery := database.DB.Model(&model.Order{})
 	if statusFilter != "" {
-		baseQuery = baseQuery.Where("order_status = ? OR payment_status = ?", statusFilter, statusFilter)
+		switch statusFilter {
+		case "created", "completed":
+			baseQuery = baseQuery.Where("order_status = ?", statusFilter)
+		case "pending", "paid", "expired":
+			baseQuery = baseQuery.Where("payment_status = ?", statusFilter)
+		default:
+			baseQuery = baseQuery.Where("order_status = ? OR payment_status = ?", statusFilter, statusFilter)
+		}
 	}
 
 	// 获取总记录数（Count 时不带 Preload）
@@ -312,45 +340,58 @@ func (s *orderService) UpdateOrderStatus(orderID uuid.UUID, orderStatus, payment
 			return result.Error
 		}
 		if result.RowsAffected == 0 {
+			// 并发回调或主动查单已先一步推进状态时，若已到达目标状态则幂等返回成功
+			var refreshed model.Order
+			if refreshErr := database.DB.Select("order_status", "payment_status").First(&refreshed, "id = ?", orderID).Error; refreshErr == nil &&
+				refreshed.OrderStatus == orderStatus && refreshed.PaymentStatus == paymentStatus {
+				return nil
+			}
 			return errors.New("order status changed concurrently")
 		}
 	}
 
-	// 如果订单已支付，创建或更新会员信息
+	// 退款状态变更时同步作废该订单关联的下载授权，防止后台手工改 refunded 后仍可继续下载
+	if paymentStatus == "refunded" || orderStatus == "refunded" {
+		if database.DB.Migrator().HasTable(&model.DownloadGrant{}) {
+			if err := database.DB.Where("ref_id = ? AND source = ?", orderID, model.DownloadSourceOrder).
+				Delete(&model.DownloadGrant{}).Error; err != nil {
+				return fmt.Errorf("作废退款订单下载授权失败: %w", err)
+			}
+		}
+		return nil
+	}
+
+	// 如果订单已支付，在同一个事务内原子认领 used_at 并创建/续费会员，消除事务外手动回滚 used_at 互相覆盖的竞态
 	if paymentStatus == "paid" && orderStatus == "completed" {
-		// 获取订单信息
-		// Paper service orders are one-time entitlements, not membership purchases.
 		if order.MemberLevelID == uuid.Nil {
 			return nil
 		}
-		claimedAt := time.Now()
-		claim := database.DB.Model(&model.Order{}).Where("id = ? AND used_at IS NULL", orderID).Update("used_at", claimedAt)
-		if claim.Error != nil {
-			return claim.Error
-		}
-		if claim.RowsAffected == 0 {
+		var activatedMember *model.Member
+		var skipped bool
+		err := database.DB.Transaction(func(tx *gorm.DB) error {
+			claimedAt := time.Now()
+			claim := tx.Model(&model.Order{}).
+				Where("id = ? AND used_at IS NULL", orderID).
+				Update("used_at", claimedAt)
+			if claim.Error != nil {
+				return claim.Error
+			}
+			if claim.RowsAffected == 0 {
+				skipped = true
+				return nil
+			}
+			member, mErr := activateOrRenewMemberTx(tx, order.UserID, order.MemberLevelID, true)
+			if mErr != nil {
+				return fmt.Errorf("开通或续费会员失败: %w", mErr)
+			}
+			activatedMember = member
 			return nil
-		}
-
-		// 创建或更新会员信息
-		memberService := NewMemberService()
-		_, err = memberService.GetMemberByUserID(order.UserID)
+		})
 		if err != nil {
-			// 会员不存在，创建新会员
-			newMember, err := memberService.CreateMember(order.UserID, order.MemberLevelID)
-			if err != nil {
-				database.DB.Model(&model.Order{}).Where("id = ? AND used_at = ?", orderID, claimedAt).Update("used_at", nil)
-				return fmt.Errorf("创建会员失败: %w", err)
-			}
-			log.Printf("新会员创建成功: 用户ID %s, 会员等级 %s", order.UserID, newMember.MemberLevel.LevelName)
-		} else {
-			// 会员已存在，续费会员
-			renewedMember, err := memberService.RenewMember(order.UserID, order.MemberLevelID)
-			if err != nil {
-				database.DB.Model(&model.Order{}).Where("id = ? AND used_at = ?", orderID, claimedAt).Update("used_at", nil)
-				return fmt.Errorf("续费会员失败: %w", err)
-			}
-			log.Printf("会员续费成功: 用户ID %s, 会员等级 %s, 新到期时间 %s", order.UserID, renewedMember.MemberLevel.LevelName, renewedMember.EndDate)
+			return err
+		}
+		if !skipped && activatedMember != nil {
+			log.Printf("会员开通/续费成功: 用户ID %s, 会员等级 %s, 到期时间 %s", order.UserID, activatedMember.MemberLevel.LevelName, activatedMember.EndDate)
 		}
 	}
 
@@ -361,12 +402,15 @@ func validOrderTransition(currentOrder, nextOrder, currentPayment, nextPayment s
 	orderAllowed := map[string]map[string]bool{
 		"created":   {"completed": true, "cancelled": true, "failed": true},
 		"failed":    {"completed": true},
+		"cancelled": {"completed": true}, // 允许已确认实付的异步回调恢复临界过期订单
 		"completed": {"refunded": true},
 	}
 	paymentAllowed := map[string]map[string]bool{
-		"pending": {"paid": true, "cancelled": true, "expired": true, "failed": true},
-		"failed":  {"paid": true},
-		"paid":    {"refunded": true},
+		"pending":   {"paid": true, "cancelled": true, "expired": true, "failed": true},
+		"failed":    {"paid": true},
+		"expired":   {"paid": true},
+		"cancelled": {"paid": true},
+		"paid":      {"refunded": true},
 	}
 	return orderAllowed[currentOrder][nextOrder] && paymentAllowed[currentPayment][nextPayment]
 }
@@ -485,7 +529,60 @@ func (s *orderService) DeleteOrder(orderID uuid.UUID) error {
 	})
 }
 
-// BatchUpdateOrderStatus 批量更新订单状态
+// BatchUpdateOrderStatus 批量更新订单状态（单事务内逐条校验状态机与 CAS，变更为 refunded 时同步作废下载授权）。
 func (s *orderService) BatchUpdateOrderStatus(orderIDs []uuid.UUID, orderStatus string) error {
-	return database.DB.Model(&model.Order{}).Where("id IN ?", orderIDs).Update("order_status", orderStatus).Error
+	if len(orderIDs) == 0 {
+		return nil
+	}
+	targetOrderStatus := strings.TrimSpace(orderStatus)
+	return database.DB.Transaction(func(tx *gorm.DB) error {
+		var orders []model.Order
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id IN ?", orderIDs).Find(&orders).Error; err != nil {
+			return err
+		}
+		if len(orders) == 0 {
+			return errors.New("orders not found")
+		}
+		hasGrantTable := tx.Migrator().HasTable(&model.DownloadGrant{})
+		now := time.Now()
+		for _, order := range orders {
+			nextPaymentStatus := order.PaymentStatus
+			switch targetOrderStatus {
+			case "cancelled":
+				nextPaymentStatus = "cancelled"
+			case "refunded":
+				nextPaymentStatus = "refunded"
+			case "failed":
+				nextPaymentStatus = "failed"
+			}
+			sameState := order.OrderStatus == targetOrderStatus && order.PaymentStatus == nextPaymentStatus
+			if sameState {
+				continue
+			}
+			if !validOrderTransition(order.OrderStatus, targetOrderStatus, order.PaymentStatus, nextPaymentStatus) {
+				return fmt.Errorf("invalid order status transition for order %s: %s/%s -> %s/%s",
+					order.OrderNo, order.OrderStatus, order.PaymentStatus, targetOrderStatus, nextPaymentStatus)
+			}
+			res := tx.Model(&model.Order{}).
+				Where("id = ? AND order_status = ? AND payment_status = ?", order.ID, order.OrderStatus, order.PaymentStatus).
+				Updates(map[string]interface{}{
+					"order_status":   targetOrderStatus,
+					"payment_status": nextPaymentStatus,
+					"updated_at":     now,
+				})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return fmt.Errorf("order %s status changed concurrently", order.OrderNo)
+			}
+			if (targetOrderStatus == "refunded" || nextPaymentStatus == "refunded") && hasGrantTable {
+				if err := tx.Where("ref_id = ? AND source = ?", order.ID, model.DownloadSourceOrder).
+					Delete(&model.DownloadGrant{}).Error; err != nil {
+					return fmt.Errorf("作废退款订单下载授权失败: %w", err)
+				}
+			}
+		}
+		return nil
+	})
 }

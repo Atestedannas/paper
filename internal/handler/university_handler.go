@@ -40,7 +40,9 @@ func (h *UniversityHandler) GetUniversities(c *gin.Context) {
 	db := database.DB.Model(&model.University{})
 
 	if q != "" {
-		db = db.Where("name LIKE ? OR abbr LIKE ?", "%"+q+"%", "%"+q+"%")
+		if cond, args := database.BuildMultiColSearch(database.DB, []string{"name", "abbr"}, q); cond != "" {
+			db = db.Where(cond, args...)
+		}
 	}
 
 	if tag != "" {

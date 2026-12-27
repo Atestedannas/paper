@@ -45,3 +45,29 @@ func TestAttachLayoutAuditReportWithSHABindsFinalBytes(t *testing.T) {
 		}
 	})
 }
+
+func TestIsLayoutAuditStrictlyBetterRejectsErrorRegression(t *testing.T) {
+	warn := func(msg string) renderverify.LayoutDefect {
+		return renderverify.LayoutDefect{Severity: renderverify.SeverityWarning, Message: msg}
+	}
+	errD := func(msg string) renderverify.LayoutDefect {
+		return renderverify.LayoutDefect{Severity: renderverify.SeverityError, Message: msg}
+	}
+
+	// 消除 2 个 warning 但新增 1 个 error：必须判定为退化（false）
+	if isLayoutAuditStrictlyBetter([]renderverify.LayoutDefect{warn("w1"), warn("w2")}, []renderverify.LayoutDefect{errD("e1")}) {
+		t.Fatalf("expected regression from warnings to error to be rejected")
+	}
+	// 消除 1 个 error 且 warning 数量不变：必须判定为变好（true）
+	if !isLayoutAuditStrictlyBetter([]renderverify.LayoutDefect{errD("e1"), warn("w1")}, []renderverify.LayoutDefect{warn("w1")}) {
+		t.Fatalf("expected removing an error to be strictly better")
+	}
+	// 纯减少 warning：必须判定为变好（true）
+	if !isLayoutAuditStrictlyBetter([]renderverify.LayoutDefect{warn("w1"), warn("w2")}, []renderverify.LayoutDefect{warn("w1")}) {
+		t.Fatalf("expected removing a warning to be strictly better")
+	}
+	// 缺陷持平：不得判定为更优（false）
+	if isLayoutAuditStrictlyBetter([]renderverify.LayoutDefect{warn("w1")}, []renderverify.LayoutDefect{warn("w1")}) {
+		t.Fatalf("expected equal defect set not to be strictly better")
+	}
+}

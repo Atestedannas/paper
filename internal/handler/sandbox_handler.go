@@ -2,6 +2,7 @@ package handler
 
 import (
 	"fmt"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -71,13 +72,13 @@ func (h *SandboxHandler) CreateSandboxPayment(c *gin.Context) {
 
 		orderResult, err := h.wechatSandboxService.CreateSandboxOrder(order, clientIP)
 		if err != nil {
-			utils.InternalServerError(c, "failed to create wechat sandbox order: "+err.Error())
+			utils.ErrorResponse(c, http.StatusInternalServerError, "创建微信沙箱订单失败", err.Error())
 			return
 		}
 
 		jsapiParams, err := h.wechatSandboxService.GenerateJSAPIParams(orderResult.PrepayID)
 		if err != nil {
-			utils.InternalServerError(c, "failed to generate jsapi params: "+err.Error())
+			utils.ErrorResponse(c, http.StatusInternalServerError, "生成支付参数失败", err.Error())
 			return
 		}
 
@@ -100,7 +101,7 @@ func (h *SandboxHandler) CreateSandboxPayment(c *gin.Context) {
 
 		paymentURL, err = h.alipaySandboxService.CreateTradePagePay(order)
 		if err != nil {
-			utils.InternalServerError(c, "failed to create alipay sandbox order: "+err.Error())
+			utils.ErrorResponse(c, http.StatusInternalServerError, "创建支付宝沙箱订单失败", err.Error())
 			return
 		}
 
@@ -141,7 +142,7 @@ func (h *SandboxHandler) QuerySandboxPayment(c *gin.Context) {
 
 		result, err := h.wechatSandboxService.QueryOrder(req.OrderNo)
 		if err != nil {
-			utils.InternalServerError(c, "failed to query wechat order: "+err.Error())
+			utils.ErrorResponse(c, http.StatusInternalServerError, "查询微信订单失败", err.Error())
 			return
 		}
 
@@ -162,7 +163,7 @@ func (h *SandboxHandler) QuerySandboxPayment(c *gin.Context) {
 
 		result, err := h.alipaySandboxService.QueryTrade(req.OrderNo)
 		if err != nil {
-			utils.InternalServerError(c, "failed to query alipay order: "+err.Error())
+			utils.ErrorResponse(c, http.StatusInternalServerError, "查询支付宝订单失败", err.Error())
 			return
 		}
 
@@ -304,7 +305,7 @@ func (h *SandboxHandler) CreateSandboxRefund(c *gin.Context) {
 
 		result, err := h.wechatSandboxService.CreateRefundOrder(payment, req.RefundAmount)
 		if err != nil {
-			utils.InternalServerError(c, "failed to create refund: "+err.Error())
+			utils.ErrorResponse(c, http.StatusInternalServerError, "创建退款失败", err.Error())
 			return
 		}
 
@@ -329,7 +330,7 @@ func (h *SandboxHandler) CreateSandboxRefund(c *gin.Context) {
 
 		result, err := h.alipaySandboxService.RefundTrade(order.OrderNo, req.RefundAmount)
 		if err != nil {
-			utils.InternalServerError(c, "failed to create refund: "+err.Error())
+			utils.ErrorResponse(c, http.StatusInternalServerError, "创建退款失败", err.Error())
 			return
 		}
 

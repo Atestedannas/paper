@@ -7,21 +7,24 @@ import (
 	"strings"
 )
 
-var normativeHalfPoints = map[string]string{"小一": "48", "一": "52", "小二": "36", "二": "44", "小三": "30", "三": "32", "小四": "24", "四": "28", "小五": "18", "五": "21"}
-var normativeLatinSize = regexp.MustCompile(`(小[一二三四五]|[一二三四五])号TimesNewRoman`)
-var normativeMultipleLine = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)倍`)
-var normativeFontSize = regexp.MustCompile(`(小[一二三四五]|[一二三四五])号?(仿宋_GB2312|楷体_GB2312|宋体|黑体|仿宋|楷体)`)
-var normativeFontThenSize = regexp.MustCompile(`(仿宋_GB2312|楷体_GB2312|宋体|黑体|仿宋|楷体)(小[一二三四五]|[一二三四五])号?`)
+var normativeHalfPoints = map[string]string{
+	"小一": "48", "一": "52", "小二": "36", "二": "44", "小三": "30", "三": "32", "小四": "24", "四": "28", "小五": "18", "五": "21",
+	"小1": "48", "1": "52", "小2": "36", "2": "44", "小3": "30", "3": "32", "小4": "24", "4": "28", "小5": "18", "5": "21",
+}
+var normativeLatinSize = regexp.MustCompile(`(小[一二三四五1-5]|[一二三四五1-5])号TimesNewRoman`)
+var normativeMultipleLine = regexp.MustCompile(`(?:多倍行(?:间)?距\s*([0-9]+(?:\.[0-9]+)?)|([0-9]+(?:\.[0-9]+)?)\s*倍(?:行(?:间)?距)?)`)
+var normativeFontSize = regexp.MustCompile(`(小[一二三四五]|[一二三四五])号?(仿宋_GB2312|楷体_GB2312|宋体|黑体|仿宋|楷体)|(小[1-5]|[1-5])号(仿宋_GB2312|楷体_GB2312|宋体|黑体|仿宋|楷体)`)
+var normativeFontThenSize = regexp.MustCompile(`(仿宋_GB2312|楷体_GB2312|宋体|黑体|仿宋|楷体)(?:(小[一二三四五]|[一二三四五])号?|(小[1-5]|[1-5])号)`)
 var normativeRoleClause = regexp.MustCompile(`^(正文(?:部分)?|中文摘要正文|摘要正文(?:内容)?|英文摘要正文|表题|图题|参考文献(?:正文)?|致谢正文)(?:应|须|必须)?(?:采用|使用|设置为|为|用|：|:)`)
 var normativeExactLine = regexp.MustCompile(`固定(?:值|行距)?(?:为|：|:)?([0-9]+(?:\.[0-9]+)?)(?:磅|pt)`)
-var normativeFirstIndent = regexp.MustCompile(`首行缩进([0-9]+(?:\.[0-9]+)?|两|二)(?:个字符|字符|个字|字)|首行无缩进`)
+var normativeFirstIndent = regexp.MustCompile(`首行缩进\s*([0-9]+(?:\.[0-9]+)?|两|二)\s*(?:个字符|字符|个汉字|汉字|个字|字|格)|段首空\s*(两|二|2)\s*(?:格|字|个字|字符)|首行无缩进`)
 var normativeFormulaClause = regexp.MustCompile(`^(?:数学)?公式(?:应|须)?(?:居中|采用居中|为|：|:)`)
 var normativeFormulaNumberClause = regexp.MustCompile(`^公式编号(?:应|须)?(?:右对齐|居右|为|：|:)`)
 var normativeHeadingExample = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+){0,2})[×X]+[（(]`)
 var normativeRightIndent = regexp.MustCompile(`右缩进([0-9]+|两|二)(?:个字|字符)`)
 var normativeLeftIndent = regexp.MustCompile(`左缩进([0-9]+|两|二)(?:个字符|个字|字符|字)`)
 var normativeLatinFont = regexp.MustCompile(`英文和数字字体为\s*([A-Za-z][A-Za-z0-9 -]*[A-Za-z0-9])`)
-var normativeExplicitSize = regexp.MustCompile(`字号(?:为|：|:)?(小[一二三四五]|[一二三四五])(?:号|$)`)
+var normativeExplicitSize = regexp.MustCompile(`字号(?:为|：|:)?(小[一二三四五1-5]|[一二三四五1-5])(?:号|$)`)
 var normativeParagraphSpacing = regexp.MustCompile(`段(前|后)(?:(?:、|和|及)段(前|后)|(后))?(?:间距)?(?:均)?(?:为|：|:)?([0-9]+(?:\.[0-9]+)?)(行|磅|pt)`)
 var normativeBodyRightPage = regexp.MustCompile(`(?:^|[，,。；;])正文部分应从另页右页开始(?:[，,。；;]|$)`)
 var normativeChapterNewPage = regexp.MustCompile(`(?:^|[，,。；;])每一章应另起页(?:[，,。；;]|$)`)
@@ -55,17 +58,26 @@ func applyNormativeLayout(profile *Profile, guide, sample []paragraph) {
 		if source == "" {
 			source = text
 		}
-		m := normativeFontSize.FindStringSubmatch(text)
-		if len(m) != 3 {
-			if reversed := normativeFontThenSize.FindStringSubmatch(text); len(reversed) == 3 {
-				m = []string{reversed[0], reversed[2], reversed[1]}
+		var sizeToken, fontToken string
+		if raw := normativeFontSize.FindStringSubmatch(text); len(raw) == 5 {
+			if raw[1] != "" {
+				sizeToken, fontToken = raw[1], raw[2]
+			} else {
+				sizeToken, fontToken = raw[3], raw[4]
+			}
+		} else if rev := normativeFontThenSize.FindStringSubmatch(text); len(rev) == 4 {
+			fontToken = rev[1]
+			if rev[2] != "" {
+				sizeToken = rev[2]
+			} else {
+				sizeToken = rev[3]
 			}
 		}
-		if len(m) == 3 {
+		if sizeToken != "" && fontToken != "" {
 			sizes := normativeHalfPoints
-			set(role, "FontEastAsia", m[2], source)
+			set(role, "FontEastAsia", fontToken, source)
 			set(role, "FontEastAsiaTheme", "", source)
-			set(role, "FontSizeHalfPt", sizes[m[1]], source)
+			set(role, "FontSizeHalfPt", sizes[sizeToken], source)
 		} else {
 			if fonts := normativeStandaloneCJKFont.FindAllString(text, -1); len(fonts) == 1 {
 				set(role, "FontEastAsia", fonts[0], source)
@@ -191,8 +203,12 @@ func applyNormativeLayout(profile *Profile, guide, sample []paragraph) {
 			if role == "formula" && strings.Contains(clause, "编号右对齐") {
 				set("formula_number", "Alignment", "right", p.Text)
 			}
-			if m := normativeMultipleLine.FindStringSubmatch(clause); len(m) == 2 {
-				multiple, err := strconv.ParseFloat(m[1], 64)
+			if m := normativeMultipleLine.FindStringSubmatch(clause); len(m) == 3 {
+				rawMultiple := m[1]
+				if rawMultiple == "" {
+					rawMultiple = m[2]
+				}
+				multiple, err := strconv.ParseFloat(rawMultiple, 64)
 				if err == nil && multiple > 0 && multiple <= 10 {
 					set(role, "Line", strconv.Itoa(int(multiple*240+0.5)), p.Text)
 					set(role, "LineRule", "auto", p.Text)
@@ -232,8 +248,11 @@ func applyNormativeLayout(profile *Profile, guide, sample []paragraph) {
 					set(role, field+other, "", p.Text)
 				}
 			}
-			if m := normativeFirstIndent.FindStringSubmatch(clause); len(m) == 2 {
+			if m := normativeFirstIndent.FindStringSubmatch(clause); len(m) == 3 {
 				count := m[1]
+				if count == "" {
+					count = m[2]
+				}
 				if count == "" {
 					count = "0"
 				}
@@ -393,6 +412,75 @@ func applyNormativeLayout(profile *Profile, guide, sample []paragraph) {
 		if strings.Contains(annotation, "居中") && !strings.Contains(annotation, "居左") && !strings.Contains(annotation, "两端对齐") {
 			set(role, "Alignment", "center", annotation)
 			clearIndent(role)
+		}
+	}
+	extractKeywordSeparatorsFromGuide(profile, guide)
+}
+
+func extractKeywordSeparatorsFromGuide(profile *Profile, guide []paragraph) {
+	if profile == nil {
+		return
+	}
+	for _, p := range guide {
+		compact := strings.Join(strings.Fields(p.Text), "")
+		lower := strings.ToLower(compact)
+		if compact == "" {
+			continue
+		}
+		mentionsCN := strings.Contains(compact, "关键词") && !strings.Contains(compact, "英文关键词")
+		mentionsEN := strings.Contains(compact, "英文关键词") || strings.Contains(lower, "keywords")
+		if mentionsEN {
+			if strings.Contains(compact, "KEY WORDS大写") || strings.Contains(compact, "“KEY WORDS”大写") || strings.Contains(compact, "KEYWORDS") && strings.Contains(p.Text, "KEY WORDS") && strings.Contains(compact, "大写") {
+				if profile.RulePack.KeywordLabelEN == "" {
+					profile.RulePack.KeywordLabelEN = "KEY WORDS"
+				}
+			} else if strings.Contains(p.Text, "KEYWORDS") && strings.Contains(compact, "大写") && profile.RulePack.KeywordLabelEN == "" {
+				profile.RulePack.KeywordLabelEN = "KEYWORDS"
+			}
+			if strings.Contains(compact, "英文分号") || strings.Contains(compact, "半角分号") || strings.Contains(compact, "用‘;’") || strings.Contains(compact, `用";"`) || strings.Contains(compact, "分号间隔") || strings.Contains(compact, "分号分隔") || strings.Contains(compact, "分号隔开") {
+				if profile.RulePack.KeywordSeparatorEN == "" {
+					profile.RulePack.KeywordSeparatorEN = "; "
+				}
+			} else if strings.Contains(compact, "英文逗号和两个空格") || strings.Contains(compact, "逗号和两个空格") {
+				if profile.RulePack.KeywordSeparatorEN == "" {
+					profile.RulePack.KeywordSeparatorEN = ",  "
+				}
+			} else if strings.Contains(compact, "英文逗号") || strings.Contains(compact, "半角逗号") || strings.Contains(compact, "逗号间隔") || strings.Contains(compact, "逗号分隔") || strings.Contains(compact, "逗号隔开") {
+				if profile.RulePack.KeywordSeparatorEN == "" {
+					profile.RulePack.KeywordSeparatorEN = ", "
+				}
+			} else if strings.Contains(compact, "两个空格") || strings.Contains(compact, "2个空格") || strings.Contains(compact, "两格空格") {
+				if profile.RulePack.KeywordSeparatorEN == "" {
+					profile.RulePack.KeywordSeparatorEN = "  "
+				}
+			}
+		}
+		if mentionsCN {
+			if strings.Contains(compact, "中文分号") || strings.Contains(compact, "用‘；’") || strings.Contains(compact, `用"；"`) || strings.Contains(compact, "分号间隔") || strings.Contains(compact, "分号分隔") || strings.Contains(compact, "分号隔开") || strings.Contains(compact, "用分号") {
+				if profile.RulePack.KeywordSeparatorCN == "" {
+					profile.RulePack.KeywordSeparatorCN = "；"
+				}
+			} else if strings.Contains(compact, "顿号") || strings.Contains(compact, "‘、’") || strings.Contains(compact, `“、”`) {
+				if profile.RulePack.KeywordSeparatorCN == "" {
+					profile.RulePack.KeywordSeparatorCN = "、"
+				}
+			} else if strings.Contains(compact, "中文逗号") || strings.Contains(compact, "全角逗号") || strings.Contains(compact, "用‘，’") || strings.Contains(compact, `用"，"`) || strings.Contains(compact, "逗号间隔") || strings.Contains(compact, "逗号分隔") || strings.Contains(compact, "逗号隔开") {
+				if profile.RulePack.KeywordSeparatorCN == "" {
+					profile.RulePack.KeywordSeparatorCN = "，"
+				}
+			} else if strings.Contains(compact, "全角空格") {
+				if profile.RulePack.KeywordSeparatorCN == "" {
+					profile.RulePack.KeywordSeparatorCN = "\u3000"
+				}
+			} else if strings.Contains(compact, "两个空格") || strings.Contains(compact, "2个空格") || strings.Contains(compact, "空两格") {
+				if profile.RulePack.KeywordSeparatorCN == "" {
+					profile.RulePack.KeywordSeparatorCN = "  "
+				}
+			} else if strings.Contains(compact, "空格间隔") || strings.Contains(compact, "空格分隔") || strings.Contains(compact, "空格隔开") || strings.Contains(compact, "用空格") {
+				if profile.RulePack.KeywordSeparatorCN == "" {
+					profile.RulePack.KeywordSeparatorCN = " "
+				}
+			}
 		}
 	}
 }

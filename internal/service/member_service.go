@@ -7,6 +7,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/paper-format-checker/backend/internal/database"
 	"github.com/paper-format-checker/backend/internal/model"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // MemberService 会员服务接口
@@ -26,7 +28,6 @@ type MemberService interface {
 	RenewMember(userID, memberLevelID uuid.UUID) (*model.Member, error)
 	CheckMemberStatus(userID uuid.UUID) (bool, error)
 	GetMemberRemainingChecks(userID uuid.UUID) (int, error)
-	IncrementCheckCount(userID uuid.UUID) error
 }
 
 // memberService 会员服务实现
@@ -126,57 +127,101 @@ func (s *memberService) CreateMember(userID, memberLevelID uuid.UUID) (*model.Me
 	return member, nil
 }
 
-// UpdateMember 更新会员信息
+// UpdateMember 显式局部更新会员基础字段，绝不覆盖 total_checks。
 func (s *memberService) UpdateMember(member *model.Member) error {
-	member.UpdatedAt = time.Now()
-	return database.DB.Save(member).Error
+	now := time.Now()
+	member.UpdatedAt = now
+	return database.DB.Model(&model.Member{}).
+		Where("id = ?", member.ID).
+		Updates(map[string]interface{}{
+			"member_level_id": member.MemberLevelID,
+			"start_date":      member.StartDate,
+			"end_date":        member.EndDate,
+			"status":          member.Status,
+			"updated_at":      now,
+		}).Error
 }
 
-// RenewMember 续费会员
-func (s *memberService) RenewMember(userID, memberLevelID uuid.UUID) (*model.Member, error) {
-	// 获取现有会员信息
-	member, err := s.GetMemberByUserID(userID)
-	if err != nil {
-		return nil, err
+// activateOrRenewMemberTx 在给定事务内以行锁安全地开通或续费会员，绝不覆盖 total_checks。
+func activateOrRenewMemberTx(tx *gorm.DB, userID, memberLevelID uuid.UUID, allowCreate bool) (*model.Member, error) {
+	var level model.MemberLevel
+	if err := tx.First(&level, "id = ?", memberLevelID).Error; err != nil {
+		return nil, errors.New("member level not found")
 	}
 
-	// 获取会员等级
-	level, err := s.GetMemberLevelByID(memberLevelID)
-	if err != nil {
-		return nil, err
-	}
-
-	// 计算新的有效期
-	var newEndDate time.Time
+	var member model.Member
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("user_id = ?", userID).
+		First(&member).Error
 	now := time.Now()
+	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
+		if !allowCreate {
+			return nil, errors.New("member not found")
+		}
+		member = model.Member{
+			UserID:        userID,
+			MemberLevelID: memberLevelID,
+			StartDate:     now,
+			EndDate:       now.AddDate(0, 0, level.DurationDays),
+			Status:        "active",
+			TotalChecks:   0,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}
+		if err := tx.Create(&member).Error; err != nil {
+			return nil, err
+		}
+		if err := tx.Preload("MemberLevel").First(&member, member.ID).Error; err != nil {
+			return nil, err
+		}
+		return &member, nil
+	}
 
+	var newEndDate time.Time
 	if member.EndDate.After(now) {
-		// 如果会员未过期，从当前结束日期延长
 		newEndDate = member.EndDate.AddDate(0, 0, level.DurationDays)
 	} else {
-		// 如果会员已过期，从当前时间开始计算
 		newEndDate = now.AddDate(0, 0, level.DurationDays)
 	}
 
-	// 更新会员信息
-	member.MemberLevelID = memberLevelID
-	member.EndDate = newEndDate
-	member.Status = "active"
-	member.UpdatedAt = time.Now()
-
-	if err := database.DB.Save(member).Error; err != nil {
+	if err := tx.Model(&model.Member{}).
+		Where("id = ?", member.ID).
+		Updates(map[string]interface{}{
+			"member_level_id": memberLevelID,
+			"end_date":        newEndDate,
+			"status":          "active",
+			"updated_at":      now,
+		}).Error; err != nil {
 		return nil, err
 	}
 
-	// 重新加载会员等级信息
-	if err := database.DB.Preload("MemberLevel").First(member, member.ID).Error; err != nil {
+	if err := tx.Preload("MemberLevel").First(&member, member.ID).Error; err != nil {
 		return nil, err
 	}
-
-	return member, nil
+	return &member, nil
 }
 
-// CheckMemberStatus 检查会员状态
+// RenewMember 续费会员（事务内行锁累加有效期，避免并发丢天数或覆盖 total_checks）。
+func (s *memberService) RenewMember(userID, memberLevelID uuid.UUID) (*model.Member, error) {
+	var renewed *model.Member
+	err := database.DB.Transaction(func(tx *gorm.DB) error {
+		m, err := activateOrRenewMemberTx(tx, userID, memberLevelID, false)
+		if err != nil {
+			return err
+		}
+		renewed = m
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return renewed, nil
+}
+
+// CheckMemberStatus 检查会员状态（条件单列更新防并发覆盖已续费状态）。
 func (s *memberService) CheckMemberStatus(userID uuid.UUID) (bool, error) {
 	member, err := s.GetMemberByUserID(userID)
 	if err != nil {
@@ -184,15 +229,17 @@ func (s *memberService) CheckMemberStatus(userID uuid.UUID) (bool, error) {
 	}
 
 	now := time.Now()
-	// 检查会员是否有效
 	if member.Status == "active" && member.EndDate.After(now) {
 		return true, nil
 	}
 
-	// 如果会员过期，更新状态
 	if member.EndDate.Before(now) {
-		member.Status = "expired"
-		if err := database.DB.Save(member).Error; err != nil {
+		if err := database.DB.Model(&model.Member{}).
+			Where("id = ? AND status = ? AND end_date < ?", member.ID, "active", now).
+			Updates(map[string]interface{}{
+				"status":     "expired",
+				"updated_at": now,
+			}).Error; err != nil {
 			return false, err
 		}
 	}
@@ -230,41 +277,4 @@ func (s *memberService) GetMemberRemainingChecks(userID uuid.UUID) (int, error) 
 	}
 
 	return user.FreeChecks, nil
-}
-
-// IncrementCheckCount 增加检查次数
-func (s *memberService) IncrementCheckCount(userID uuid.UUID) error {
-	// 1. 尝试作为会员扣减
-	member, err := s.GetMemberByUserID(userID)
-	isMember := err == nil
-	isActive := false
-	if isMember {
-		isActive, _ = s.CheckMemberStatus(userID)
-	}
-
-	if isActive {
-		// 检查是否超过最大检查次数
-		if member.TotalChecks >= member.MemberLevel.MaxChecks {
-			return errors.New("check count limit exceeded")
-		}
-
-		// 增加检查次数
-		member.TotalChecks++
-		member.UpdatedAt = time.Now()
-		return database.DB.Save(member).Error
-	}
-
-	// 2. 如果不是会员，扣减免费试用次数
-	userService := NewUserService()
-	user, err := userService.GetUserByID(userID)
-	if err != nil {
-		return err
-	}
-
-	if user.FreeChecks > 0 {
-		user.FreeChecks--
-		return database.DB.Save(user).Error
-	}
-
-	return errors.New("no remaining checks available")
 }
