@@ -141,7 +141,7 @@ func (h *PaymentHandler) HandleWechatCallback(c *gin.Context) {
 	if strings.Contains(contentType, "json") || bytes.HasPrefix(trimmed, []byte("{")) {
 		if err := h.paymentService.HandleWeChatV3Callback(c.Request.Header, data); err != nil {
 			log.Printf("[WechatV3Callback] failed: %v", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"code": "FAIL", "message": err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"code": "FAIL", "message": "回调处理失败"})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"code": "SUCCESS", "message": "成功"})

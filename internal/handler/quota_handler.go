@@ -90,11 +90,11 @@ func (h *QuotaHandler) CreatePackageOrder(c *gin.Context) {
 	}
 	order, pkg, err := h.quotaSvc().CreateQuotaPackageOrder(c.Request.Context(), userID, pkgID, req.PaymentMethod)
 	if err != nil {
-		status := http.StatusBadRequest
-		if !errors.Is(err, service.ErrQuotaPackageInvalid) && !strings.Contains(err.Error(), "支付方式") {
-			status = http.StatusInternalServerError
+		if errors.Is(err, service.ErrQuotaPackageInvalid) || strings.Contains(err.Error(), "支付方式") {
+			utils.ErrorResponse(c, http.StatusBadRequest, err.Error(), "")
+			return
 		}
-		utils.ErrorResponse(c, status, err.Error(), "")
+		utils.ErrorResponse(c, http.StatusInternalServerError, "服务器处理失败，请稍后重试", err.Error())
 		return
 	}
 	utils.CreatedResponse(c, "次卡包订单创建成功", gin.H{
@@ -119,11 +119,7 @@ func (h *QuotaHandler) RedeemQuotaCode(c *gin.Context) {
 	}
 	res, err := h.promoSvc().RedeemQuotaCode(c.Request.Context(), userID, req.Code)
 	if err != nil {
-		status := http.StatusBadRequest
-		if !errors.Is(err, service.ErrPromoCodeInvalid) && !errors.Is(err, service.ErrPromoCodeLimit) && !strings.Contains(err.Error(), "单篇体验卡密") {
-			status = http.StatusInternalServerError
-		}
-		utils.ErrorResponse(c, status, err.Error(), "")
+		respondPromoRedeemError(c, userID, err)
 		return
 	}
 	utils.SuccessResponse(c, "充值卡密兑换成功", res)

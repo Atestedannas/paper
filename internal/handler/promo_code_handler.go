@@ -2,6 +2,7 @@ package handler
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,6 +16,19 @@ import (
 )
 
 type PromoCodeHandler struct{ service *service.PromoCodeService }
+
+const genericPromoRedeemErrorMsg = "卡密无效、已过期或当前不可用"
+
+func respondPromoRedeemError(c *gin.Context, uid uuid.UUID, err error) {
+	if errors.Is(err, service.ErrPromoCodeInvalid) ||
+		errors.Is(err, service.ErrPromoCodeLimit) ||
+		strings.Contains(err.Error(), "单篇体验卡密") {
+		log.Printf("[PROMO_REDEEM] denied user=%s reason=%v", uid, err)
+		utils.ErrorResponse(c, http.StatusBadRequest, genericPromoRedeemErrorMsg, "")
+		return
+	}
+	utils.ErrorResponse(c, http.StatusInternalServerError, "服务器处理失败，请稍后重试", err.Error())
+}
 
 func NewPromoCodeHandler() *PromoCodeHandler {
 	return &PromoCodeHandler{service: service.NewPromoCodeService(database.DB)}
@@ -40,11 +54,7 @@ func (h *PromoCodeHandler) Redeem(c *gin.Context) {
 	if strings.TrimSpace(req.ServiceType) == "quota_pack" || (found && kind == "quota_pack") {
 		res, err := h.service.RedeemQuotaCode(c.Request.Context(), uid, req.Code)
 		if err != nil {
-			status := http.StatusBadRequest
-			if !errors.Is(err, service.ErrPromoCodeInvalid) && !errors.Is(err, service.ErrPromoCodeLimit) && !strings.Contains(err.Error(), "单篇体验卡密") {
-				status = http.StatusInternalServerError
-			}
-			utils.ErrorResponse(c, status, err.Error(), "")
+			respondPromoRedeemError(c, uid, err)
 			return
 		}
 		utils.SuccessResponse(c, "次数充值成功", gin.H{
@@ -62,11 +72,7 @@ func (h *PromoCodeHandler) Redeem(c *gin.Context) {
 	}
 	grant, remaining, err := h.service.Redeem(c.Request.Context(), uid, req.Code, req.ServiceType)
 	if err != nil {
-		status := http.StatusBadRequest
-		if !errors.Is(err, service.ErrPromoCodeInvalid) && !errors.Is(err, service.ErrPromoCodeLimit) {
-			status = http.StatusInternalServerError
-		}
-		utils.ErrorResponse(c, status, err.Error(), "")
+		respondPromoRedeemError(c, uid, err)
 		return
 	}
 	utils.SuccessResponse(c, "体验权益已解锁", gin.H{

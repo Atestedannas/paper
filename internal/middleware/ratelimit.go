@@ -352,3 +352,97 @@ func (l *UserWindowRateLimiter) Limit() gin.HandlerFunc {
 		c.Next()
 	}
 }
+
+func (l *UserWindowRateLimiter) allowWithKey(key string) bool {
+	if l == nil || l.limit <= 0 || l.window <= 0 {
+		return true
+	}
+	now := time.Now()
+	cutoff := now.Add(-l.window)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.hits) > rateLimitPruneThreshold {
+		for k, ts := range l.hits {
+			kept := ts[:0]
+			for _, t := range ts {
+				if t.After(cutoff) {
+					kept = append(kept, t)
+				}
+			}
+			if len(kept) == 0 {
+				delete(l.hits, k)
+			} else {
+				l.hits[k] = kept
+			}
+		}
+	}
+	prev := l.hits[key]
+	kept := prev[:0]
+	for _, t := range prev {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= l.limit {
+		l.hits[key] = kept
+		return false
+	}
+	l.hits[key] = append(kept, now)
+	return true
+}
+
+func redeemLimitKey(c *gin.Context) string {
+	ip := ClientIP(c)
+	if rawUID, exists := c.Get("user_id"); exists && rawUID != nil {
+		return fmt.Sprintf("user:%v|ip:%s", rawUID, ip)
+	}
+	return "ip:" + ip
+}
+
+var (
+	RedeemRateLimiter   *UserWindowRateLimiter
+	redeemRateLimitOnce sync.Once
+)
+
+func getRedeemRateLimiter() *UserWindowRateLimiter {
+	redeemRateLimitOnce.Do(func() {
+		limit := 10
+		if raw := strings.TrimSpace(os.Getenv("REDEEM_RATE_LIMIT_MAX")); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil {
+				limit = parsed
+			}
+		}
+		windowSec := 60
+		if raw := strings.TrimSpace(os.Getenv("REDEEM_RATE_LIMIT_WINDOW_SEC")); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+				windowSec = parsed
+			}
+		}
+		RedeemRateLimiter = NewUserWindowRateLimiter(limit, time.Duration(windowSec)*time.Second)
+	})
+	return RedeemRateLimiter
+}
+
+// AllowRedeemAttempt 按 user_id + ClientIP 组合键校验兑换尝试频率；超限时写入 429 并返回 false。
+func AllowRedeemAttempt(c *gin.Context) bool {
+	if getRedeemRateLimiter().allowWithKey(redeemLimitKey(c)) {
+		return true
+	}
+	c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+		"code":  http.StatusTooManyRequests,
+		"msg":   "兑换操作过于频繁，请稍后再试",
+		"error": "rate limit exceeded",
+	})
+	return false
+}
+
+// RedeemRateLimitMiddleware 限制卡密兑换频率，默认每 60 秒 10 次/用户+IP。
+func RedeemRateLimitMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !AllowRedeemAttempt(c) {
+			return
+		}
+		c.Next()
+	}
+}

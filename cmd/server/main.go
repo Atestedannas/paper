@@ -432,14 +432,14 @@ func main() {
 		apiV1.POST("/payment/wechat/callback", paymentHandler.HandleWechatCallback)
 		apiV1.POST("/payment/alipay/callback", paymentHandler.HandleAlipayCallback)
 		apiV1.GET("/payment/channels", paymentHandler.GetEnabledChannels)
-		apiV1.POST("/promo-codes/redeem", middleware.AuthMiddleware(cfg, database.DB), promoCodeHandler.Redeem)
+		apiV1.POST("/promo-codes/redeem", middleware.AuthMiddleware(cfg, database.DB), middleware.RedeemRateLimitMiddleware(), promoCodeHandler.Redeem)
 
 		// 账户次数余额、次卡包购买与充值卡密兑换（登录态）
 		quota := apiV1.Group("/quota", middleware.AuthMiddleware(cfg, database.DB))
 		{
 			quota.GET("/overview", quotaHandler.GetOverview)
 			quota.POST("/orders", quotaHandler.CreatePackageOrder)
-			quota.POST("/redeem", quotaHandler.RedeemQuotaCode)
+			quota.POST("/redeem", middleware.RedeemRateLimitMiddleware(), quotaHandler.RedeemQuotaCode)
 		}
 
 		// Authentication routes

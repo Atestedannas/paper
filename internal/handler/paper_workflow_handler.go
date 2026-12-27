@@ -22,6 +22,7 @@ import (
 	"github.com/paper-format-checker/backend/internal/core/formatcheck"
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
 	"github.com/paper-format-checker/backend/internal/database"
+	"github.com/paper-format-checker/backend/internal/middleware"
 	"github.com/paper-format-checker/backend/internal/model"
 	"github.com/paper-format-checker/backend/internal/service"
 	"github.com/paper-format-checker/backend/internal/utils"
@@ -692,13 +693,12 @@ func (h *PaperWorkflowHandler) DownloadJob(c *gin.Context) {
 
 	var access service.DownloadAccessResult
 	if rawPromoCode := strings.TrimSpace(c.Query("promo_code")); rawPromoCode != "" {
+		if !middleware.AllowRedeemAttempt(c) {
+			return
+		}
 		access, err = h.accessGuard().UnlockWithPromoCode(c.Request.Context(), job.ID, userID, rawPromoCode)
 		if err != nil {
-			statusCode := http.StatusBadRequest
-			if !errors.Is(err, service.ErrPromoCodeInvalid) && !errors.Is(err, service.ErrPromoCodeLimit) {
-				statusCode = http.StatusInternalServerError
-			}
-			utils.ErrorResponse(c, statusCode, err.Error(), "")
+			respondPromoRedeemError(c, userID, err)
 			return
 		}
 	} else if rawGrantID := strings.TrimSpace(c.Query("promo_grant_id")); rawGrantID != "" {
@@ -917,6 +917,9 @@ func (h *PaperWorkflowHandler) UnlockDownload(c *gin.Context) {
 	case "quota_balance":
 		access, err = h.accessGuard().UnlockWithQuotaBalance(c.Request.Context(), job.ID, userID)
 	case "promo_code":
+		if !middleware.AllowRedeemAttempt(c) {
+			return
+		}
 		access, err = h.accessGuard().UnlockWithPromoCode(c.Request.Context(), job.ID, userID, req.PromoCode)
 	case "order":
 		var orderUUID uuid.UUID
@@ -934,13 +937,16 @@ func (h *PaperWorkflowHandler) UnlockDownload(c *gin.Context) {
 	}
 
 	if err != nil {
-		statusCode := http.StatusBadRequest
-		if !errors.Is(err, service.ErrPromoCodeInvalid) && !errors.Is(err, service.ErrPromoCodeLimit) &&
-			!errors.Is(err, service.ErrInsufficientQuota) &&
-			!strings.Contains(err.Error(), "订单") && !strings.Contains(err.Error(), "支付") {
-			statusCode = http.StatusInternalServerError
+		if errors.Is(err, service.ErrPromoCodeInvalid) || errors.Is(err, service.ErrPromoCodeLimit) {
+			respondPromoRedeemError(c, userID, err)
+			return
 		}
-		utils.ErrorResponse(c, statusCode, err.Error(), "")
+		if errors.Is(err, service.ErrInsufficientQuota) ||
+			strings.Contains(err.Error(), "订单") || strings.Contains(err.Error(), "支付") {
+			utils.ErrorResponse(c, http.StatusBadRequest, err.Error(), "")
+			return
+		}
+		utils.ErrorResponse(c, http.StatusInternalServerError, "服务器处理失败，请稍后重试", err.Error())
 		return
 	}
 

@@ -482,14 +482,13 @@ func (h *AuthHandler) UpdateProfile(c *gin.Context) {
 	}
 
 	if req.Avatar != nil {
-		trimmedAvatar := strings.TrimSpace(*req.Avatar)
-		if trimmedAvatar != "" && !strings.HasPrefix(trimmedAvatar, "blob:") {
-			user.Avatar = trimmedAvatar
-			profileUpdates["avatar"] = trimmedAvatar
-		} else if trimmedAvatar == "" {
-			user.Avatar = ""
-			profileUpdates["avatar"] = ""
+		validatedAvatar, avatarErr := utils.ValidateAvatarURL(*req.Avatar)
+		if avatarErr != nil {
+			utils.BadRequest(c, avatarErr.Error())
+			return
 		}
+		user.Avatar = validatedAvatar
+		profileUpdates["avatar"] = validatedAvatar
 	}
 
 	if req.Email != "" {
@@ -498,15 +497,22 @@ func (h *AuthHandler) UpdateProfile(c *gin.Context) {
 			return
 		}
 		normalizedEmail := strings.ToLower(req.Email)
-		if !strings.EqualFold(normalizedEmail, user.Email) && h.db != nil {
-			var count int64
-			if err := h.db.Model(&model.User{}).Where("LOWER(email) = ? AND id != ?", normalizedEmail, user.ID).Count(&count).Error; err == nil && count > 0 {
-				utils.BadRequest(c, "邮箱已被其他账号使用")
+		if !strings.EqualFold(normalizedEmail, user.Email) {
+			if !service.UserHasAdminRole(c.Request.Context(), h.db, user.ID, user.Role) {
+				utils.BadRequest(c, "为保障账号安全，暂不支持直接修改绑定邮箱")
 				return
 			}
+			if h.db != nil {
+				var count int64
+				if err := h.db.Model(&model.User{}).Where("LOWER(email) = ? AND id != ?", normalizedEmail, user.ID).Count(&count).Error; err == nil && count > 0 {
+					utils.BadRequest(c, "邮箱已被其他账号使用")
+					return
+				}
+			}
+			log.Printf("[AUTH_AUDIT] admin email changed user=%s old=%s new=%s", user.ID, user.Email, normalizedEmail)
+			user.Email = normalizedEmail
+			profileUpdates["email"] = normalizedEmail
 		}
-		user.Email = normalizedEmail
-		profileUpdates["email"] = normalizedEmail
 	}
 
 	// 仅局部更新资料白名单字段，绝不覆盖 token_version / free_checks / role / status。
