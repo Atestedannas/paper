@@ -672,13 +672,14 @@ func ApplyDynamicPerChapterHeadersAndFooters(
 				ClearEvenHeader:  !duplex,
 				ClearFirstHeader: true,
 				DefaultFooterXML: frontFooterXML,
-				ClearEvenFooter:  true,
+				ClearEvenFooter:  !duplex,
 				ClearFirstFooter: true,
 				PageNumberFormat: frontFmt,
 			}
 			if duplex {
 				spec.DefaultHeaderXML = buildCenterHeader(secTitle)
 				spec.EvenHeaderXML = buildCenterHeader(leftPrefix)
+				spec.EvenFooterXML = frontFooterXML
 			}
 			if !startedFront {
 				spec.PageNumberStart = 1
@@ -695,13 +696,14 @@ func ApplyDynamicPerChapterHeadersAndFooters(
 				ClearEvenHeader:  !duplex,
 				ClearFirstHeader: true,
 				DefaultFooterXML: bodyFooterXML,
-				ClearEvenFooter:  true,
+				ClearEvenFooter:  !duplex,
 				ClearFirstFooter: true,
 				PageNumberFormat: bodyFmt,
 			}
 			if duplex {
 				spec.DefaultHeaderXML = buildCenterHeader(secTitle)
 				spec.EvenHeaderXML = buildCenterHeader(leftPrefix)
+				spec.EvenFooterXML = bodyFooterXML
 			}
 			if !startedBody {
 				spec.PageNumberStart = 1
@@ -717,6 +719,26 @@ func ApplyDynamicPerChapterHeadersAndFooters(
 	changed, err := ooxmlpatch.ApplySectionHeaderFooterSpecs(pkg, documentTarget, specs)
 	if err != nil {
 		return 0, err
+	}
+	if settingsBytes, ok := pkg.Get("word/settings.xml"); ok {
+		settingsXML := string(settingsBytes)
+		nextSettings := settingsXML
+		if duplex {
+			if updated, applied := ooxmlpatch.ApplySettingsProperties(nextSettings, ooxmlpatch.SettingsPropertiesSpec{
+				EvenAndOddHeaders:  true,
+				UpdateFieldsOnOpen: true,
+			}); applied {
+				nextSettings = updated
+			}
+		} else {
+			nextSettings = physEvenOddHeadersPattern.ReplaceAllString(nextSettings, "")
+		}
+		if nextSettings != settingsXML {
+			if err := pkg.Set("word/settings.xml", []byte(nextSettings)); err != nil {
+				return 0, err
+			}
+			changed++
+		}
 	}
 	if changed > 0 {
 		if err := pkg.Write(path); err != nil {

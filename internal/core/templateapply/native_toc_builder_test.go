@@ -1,6 +1,7 @@
 package templateapply
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -118,6 +119,56 @@ func TestBuildTOCEntryStyleXMLPreservesLevel3IndentWithoutTOC3(t *testing.T) {
 	}
 }
 
+func TestSyncNativeTOCOutlineLevelsFixesLeaksAndIdempotent(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>` +
+		`<w:p w14:paraId="T1"><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> TOC \o "1-3" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>` +
+		`<w:p w14:paraId="H1"><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="B1"><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>误带大纲级别的正文段落</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="REF"><w:r><w:t>参考文献</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+	assigns := []roleclassify.Assignment{
+		{NodeID: "p:H1", Index: 1, Role: "heading_1"},
+		{NodeID: "p:B1", Index: 2, Role: "body"},
+		{NodeID: "p:REF", Index: 3, Role: "references_title"},
+	}
+	got, changed := syncNativeTOCOutlineLevels(docXML, &templateprofile.Profile{}, assigns)
+	if changed != 3 {
+		t.Fatalf("syncNativeTOCOutlineLevels changed=%d, want 3", changed)
+	}
+	if !strings.Contains(got, `<w:outlineLvl w:val="0"/>`) || !strings.Contains(got, `<w:outlineLvl w:val="9"/>`) {
+		t.Fatalf("expected heading outlineLvl=0 and body leak cleared to 9, got: %s", got)
+	}
+	if _, again := syncNativeTOCOutlineLevels(got, &templateprofile.Profile{}, assigns); again != 0 {
+		t.Fatalf("expected idempotent 0 changes, got %d", again)
+	}
+}
+
+func TestRebuildManualTOCPreservesSectionBreakWhenDynamicChapterHeaderEnabled(t *testing.T) {
+	docXML := `<?xml version="1.0" encoding="UTF-8"?>` +
+		`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>` +
+		`<w:p w14:paraId="00000101"><w:r><w:t>目录</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000102"><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr><w:r><w:t>1 绪论……1</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000201"><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000202"><w:r><w:t>正文段落。</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+	prof := &templateprofile.Profile{
+		RulePack: templateprofile.RulePack{DynamicChapterHeader: true},
+	}
+	assigns := []roleclassify.Assignment{
+		{NodeID: "p:00000101", Index: 0, Role: "toc_title"},
+		{NodeID: "p:00000102", Index: 1, Role: "toc_1"},
+		{NodeID: "p:00000201", Index: 2, Role: "heading_1"},
+		{NodeID: "p:00000202", Index: 3, Role: "body"},
+	}
+	rebuilt, _, _, changed := RebuildManualTOCToNativeFieldInXML(docXML, prof, assigns)
+	if !changed {
+		t.Fatal("expected TOC rebuilt")
+	}
+	if !strings.Contains(rebuilt, `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>`) {
+		t.Fatalf("expected TOC trailing sectPr preserved even with DynamicChapterHeader=true:\n%s", rebuilt)
+	}
+}
+
 func TestRebuildManualTOCSkipsTempBookmarksAndAvoidsDoubleAmpersandEscape(t *testing.T) {
 	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>` +
 		`<w:p w14:paraId="00000001"><w:r><w:t>目录</w:t></w:r></w:p>` +
@@ -142,5 +193,139 @@ func TestRebuildManualTOCSkipsTempBookmarksAndAvoidsDoubleAmpersandEscape(t *tes
 	}
 	if strings.Contains(rebuilt, `&amp;amp;`) || !strings.Contains(rebuilt, `<w:t>1 R&amp;D 系统架构</w:t>`) {
 		t.Fatalf("expected single XML-escaped ampersand in TOC entry: %s", rebuilt)
+	}
+}
+
+func TestBuildTOCEntryStyleXMLHonorsTwipsFirstLineAndComplexSize(t *testing.T) {
+	// 1. ZJU 风格：leftTwips + complexSizeHalfPt，绝不能写 w:leftChars 或覆盖 szCs
+	zjuProf := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"toc_entry_2": {
+				FontEastAsia:      "宋体",
+				FontSizeHalfPt:    "24",
+				ComplexSizeHalfPt: "20",
+				LeftTwips:         "210",
+				Line:              "360",
+				LineRule:          "auto",
+			},
+		},
+	}
+	pPrZJU, rPrZJU := buildTOCEntryStyleXML(zjuProf, 2, 8306)
+	if !strings.Contains(pPrZJU, `w:left="210"`) || strings.Contains(pPrZJU, `w:leftChars=`) {
+		t.Errorf("ZJU TOC pPr = %s, want w:left=\"210\" without w:leftChars", pPrZJU)
+	}
+	if !strings.Contains(rPrZJU, `<w:sz w:val="24"/>`) || !strings.Contains(rPrZJU, `<w:szCs w:val="20"/>`) {
+		t.Errorf("ZJU TOC rPr = %s, want sz=24 and szCs=20", rPrZJU)
+	}
+
+	// 2. CQRWST 风格：firstLineChars="100"，绝不能被硬编码 w:leftChars="200" 替换
+	cqrProf := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"toc_entry_2": {
+				FontEastAsia:   "宋体",
+				FontSizeHalfPt: "21",
+				Line:           "360",
+				LineRule:       "auto",
+				FirstLineChars: "100",
+			},
+		},
+	}
+	pPrCQR, rPrCQR := buildTOCEntryStyleXML(cqrProf, 2, 8306)
+	if !strings.Contains(pPrCQR, `w:firstLineChars="100"`) || strings.Contains(pPrCQR, `w:leftChars="200"`) {
+		t.Errorf("CQRWST TOC pPr = %s, want w:firstLineChars=\"100\" without hardcoded w:leftChars=\"200\"", pPrCQR)
+	}
+	if !strings.Contains(rPrCQR, `<w:sz w:val="21"/><w:szCs w:val="21"/>`) {
+		t.Errorf("CQRWST TOC rPr = %s, want sz=21 and szCs=21", rPrCQR)
+	}
+
+	// 3. SEU 风格：FontSizeHalfPt=24 + ComplexSizeHalfPt=22
+	seuProf := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"toc_entry": {
+				FontEastAsia:      "宋体",
+				FontSizeHalfPt:    "24",
+				ComplexSizeHalfPt: "22",
+			},
+		},
+	}
+	_, rPrSEU := buildTOCEntryStyleXML(seuProf, 1, 8306)
+	if !strings.Contains(rPrSEU, `<w:sz w:val="24"/><w:szCs w:val="22"/>`) {
+		t.Errorf("SEU TOC rPr = %s, want sz=24 and szCs=22", rPrSEU)
+	}
+}
+
+func TestRebuildManualTOCPreservesWidowControlAndParagraphSpacing(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>` +
+		`<w:p w14:paraId="00000101"><w:r><w:t>目录</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000102"><w:r><w:t>1 绪论……1</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="00000201"><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+	prof := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"toc_entry": {
+				FontEastAsia:    "宋体",
+				FontASCII:       "Times New Roman",
+				FontSizeHalfPt:  "24",
+				Line:            "360",
+				LineRule:        "auto",
+				BeforeTwips:     "60",
+				AfterTwips:      "40",
+				KeepLines:       true,
+				KeepLinesSet:    true,
+				WidowControl:    true,
+				WidowControlSet: true,
+			},
+		},
+	}
+	assigns := []roleclassify.Assignment{
+		{NodeID: "p:00000101", Role: "toc_title", Index: 0, Trusted: true},
+		{NodeID: "p:00000102", Role: "toc_entry", Index: 1, Trusted: true},
+		{NodeID: "p:00000201", Role: "heading_1", Index: 2, Trusted: true},
+	}
+	rebuilt, count, nextAssigns, changed := RebuildManualTOCToNativeFieldInXML(docXML, prof, assigns)
+	if !changed || count != 1 {
+		t.Fatalf("changed=%v count=%d, want true/1", changed, count)
+	}
+	for _, want := range []string{`<w:keepLines/>`, `<w:widowControl/>`, `w:before="60"`, `w:after="40"`, `w:line="360"`} {
+		if !strings.Contains(rebuilt, want) {
+			t.Errorf("rebuilt TOC missing %s:\n%s", want, rebuilt)
+		}
+	}
+	// 验证 OOXML 顺序：keepLines -> widowControl -> tabs -> spacing
+	iKL := strings.Index(rebuilt, `<w:keepLines/>`)
+	iWC := strings.Index(rebuilt, `<w:widowControl/>`)
+	iTB := strings.Index(rebuilt, `<w:tabs>`)
+	iSP := strings.Index(rebuilt, `<w:spacing `)
+	if !(iKL < iWC && iWC < iTB && iTB < iSP) {
+		t.Errorf("pPr element order wrong: keepLines=%d widowControl=%d tabs=%d spacing=%d", iKL, iWC, iTB, iSP)
+	}
+	// 写入临时 DOCX 并运行 ValidateRoleFormatPlan 验证零报错
+	body := rebuilt[strings.Index(rebuilt, "<w:body>")+len("<w:body>") : strings.LastIndex(rebuilt, "</w:body>")]
+	path := writeCQRWSTDocx(t, body)
+	issues, err := ValidateRoleFormatPlan(context.Background(), path, prof, nextAssigns)
+	if err != nil {
+		t.Fatalf("ValidateRoleFormatPlan err = %v", err)
+	}
+	for _, iss := range issues {
+		if iss.Role == "toc_entry" {
+			t.Errorf("unexpected toc_entry validation issue: %+v", iss)
+		}
+	}
+}
+
+func TestBuildTOCEntryStyleXMLPreservesRightCharsAndTwips(t *testing.T) {
+	prof := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"toc_entry": {
+				FontEastAsia:   "宋体",
+				FontSizeHalfPt: "24",
+				RightChars:     "0",
+				RightTwips:     "0",
+			},
+		},
+	}
+	pPr, _ := buildTOCEntryStyleXML(prof, 1, 8306)
+	if !strings.Contains(pPr, `w:rightChars="0" w:right="0"`) {
+		t.Fatalf("expected rightChars/right preserved in TOC pPr, got: %s", pPr)
 	}
 }

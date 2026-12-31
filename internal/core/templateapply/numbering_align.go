@@ -25,7 +25,7 @@ type NumberingRewrite struct {
 
 var (
 	alignChapterHeadingPattern = regexp.MustCompile(`^(?:第\s*([0-9]+|[一二三四五六七八九十百]+)\s*章|([0-9]+)(?:[、.．]|\s+))\s*(\S.*)$`)
-	alignCaptionLinePattern    = regexp.MustCompile(`^\s*(图|表)\s*(\d+)\s*[-.．—–]\s*(\d+)(?:\s*(.*))?$`)
+	alignCaptionLinePattern    = regexp.MustCompile(`^\s*(续)?(图|表)\s*(\d+)\s*[-.．—–]\s*(\d+)(?:\s*(.*))?$`)
 	alignInlineRefPattern      = regexp.MustCompile(`(图|表)\s*(\d+)\s*([-.．—–])\s*(\d+)(?:\s+([\p{Han}]))?`)
 	alignSimpleTextTagPattern  = regexp.MustCompile(`(?s)<w:t(?:\s+[^>]*)?>(.*?)</w:t>`)
 )
@@ -178,16 +178,17 @@ func AlignNumberingAndCaptionsInDocumentXML(
 		if wantSep != "" && (role == "table_caption" || role == "figure_caption" || looksLikeStandaloneManualCaption(elem, role)) {
 			if next, before, after, ok := rewriteSimpleParagraphPreservingBookmarks(elem, func(vis string) (string, bool) {
 				m := alignCaptionLinePattern.FindStringSubmatch(strings.TrimSpace(vis))
-				if len(m) != 5 {
+				if len(m) != 6 {
 					return vis, false
 				}
-				kind, chap, seq, rest := m[1], m[2], m[3], strings.TrimSpace(m[4])
-				targetLabel := kind + chap + wantSep + seq
+				contPrefix, kind, chap, seq, rest := m[1], m[2], m[3], m[4], strings.TrimSpace(m[5])
+				baseLabel := kind + chap + wantSep + seq
+				targetLabel := contPrefix + baseLabel
 				targetLine := targetLabel
 				if rest != "" {
 					targetLine = targetLabel + " " + rest
 				}
-				rewrittenCaptionTargets[kind+"|"+chap+"|"+seq] = targetLabel
+				rewrittenCaptionTargets[kind+"|"+chap+"|"+seq] = baseLabel
 				if strings.TrimSpace(vis) == targetLine {
 					return vis, false
 				}
@@ -678,11 +679,30 @@ func rewriteSimpleParagraphPreservingBookmarks(paraXML string, transform func(vi
 			return paraXML, "", "", false
 		}
 		first := slices[hitIdx[0]]
+		crossBoundary := false
 		for _, idx := range hitIdx[1:] {
 			if slices[idx].rPrCanon != first.rPrCanon || slices[idx].bmEpoch != first.bmEpoch {
-				// 编辑块横跨不同 Run 样式或书签边界，拒绝压平以保护局部样式与书签覆盖范围
+				crossBoundary = true
+				break
+			}
+		}
+		if crossBoundary {
+			// 编辑块横跨不同 Run 样式或书签边界时，尝试按未改动字符收紧为同样式子编辑；
+			// 若仍涉及跨样式修改实质文本（非空白），则保持 fail-closed 保护局部样式与书签边界。
+			trimmedEdits, ok := narrowCrossBoundaryEdit(slices, hitIdx, beforeRunes, ed)
+			if !ok {
 				return paraXML, "", "", false
 			}
+			for _, te := range trimmedEdits {
+				s := slices[te.sliceIdx]
+				sliceEdits[te.sliceIdx] = append(sliceEdits[te.sliceIdx], runeEdit{
+					oldStart: te.localStart,
+					oldEnd:   te.localEnd,
+					newRunes: te.newRunes,
+				})
+				_ = s
+			}
+			continue
 		}
 		for k, idx := range hitIdx {
 			s := slices[idx]
@@ -741,6 +761,92 @@ func rewriteSimpleParagraphPreservingBookmarks(paraXML string, transform func(vi
 	}
 	out.WriteString(paraXML[cursor:])
 	return out.String(), beforeVis, afterVis, true
+}
+
+type sliceLocalEdit struct {
+	sliceIdx   int
+	localStart int
+	localEnd   int
+	newRunes   []rune
+}
+
+// narrowCrossBoundaryEdit 将横跨不同 Run 样式或书签边界的编辑块按未改动字符拆分为同样式子编辑：
+// - 若每个涉及改动/插入的字符都仅落在单个样式/书签边界内（例如仅删改标签 run 之后的常规 run 多余空格），
+//   则返回切分后的局部编辑；
+// - 若存在任何实质非空白替换跨样式边界，或涉及书签边界跨删，则 fail-closed 返回 false。
+func narrowCrossBoundaryEdit(slices []paraTextSlice, hitIdx []int, beforeRunes []rune, ed runeEdit) ([]sliceLocalEdit, bool) {
+	if len(hitIdx) < 2 {
+		return nil, false
+	}
+	// 仅支持两段相邻样式/书签边界间的纯插入/纯删除（如去除标签后多余空格，或在常规 run 前补空格）
+	if len(ed.newRunes) > 0 && ed.oldStart < ed.oldEnd {
+		// 替换场景：先尝试剥离仅触及前/后 slice 边界的公共前缀/后缀
+		firstSlice := slices[hitIdx[0]]
+		lastSlice := slices[hitIdx[len(hitIdx)-1]]
+		if len(hitIdx) == 2 && firstSlice.rPrCanon != lastSlice.rPrCanon && firstSlice.bmEpoch == lastSlice.bmEpoch {
+			oldSeg := beforeRunes[ed.oldStart:ed.oldEnd]
+			// 仅当落在前一 slice 的部分全为空白或与 newRunes 前缀一致时，安全归入后一 slice
+			splitOffset := firstSlice.runeEnd - ed.oldStart
+			if splitOffset > 0 && splitOffset < len(oldSeg) {
+				headOld := oldSeg[:splitOffset]
+				tailOld := oldSeg[splitOffset:]
+				if len(ed.newRunes) >= len(headOld) && string(headOld) == string(ed.newRunes[:len(headOld)]) {
+					return []sliceLocalEdit{{
+						sliceIdx:   hitIdx[1],
+						localStart: 0,
+						localEnd:   len(tailOld),
+						newRunes:   ed.newRunes[len(headOld):],
+					}}, true
+				}
+				tailLen := len(tailOld)
+				if len(ed.newRunes) >= tailLen && string(tailOld) == string(ed.newRunes[len(ed.newRunes)-tailLen:]) {
+					return []sliceLocalEdit{{
+						sliceIdx:   hitIdx[0],
+						localStart: ed.oldStart - firstSlice.runeStart,
+						localEnd:   firstSlice.runeEnd - firstSlice.runeStart,
+						newRunes:   ed.newRunes[:len(ed.newRunes)-tailLen],
+					}}, true
+				}
+				// 仅删除前导/尾随空白且保留实质字符在同一 run 内
+				if strings.TrimSpace(string(headOld)) == "" && strings.TrimSpace(string(tailOld)) == "" && strings.TrimSpace(string(ed.newRunes)) == "" {
+					// 全部都是空白标准化（例如 "：  " -> "："）：清空前一 slice 的多余空白，把目标空白放入后一 slice
+					return []sliceLocalEdit{
+						{sliceIdx: hitIdx[0], localStart: ed.oldStart - firstSlice.runeStart, localEnd: firstSlice.runeEnd - firstSlice.runeStart, newRunes: nil},
+						{sliceIdx: hitIdx[1], localStart: 0, localEnd: len(tailOld), newRunes: ed.newRunes},
+					}, true
+				}
+			}
+		}
+		return nil, false
+	}
+	// 纯删除场景：仅当被删字符全部为空白（且同书签 epoch）时允许按 slice 分别清空空白
+	if len(ed.newRunes) == 0 && ed.oldStart < ed.oldEnd {
+		if strings.TrimSpace(string(beforeRunes[ed.oldStart:ed.oldEnd])) != "" {
+			return nil, false
+		}
+		baseEpoch := slices[hitIdx[0]].bmEpoch
+		out := make([]sliceLocalEdit, 0, len(hitIdx))
+		for _, idx := range hitIdx {
+			s := slices[idx]
+			if s.bmEpoch != baseEpoch {
+				return nil, false
+			}
+			ls := ed.oldStart - s.runeStart
+			if ls < 0 {
+				ls = 0
+			}
+			le := ed.oldEnd - s.runeStart
+			sLen := s.runeEnd - s.runeStart
+			if le > sLen {
+				le = sLen
+			}
+			if le > ls {
+				out = append(out, sliceLocalEdit{sliceIdx: idx, localStart: ls, localEnd: le, newRunes: nil})
+			}
+		}
+		return out, len(out) > 0
+	}
+	return nil, false
 }
 
 func formatWTElement(text string) string {

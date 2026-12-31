@@ -19,7 +19,7 @@ var (
 	bracketCitationPattern        = regexp.MustCompile(`\[(\d+(?:\s*[-–—,，]\s*\d+)*)\]`)
 	bracketCitationNumberSplit    = regexp.MustCompile(`[-–—,，]`)
 	bracketCitationLeadStartPat   = regexp.MustCompile(`^\[\d+`)
-	bracketCitationInlineGuardPat = regexp.MustCompile(`(?i)(?:参考文献|文献|参见|参考|引自|见|如|第|图|表|公式|式|颜色空间|色彩空间|空间|范围|区间|取值|值域|维度|向量|矩阵|数组|索引|下标|坐标|像素|通道|集合|列表|元素|参数|权重|阈值|等级|级别|阶段|步骤|属于|∈|=|:|：|references?|refs?\.?|fig\.?|table|eq\.?|\brange|\binterval|\bspace|\barray|\bindex|\bmatrix|\bvector|\bset|\bdim|\bshape|\bin)$`)
+	bracketCitationInlineGuardPat = regexp.MustCompile(`(?i)(?:参考文献|文献|参见|参考|引自|见|如|第|图|表|公式|式|颜色空间|色彩空间|空间|(?:范围|区间|取值|值域)为?|维度|向量|矩阵|数组|索引|下标|坐标|像素|通道|集合|列表|元素|参数|权重|阈值|等级|级别|阶段|步骤|属于|∈|=|:|：|references?|refs?\.?|fig\.?|table|eq\.?|\brange|\binterval|\bspace|\barray|\bindex|\bmatrix|\bvector|\bset|\bdim|\bshape|\bin)$`)
 	singleRunXMLPattern           = regexp.MustCompile(`(?s)<w:r(?:\s[^>]*)?>.*?</w:r>`)
 	bracketTokenXMLPattern        = regexp.MustCompile(`(?s)<w:hyperlink\b[^>]*>.*?</w:hyperlink>|<w:r(?:\s[^>]*)?>.*?</w:r>`)
 	runOpenTagPattern             = regexp.MustCompile(`^<w:r(?:\s[^>]*)?>`)
@@ -74,7 +74,6 @@ func ApplyInlineCircledNoteSuperscriptsInDocumentXML(docXML string, assignments 
 
 	changedParas := 0
 	elemIdx := -1
-	inField := false
 	updated := templateProfileDocElementPattern.ReplaceAllStringFunc(docXML, func(elem string) string {
 		elemIdx++
 		if !strings.HasPrefix(elem, "<w:p") {
@@ -99,8 +98,8 @@ func ApplyInlineCircledNoteSuperscriptsInDocumentXML(docXML string, assignments 
 			return elem
 		}
 
-		// 若段落位于域代码块或包含公式，跳过含域指令的 run
-		nextPara, paraChanged := applyCircledSuperscriptToParagraph(elem, &inField)
+		// 若段落位于域代码块或包含公式，跳过含域指令的 run（段落级 fieldDepth 隔离，避免未闭合域污染后续段落）
+		nextPara, paraChanged := applyCircledSuperscriptToParagraph(elem)
 		if paraChanged {
 			changedParas++
 		}
@@ -145,19 +144,20 @@ func isPureTextRunForSplit(runXML string) bool {
 	return strings.TrimSpace(inner) == ""
 }
 
-func applyCircledSuperscriptToParagraph(paraXML string, inField *bool) (string, bool) {
+func applyCircledSuperscriptToParagraph(paraXML string) (string, bool) {
 	changed := false
+	fieldDepth := 0
 	next := singleRunXMLPattern.ReplaceAllStringFunc(paraXML, func(runXML string) string {
 		if strings.Contains(runXML, `<w:fldChar`) {
 			if strings.Contains(runXML, `fldCharType="begin"`) {
-				*inField = true
+				fieldDepth++
 			}
-			if strings.Contains(runXML, `fldCharType="end"`) {
-				*inField = false
+			if strings.Contains(runXML, `fldCharType="end"`) && fieldDepth > 0 {
+				fieldDepth--
 			}
 			return runXML
 		}
-		if *inField || !isPureTextRunForSplit(runXML) {
+		if fieldDepth > 0 || !isPureTextRunForSplit(runXML) {
 			return runXML
 		}
 		tMatches := runTextTagPattern.FindAllStringSubmatchIndex(runXML, -1)
@@ -280,7 +280,6 @@ func ApplyInlineBracketCitationSuperscriptsInDocumentXML(
 
 	changedParas := 0
 	elemIdx := -1
-	inField := false
 	updated := templateProfileDocElementPattern.ReplaceAllStringFunc(docXML, func(elem string) string {
 		elemIdx++
 		if !strings.HasPrefix(elem, "<w:p") {
@@ -303,7 +302,7 @@ func ApplyInlineBracketCitationSuperscriptsInDocumentXML(
 		if plainTrimmed == "" || bracketCitationLeadStartPat.MatchString(plainTrimmed) || !bracketCitationPattern.MatchString(plainTrimmed) {
 			return elem
 		}
-		nextPara, paraChanged := applyBracketCitationSuperscriptToParagraph(elem, &inField)
+		nextPara, paraChanged := applyBracketCitationSuperscriptToParagraph(elem)
 		if paraChanged {
 			changedParas++
 		}
@@ -339,17 +338,54 @@ type citableRunItem struct {
 	groupEnd   int
 }
 
-func applyBracketCitationSuperscriptToParagraph(paraXML string, inField *bool) (string, bool) {
-	tokenLocs := bracketTokenXMLPattern.FindAllStringIndex(paraXML, -1)
+func applyBracketCitationSuperscriptToParagraph(paraXML string) (string, bool) {
+	updated, _, changed := applyBracketCitationToXMLFragment(paraXML, "", true)
+	return updated, changed
+}
+
+func applyBracketCitationInsideInternalHyperlink(hlXML, prefixBefore string) (string, bool) {
+	if !strings.HasPrefix(hlXML, "<w:hyperlink") || !strings.HasSuffix(hlXML, "</w:hyperlink>") {
+		return hlXML, false
+	}
+	openEnd := strings.IndexByte(hlXML, '>')
+	if openEnd < 0 {
+		return hlXML, false
+	}
+	openTag := hlXML[:openEnd+1]
+	// 严格仅允许内部书签锚点链接（w:anchor），排除所有外部 URL/关系链接（r:id）
+	if !strings.Contains(openTag, `w:anchor="`) || strings.Contains(openTag, `r:id="`) {
+		return hlXML, false
+	}
+	inner := hlXML[openEnd+1 : len(hlXML)-len("</w:hyperlink>")]
+	if strings.Contains(inner, "<w:fldChar") ||
+		strings.Contains(inner, "<w:instrText") ||
+		strings.Contains(inner, "<m:oMath") ||
+		strings.Contains(inner, "<w:drawing") ||
+		strings.Contains(inner, "<w:pict") ||
+		strings.Contains(inner, "<v:") {
+		return hlXML, false
+	}
+	patchedInner, _, changed := applyBracketCitationToXMLFragment(inner, prefixBefore, false)
+	if !changed {
+		return hlXML, false
+	}
+	return openTag + patchedInner + "</w:hyperlink>", true
+}
+
+func applyBracketCitationToXMLFragment(xmlFrag, initialPrefix string, allowHyperlink bool) (string, string, bool) {
+	tokenLocs := bracketTokenXMLPattern.FindAllStringIndex(xmlFrag, -1)
 	if len(tokenLocs) == 0 {
-		return paraXML, false
+		return xmlFrag, "", false
 	}
 
 	var out strings.Builder
-	out.Grow(len(paraXML))
+	out.Grow(len(xmlFrag))
 	cursor := 0
 	changed := false
+	fieldDepth := 0
 	var paraPrefix strings.Builder
+	paraPrefix.WriteString(initialPrefix)
+	var appendedPlain strings.Builder
 	var group []citableRunItem
 	groupJoined := strings.Builder{}
 
@@ -390,7 +426,7 @@ func applyBracketCitationSuperscriptToParagraph(paraXML string, inField *bool) (
 				if len(overlaps) == 0 {
 					continue
 				}
-				out.WriteString(paraXML[cursor:item.start])
+				out.WriteString(xmlFrag[cursor:item.start])
 				pos := 0
 				for _, ov := range overlaps {
 					if ov[0] > pos {
@@ -407,37 +443,50 @@ func applyBracketCitationSuperscriptToParagraph(paraXML string, inField *bool) (
 			}
 		}
 		paraPrefix.WriteString(joined)
+		appendedPlain.WriteString(joined)
 		group = group[:0]
 		groupJoined.Reset()
 	}
 
 	for _, loc := range tokenLocs {
-		tok := paraXML[loc[0]:loc[1]]
+		tok := xmlFrag[loc[0]:loc[1]]
 		if strings.HasPrefix(tok, "<w:hyperlink") {
 			flushGroup()
-			paraPrefix.WriteString(html.UnescapeString(paragraphPlainText(tok)))
+			if allowHyperlink && fieldDepth == 0 {
+				if patchedHL, hlChanged := applyBracketCitationInsideInternalHyperlink(tok, paraPrefix.String()); hlChanged {
+					out.WriteString(xmlFrag[cursor:loc[0]])
+					out.WriteString(patchedHL)
+					cursor = loc[1]
+					changed = true
+				}
+			}
+			hlText := html.UnescapeString(paragraphPlainText(tok))
+			paraPrefix.WriteString(hlText)
+			appendedPlain.WriteString(hlText)
 			continue
 		}
 		if strings.Contains(tok, `<w:fldChar`) {
 			flushGroup()
 			if strings.Contains(tok, `fldCharType="begin"`) {
-				*inField = true
+				fieldDepth++
 			}
-			if strings.Contains(tok, `fldCharType="end"`) {
-				*inField = false
+			if strings.Contains(tok, `fldCharType="end"`) && fieldDepth > 0 {
+				fieldDepth--
 			}
 			continue
 		}
 		tMatches := runTextTagPattern.FindAllStringSubmatchIndex(tok, -1)
-		safe := !*inField && isPureTextRunForSplit(tok)
+		safe := fieldDepth == 0 && isPureTextRunForSplit(tok)
 		if !safe {
 			flushGroup()
 			if len(tMatches) == 1 {
-				paraPrefix.WriteString(html.UnescapeString(tok[tMatches[0][2]:tMatches[0][3]]))
+				seg := html.UnescapeString(tok[tMatches[0][2]:tMatches[0][3]])
+				paraPrefix.WriteString(seg)
+				appendedPlain.WriteString(seg)
 			}
 			continue
 		}
-		if len(group) > 0 && strings.TrimSpace(paraXML[group[len(group)-1].end:loc[0]]) != "" {
+		if len(group) > 0 && strings.TrimSpace(xmlFrag[group[len(group)-1].end:loc[0]]) != "" {
 			flushGroup()
 		}
 		text := html.UnescapeString(tok[tMatches[0][2]:tMatches[0][3]])
@@ -461,8 +510,8 @@ func applyBracketCitationSuperscriptToParagraph(paraXML string, inField *bool) (
 	flushGroup()
 
 	if !changed {
-		return paraXML, false
+		return xmlFrag, appendedPlain.String(), false
 	}
-	out.WriteString(paraXML[cursor:])
-	return out.String(), true
+	out.WriteString(xmlFrag[cursor:])
+	return out.String(), appendedPlain.String(), true
 }

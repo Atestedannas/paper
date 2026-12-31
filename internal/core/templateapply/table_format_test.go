@@ -466,3 +466,464 @@ func TestBindCaptionAndFigureKeepNextRespectsDeclaredTemplateCaptionOnly(t *test
 		}
 	})
 }
+
+func TestApplyTableFormattingFormatsDataTableWithInlineOMathAndProtectsFormulaLayoutTable(t *testing.T) {
+	// 1x2 纯公式无边框布局表：必须继续保护
+	formulaLayoutTbl := `<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="6500"/><w:gridCol w:w="1500"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:p><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></w:p></w:tc><w:tc><w:p><w:r><w:t>(2-1)</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+
+	// 多行普通数据表（单元格夹杂行内公式 α）：必须正常刷三线表且保护 OMML 原文
+	omathDataTbl := `<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/><w:tblBorders><w:left w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders></w:tblPr>` +
+		`<w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>参数符号</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>物理含义与说明</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><m:oMath><m:r><m:t>α</m:t></m:r></m:oMath></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>正则化学习率衰减系数</w:t></w:r></w:p></w:tc></w:tr>` +
+		`</w:tbl>`
+
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>` +
+		formulaLayoutTbl + omathDataTbl + `</w:body></w:document>`
+
+	profile := &templateprofile.Profile{
+		RulePack: templateprofile.RulePack{
+			TableStyle:                 "three-line",
+			TableCellMarginSet:         true,
+			TableCellMarginTopTwips:    60,
+			TableCellMarginBottomTwips: 60,
+			TableCellMarginLeftTwips:   100,
+			TableCellMarginRightTwips:  100,
+		},
+		Styles: map[string]templateprofile.StyleRule{
+			"table_body": {FontEastAsia: "宋体", FontASCII: "Times New Roman", FontSizeHalfPt: "21", Alignment: "center"},
+		},
+	}
+
+	got, changed := ApplyTableFormattingToDocumentXML(doc, profile)
+	if changed != 1 {
+		t.Fatalf("expected only data table formatted, changed=%d", changed)
+	}
+	tbls := tblElementPattern.FindAllString(got, -1)
+	if len(tbls) != 2 {
+		t.Fatalf("expected 2 tables, got %d", len(tbls))
+	}
+	// 公式布局表未加 tblHeader/三线表边框
+	if strings.Contains(tbls[0], `<w:tblHeader/>`) || strings.Contains(tbls[0], `<w:left w:val="nil"/>`) {
+		t.Errorf("pure formula layout table should remain protected: %s", tbls[0])
+	}
+	// 数据表已刷三线表、应用模板 tblCellMar、保留 <m:oMath>
+	for _, want := range []string{`<w:tblHeader/>`, `<w:left w:val="nil"/>`, `<w:top w:w="60" w:type="dxa"/>`, `<w:start w:w="100" w:type="dxa"/>`, `<m:oMath><m:r><m:t>α</m:t></m:r></m:oMath>`} {
+		if !strings.Contains(tbls[1], want) {
+			t.Errorf("data table with inline oMath missing %s: %s", want, tbls[1])
+		}
+	}
+}
+
+func TestApplyTableFormattingRebalancesImbalancedColumnsAndLinksTableNote(t *testing.T) {
+	// 第一列仅“序号/1”却占了 5000 twips，第二列是长文本描述却只占 1500 twips（明显失衡）
+	tbl := `<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr>` +
+		`<w:tblGrid><w:gridCol w:w="6000"/><w:gridCol w:w="2000"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>序号</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>实验场景与核心性能指标详细描述说明</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>高并发场景下系统端到端响应延迟明显下降</w:t></w:r></w:p></w:tc></w:tr>` +
+		`</w:tbl>`
+	note := `<w:p><w:pPr><w:ind w:firstLine="480"/></w:pPr><w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t>注：表中数据为十次实验平均值。</w:t></w:r></w:p>`
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` + tbl + note + `</w:body></w:document>`
+
+	profile := &templateprofile.Profile{
+		PageSetup: templateprofile.PageSetupRule{PageWidthTwips: "11906", MarginLeftTwips: "1800", MarginRightTwips: "1800"},
+		RulePack:  templateprofile.RulePack{TableStyle: "three-line"},
+		Styles: map[string]templateprofile.StyleRule{
+			"table_body": {FontEastAsia: "宋体", FontASCII: "Times New Roman", FontSizeHalfPt: "21", Alignment: "center"},
+		},
+	}
+
+	got, changed := ApplyTableFormattingToDocumentXML(doc, profile)
+	if changed < 2 {
+		t.Fatalf("expected table and note updated, changed=%d", changed)
+	}
+	widths := parseGridWidths(got)
+	if len(widths) != 2 || widths[1] <= widths[0] {
+		t.Fatalf("expected content-aware column rebalance to widen column 2 > column 1, got %v", widths)
+	}
+	// 表注紧贴表格（不加 beforeLines=100）、左对齐、字号与表体一致（21）、清零首行缩进
+	noteP := paragraphContaining(got, "注：表中数据为十次实验平均值。")
+	for _, want := range []string{`<w:jc w:val="left"/>`, `<w:sz w:val="21"/>`, `w:firstLineChars="0"`} {
+		if !strings.Contains(noteP, want) {
+			t.Errorf("table note missing %s: %s", want, noteP)
+		}
+	}
+	if strings.Contains(noteP, `w:beforeLines="100"`) {
+		t.Errorf("table note should stay close to table bottom without beforeLines=100: %s", noteP)
+	}
+	// 表格最后一行应补齐 keepNext 防表注孤立到下一页
+	rows := tblRowPattern.FindAllString(got, -1)
+	if len(rows) != 2 || !strings.Contains(rows[1], `<w:keepNext/>`) {
+		t.Errorf("last table row should have keepNext to bind table note: %v", rows)
+	}
+}
+
+func TestBindCaptionAndFigureKeepNextSupportsContinuedTableCaption(t *testing.T) {
+	tbl := `<w:tbl><w:tblPr><w:tblW w:w="6000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="6000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>数据</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+	contCap := `<w:p><w:r><w:t>续表3-1 社区2型糖尿病患者基本特征分布（n=190）</w:t></w:r></w:p>`
+	enCap := `<w:p><w:r><w:t>Continued Table 3-1 Summary of baseline characteristics across all participating community cohorts</w:t></w:r></w:p>`
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		contCap + tbl + enCap + tbl + `</w:body></w:document>`
+
+	got, changed := bindCaptionAndFigureKeepNext(doc, &templateprofile.Profile{})
+	if changed < 2 {
+		t.Fatalf("expected both continued Chinese and English table captions bound with keepNext, changed=%d", changed)
+	}
+	for _, title := range []string{"续表3-1 社区2型糖尿病患者基本特征分布（n=190）", "Continued Table 3-1 Summary of baseline characteristics"} {
+		p := paragraphContaining(got, title)
+		if !strings.Contains(p, `<w:keepNext/>`) {
+			t.Errorf("caption %q missing <w:keepNext/>: %s", title, p)
+		}
+	}
+}
+
+func TestIsCodeBoxTableProtectsMultiRowSingleColumnHTMLSnippet(t *testing.T) {
+	htmlCodeTbl := `<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/></w:tblBorders></w:tblPr>` +
+		`<w:tblGrid><w:gridCol w:w="8000"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>&lt;input type="text" class="form-control" id="pd"&gt;</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>&lt;/div&gt;</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+	if !isCodeBoxTable(htmlCodeTbl) {
+		t.Fatalf("expected multi-row single-column HTML snippet table to be recognized as code box")
+	}
+	mergedMultiColTbl := `<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr>` +
+		`<w:tblGrid><w:gridCol w:w="2600"/><w:gridCol w:w="2600"/><w:gridCol w:w="2800"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:tcPr><w:gridSpan w:val="3"/></w:tcPr><w:p><w:r><w:t>function overview</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+	if isCodeBoxTable(mergedMultiColTbl) {
+		t.Fatalf("merged-header 3-column data table must NOT be treated as code box")
+	}
+}
+
+func TestThreeLineTableVisualPolishRemovesShadingWidensNarrowTableAndSetsSnapToGridOff(t *testing.T) {
+	narrowTbl := `<w:tbl><w:tblPr><w:tblStyle w:val="ad"/><w:tblLook w:val="04A0" w:firstRow="1"/><w:shd w:fill="F2F2F2"/><w:tblW w:w="6000" w:type="dxa"/></w:tblPr>` +
+		`<w:tblGrid><w:gridCol w:w="1500"/><w:gridCol w:w="1500"/><w:gridCol w:w="1500"/><w:gridCol w:w="1500"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:tcPr><w:shd w:fill="F2F2F2"/></w:tcPr><w:p><w:r><w:rPr><w:color w:val="0563C1"/><w:spacing w:val="-4"/><w:highlight w:val="yellow"/></w:rPr><w:t>列1</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>列2</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>列3</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>列4</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:tcPr><w:shd w:fill="EFEFEF"/></w:tcPr><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>c</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>d</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+	profile := &templateprofile.Profile{
+		PageSetup: templateprofile.PageSetupRule{PageWidthTwips: "11906", MarginLeftTwips: "1800", MarginRightTwips: "1800"},
+		RulePack:  templateprofile.RulePack{TableStyle: "three-line"},
+		Styles: map[string]templateprofile.StyleRule{
+			"table_body": {FontEastAsia: "宋体", FontSizeHalfPt: "21", Alignment: "center"},
+		},
+	}
+	got, changed := ApplyTableFormattingToDocumentXML(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>`+narrowTbl+`</w:body></w:document>`, profile)
+	if changed == 0 {
+		t.Fatal("expected table formatted")
+	}
+	for _, removed := range []string{`w:tblStyle`, `w:tblLook`, `F2F2F2`, `EFEFEF`, `0563C1`, `w:spacing w:val="-4"`, `w:highlight w:val="yellow"`} {
+		if strings.Contains(got, removed) {
+			t.Errorf("expected three-line table artifact %q removed: %s", removed, got)
+		}
+	}
+	for _, want := range []string{`<w:tblW w:w="8306" w:type="dxa"/>`, `<w:snapToGrid w:val="0"/>`, `<w:color w:val="000000"/>`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("expected three-line table polish %q present: %s", want, got)
+		}
+	}
+	// 幂等性校验
+	got2, changed2 := ApplyTableFormattingToDocumentXML(got, profile)
+	if changed2 != 0 || got2 != got {
+		t.Errorf("expected idempotent 0 changes on second pass, got changed=%d", changed2)
+	}
+}
+
+func TestLongTableHeaderRowAlwaysHasKeepNext(t *testing.T) {
+	var rows strings.Builder
+	rows.WriteString(`<w:tr><w:tc><w:p><w:r><w:t>列A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>列B</w:t></w:r></w:p></w:tc></w:tr>`)
+	for i := 1; i <= 19; i++ {
+		rows.WriteString(`<w:tr><w:tc><w:p><w:r><w:t>数据</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>值</w:t></w:r></w:p></w:tc></w:tr>`)
+	}
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>` +
+		rows.String() + `</w:tbl></w:body></w:document>`
+	got, changed := ApplyTableFormattingToDocumentXML(doc, &templateprofile.Profile{})
+	if changed == 0 {
+		t.Fatal("expected long table formatted")
+	}
+	gotRows := tblRowPattern.FindAllString(got, -1)
+	if len(gotRows) != 20 {
+		t.Fatalf("got %d rows, want 20", len(gotRows))
+	}
+	if !strings.Contains(gotRows[0], `<w:keepNext/>`) {
+		t.Errorf("header row must have <w:keepNext/> to avoid orphan header: %s", gotRows[0])
+	}
+	if strings.Contains(gotRows[5], `<w:keepNext/>`) {
+		t.Errorf("body data row in 20-row table must not force keepNext: %s", gotRows[5])
+	}
+}
+
+func TestBilingualTableCaptionChainHasKeepNext(t *testing.T) {
+	cnCap := `<w:p><w:r><w:rPr><w:sz w:val="21"/></w:rPr><w:t>表 2.1 MMC 子模块的 3 种工作状态</w:t></w:r></w:p>`
+	enCap := `<w:p><w:r><w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="20"/></w:rPr><w:t>Table 2-1 Three working states of MMC submodules</w:t></w:r></w:p>`
+	tbl := `<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>状态</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>说明</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>投入</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>正常</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` + cnCap + enCap + tbl + `</w:body></w:document>`
+	prof := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"table_caption": {FontEastAsia: "宋体", FontSizeHalfPt: "21", Alignment: "center"},
+		},
+	}
+	got, changed := bindCaptionAndFigureKeepNext(doc, prof)
+	if changed < 2 {
+		t.Fatalf("expected bilingual table captions linked with keepNext, changed=%d", changed)
+	}
+	pCN := paragraphContaining(got, "表 2.1 MMC 子模块的 3 种工作状态")
+	pEN := paragraphContaining(got, "Table 2-1 Three working states of MMC submodules")
+	if !strings.Contains(pCN, `<w:keepNext/>`) {
+		t.Errorf("CN caption missing keepNext: %s", pCN)
+	}
+	if !strings.Contains(pEN, `<w:keepNext/>`) {
+		t.Errorf("EN caption missing keepNext: %s", pEN)
+	}
+	if !strings.Contains(pEN, `Times New Roman`) || !strings.Contains(pEN, `<w:sz w:val="20"/>`) {
+		t.Errorf("EN caption typography must stay untouched: %s", pEN)
+	}
+	if _, again := bindCaptionAndFigureKeepNext(got, prof); again != 0 {
+		t.Fatalf("expected idempotent 0 changes, got %d", again)
+	}
+}
+
+func TestBilingualCaptionAboveImageTableAndOverridesKeepNextFalse(t *testing.T) {
+	cnCap1 := `<w:p><w:pPr><w:keepNext w:val="0"/></w:pPr><w:r><w:t>表 2.1 MMC 子模块的 3 种工作状态</w:t></w:r></w:p>`
+	enCap1 := `<w:p><w:r><w:t>Table 2-1 Three working states of MMC submodules</w:t></w:r></w:p>`
+	imgTbl := `<w:p><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p>`
+	cnCap2 := `<w:p><w:r><w:t>表 2.2 MMC 子模块的 6 个工作模式</w:t></w:r></w:p>`
+	realTbl := `<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>状态</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>模式</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` + cnCap1 + enCap1 + imgTbl + cnCap2 + realTbl + `</w:body></w:document>`
+	got, changed := bindCaptionAndFigureKeepNext(doc, &templateprofile.Profile{})
+	if changed < 3 {
+		t.Fatalf("expected cnCap1/enCap1/cnCap2 bound with keepNext, changed=%d", changed)
+	}
+	for _, title := range []string{"表 2.1 MMC 子模块的 3 种工作状态", "Table 2-1 Three working states of MMC submodules", "表 2.2 MMC 子模块的 6 个工作模式"} {
+		p := paragraphContaining(got, title)
+		if !strings.Contains(p, `<w:keepNext/>`) || strings.Contains(p, `w:val="0"`) {
+			t.Errorf("caption %q missing enabled keepNext: %s", title, p)
+		}
+	}
+	pImg := paragraphContaining(got, "<w:drawing>")
+	if strings.Contains(pImg, `<w:keepNext/>`) {
+		t.Errorf("image table paragraph must not be forced keepNext onto next caption: %s", pImg)
+	}
+}
+
+func TestBilingualCaptionAboveVisioObjectTableAndSkipsMathType(t *testing.T) {
+	cnCap := `<w:p><w:r><w:t>表 2.1 MMC 子模块的 3 种工作状态</w:t></w:r></w:p>`
+	enCap := `<w:p><w:r><w:t>Table 2-1 Three working states of MMC submodules</w:t></w:r></w:p>`
+	visioObj := `<w:p><w:r><w:object><v:shape><v:imagedata r:id="rId34"/></v:shape><o:OLEObject Type="Embed" ProgID="Visio.Drawing.15"/></w:object></w:r></w:p>`
+	mathCap := `<w:p><w:r><w:t>表 2.2 公式对象测试</w:t></w:r></w:p>`
+	mathObj := `<w:p><w:r><w:object><v:shape><v:imagedata r:id="rId35"/></v:shape><o:OLEObject Type="Embed" ProgID="Equation.DSMT4"/></w:object></w:r></w:p>`
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>` +
+		cnCap + enCap + visioObj + mathCap + mathObj + `</w:body></w:document>`
+
+	got, changed := bindCaptionAndFigureKeepNext(doc, &templateprofile.Profile{})
+	if changed != 2 {
+		t.Fatalf("expected exactly 2 captions (cnCap+enCap) bound to Visio object, got changed=%d", changed)
+	}
+	for _, title := range []string{"表 2.1 MMC 子模块的 3 种工作状态", "Table 2-1 Three working states of MMC submodules"} {
+		p := paragraphContaining(got, title)
+		if !strings.Contains(p, `<w:keepNext/>`) {
+			t.Errorf("caption %q missing keepNext: %s", title, p)
+		}
+	}
+	pVisio := paragraphContaining(got, "Visio.Drawing.15")
+	if strings.Contains(pVisio, `<w:keepNext/>`) {
+		t.Errorf("Visio object paragraph itself must not get keepNext: %s", pVisio)
+	}
+	pMathCap := paragraphContaining(got, "表 2.2 公式对象测试")
+	if strings.Contains(pMathCap, `<w:keepNext/>`) {
+		t.Errorf("caption above MathType Equation object must not be treated as image table: %s", pMathCap)
+	}
+	if _, again := bindCaptionAndFigureKeepNext(got, &templateprofile.Profile{}); again != 0 {
+		t.Fatalf("expected idempotent 0 changes on second run, got %d", again)
+	}
+}
+
+func TestEnsureDocXMLStandardNamespacesAddsOAndW10(t *testing.T) {
+	raw := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+		`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml">` +
+		`<w:body><w:p><w:r><w:pict><v:shapetype id="_x0000_t75" o:spt="75" o:preferrelative="t"/></w:pict></w:r></w:p></w:body></w:document>`
+	fixed := ensureDocXMLStandardNamespaces(raw)
+	if !strings.Contains(fixed, `xmlns:o="urn:schemas-microsoft-com:office:office"`) {
+		t.Errorf("missing xmlns:o in %s", fixed)
+	}
+	if !strings.Contains(fixed, `xmlns:w10="urn:schemas-microsoft-com:office:word"`) {
+		t.Errorf("missing xmlns:w10 in %s", fixed)
+	}
+	if !strings.Contains(fixed, `o:spt="75"`) {
+		t.Errorf("o:spt attribute lost in %s", fixed)
+	}
+	// 第二次调用应幂等
+	if again := ensureDocXMLStandardNamespaces(fixed); again != fixed {
+		t.Errorf("expected idempotent namespace injection")
+	}
+}
+
+func TestShortSubitemAboveFigureGetsKeepNext(t *testing.T) {
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>4.1.4 会员发布消息</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>① 实现界面</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p>` +
+		`<w:p><w:r><w:t>这是一段紧接在图片上方的常规长正文描述内容，包含完整句号结束。</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p>` +
+		`</w:body></w:document>`
+
+	got, changed := bindCaptionAndFigureKeepNext(doc, &templateprofile.Profile{})
+	if changed != 1 {
+		t.Fatalf("expected exactly 1 keepNext added to ① 实现界面, got changed=%d", changed)
+	}
+	pSub := paragraphContaining(got, "① 实现界面")
+	if !strings.Contains(pSub, `<w:keepNext/>`) {
+		t.Errorf("expected keepNext on short subitem guide paragraph: %s", pSub)
+	}
+	pProse := paragraphContaining(got, "这是一段紧接在图片上方的常规长正文描述内容")
+	if strings.Contains(pProse, `<w:keepNext/>`) {
+		t.Errorf("ordinary prose paragraph above figure must not get keepNext: %s", pProse)
+	}
+	if _, again := bindCaptionAndFigureKeepNext(got, &templateprofile.Profile{}); again != 0 {
+		t.Fatalf("expected idempotent 0 changes, got %d", again)
+	}
+}
+
+func TestFitCodeBoxTableForcesLeftAlignmentPreservingIndentAndBorders(t *testing.T) {
+	input := `<w:tbl>` +
+		`<w:tblPr><w:tblW w:w="8000" w:type="dxa"/><w:tblBorders>` +
+		`<w:top w:val="dotted" w:sz="4" w:space="0" w:color="000000"/>` +
+		`<w:left w:val="dotted" w:sz="4" w:space="0" w:color="000000"/>` +
+		`<w:bottom w:val="dotted" w:sz="4" w:space="0" w:color="000000"/>` +
+		`<w:right w:val="dotted" w:sz="4" w:space="0" w:color="000000"/>` +
+		`</w:tblBorders></w:tblPr>` +
+		`<w:tblGrid><w:gridCol w:w="8000"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:tcPr><w:tcW w:w="8000" w:type="dxa"/></w:tcPr>` +
+		`<w:p><w:pPr><w:ind w:left="981"/><w:rPr><w:rFonts w:ascii="Consolas"/></w:rPr></w:pPr><w:r><w:t>&lt;input type="text" name="author" required lay-</w:t></w:r></w:p>` +
+		`<w:p><w:pPr><w:jc w:val="both"/><w:ind w:left="480"/></w:pPr><w:r><w:t>&lt;div class="layui-form-item"&gt;</w:t></w:r></w:p>` +
+		`<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>代码片段标题</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>&lt;/div&gt;</w:t></w:r></w:p>` +
+		`</w:tc></w:tr></w:tbl>`
+
+	if !isCodeBoxTable(input) {
+		t.Fatal("expected sample table to be recognized as code box")
+	}
+	got := fitCodeBoxTableWidthOnly(input, 9000)
+
+	pInput := paragraphContaining(got, `name="author"`)
+	if !strings.Contains(pInput, `<w:jc w:val="left"/>`) {
+		t.Errorf("expected left alignment on paragraph without jc: %s", pInput)
+	}
+	if !strings.Contains(pInput, `<w:ind w:left="981"/>`) {
+		t.Errorf("expected original left indent 981 preserved: %s", pInput)
+	}
+	if strings.Index(pInput, `<w:jc w:val="left"/>`) > strings.Index(pInput, `<w:rPr>`) {
+		t.Errorf("expected w:jc inserted before w:rPr: %s", pInput)
+	}
+
+	pDiv := paragraphContaining(got, `layui-form-item`)
+	if !strings.Contains(pDiv, `<w:jc w:val="left"/>`) || strings.Contains(pDiv, `w:val="both"`) {
+		t.Errorf("expected both alignment rewritten to left: %s", pDiv)
+	}
+	if !strings.Contains(pDiv, `<w:ind w:left="480"/>`) {
+		t.Errorf("expected original left indent 480 preserved: %s", pDiv)
+	}
+
+	pTitle := paragraphContaining(got, `代码片段标题`)
+	if !strings.Contains(pTitle, `<w:jc w:val="center"/>`) {
+		t.Errorf("expected explicit center alignment preserved: %s", pTitle)
+	}
+
+	pClose := paragraphContaining(got, `&lt;/div&gt;`)
+	if !strings.Contains(pClose, `<w:pPr><w:jc w:val="left"/></w:pPr>`) {
+		t.Errorf("expected pPr with left jc inserted on bare paragraph: %s", pClose)
+	}
+
+	if !strings.Contains(got, `w:val="dotted"`) {
+		t.Errorf("expected dotted borders preserved: %s", got)
+	}
+	if !strings.Contains(got, `&lt;input type="text" name="author" required lay-`) {
+		t.Errorf("expected source text bytes untouched: %s", got)
+	}
+
+	if again := fitCodeBoxTableWidthOnly(got, 9000); again != got {
+		t.Errorf("expected idempotent fitCodeBoxTableWidthOnly")
+	}
+}
+
+func TestBindCaptionAndFigureKeepNextBindsAcrossContinuousSectionFigureCaption(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p>` +
+		`<w:p><w:r><w:t>(d)</w:t></w:r></w:p>` +
+		`<w:p><w:pPr><w:jc w:val="center"/><w:sectPr><w:type w:val="continuous"/></w:sectPr></w:pPr><w:r><w:t>Figure 10: CIGRE modelling approaches: (a) physics-based model for IGBT</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p>` +
+		`<w:p><w:pPr><w:jc w:val="center"/><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr><w:r><w:t>Figure 11: Should not bind across nextPage sectPr</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+
+	got, changed := bindCaptionAndFigureKeepNext(docXML, &templateprofile.Profile{})
+	if changed != 2 {
+		t.Fatalf("changed = %d, want 2 (image + (d) before continuous sectPr Figure 10); got=%s", changed, got)
+	}
+	pSub := paragraphContaining(got, "(d)")
+	if !strings.Contains(pSub, `<w:keepNext/>`) {
+		t.Errorf("expected keepNext on subfigure label (d): %s", pSub)
+	}
+	pFig10 := paragraphContaining(got, "Figure 10:")
+	if strings.Contains(pFig10, `<w:keepNext`) {
+		t.Errorf("must not inject keepNext into sectPr caption paragraph itself: %s", pFig10)
+	}
+	if !strings.Contains(pFig10, `w:val="continuous"`) {
+		t.Errorf("must preserve continuous sectPr on Figure 10: %s", pFig10)
+	}
+	pFig11 := paragraphContaining(got, "Figure 11:")
+	if strings.Contains(pFig11, `<w:keepNext`) {
+		t.Errorf("must not bind across nextPage sectPr: %s", pFig11)
+	}
+	if _, again := bindCaptionAndFigureKeepNext(got, &templateprofile.Profile{}); again != 0 {
+		t.Fatalf("expected idempotent 0 changes, got %d", again)
+	}
+}
+
+func TestApplyTableFormattingClearsCellFirstLineIndentWhenTemplateLacksTableBodyStyle(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:p><w:pPr><w:ind w:firstLine="480"/></w:pPr><w:r><w:t>频数</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:pPr><w:ind w:firstLine="480" w:hanging="240"/></w:pPr><w:r><w:t>103</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>无业及退休</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>125</w:t></w:r></w:p></w:tc></w:tr>` +
+		`</w:tbl></w:body></w:document>`
+
+	got, _ := ApplyTableFormattingToDocumentXML(docXML, &templateprofile.Profile{})
+	for _, want := range []string{`w:firstLine="0"`, `w:firstLineChars="0"`} {
+		if strings.Count(got, want) < 4 {
+			t.Errorf("expected %s on all 4 table cell paragraphs, got=%s", want, got)
+		}
+	}
+	if strings.Contains(got, `w:firstLine="480"`) || strings.Contains(got, `w:hanging="240"`) {
+		t.Fatalf("expected residual non-zero cell indent cleared: %s", got)
+	}
+}
+
+func TestBindCaptionAndFigureKeepLinesForSameParagraphObjectAndCaption(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml"><w:body>` +
+		`<w:p><w:r><w:object><v:shape><v:imagedata/></v:shape></w:object></w:r><w:r><w:br/><w:t>图3-19 直流电压下垂控制原理图</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>Figure 3-19 Control schematic of DC voltage droop</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>下一节正文段落。</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+
+	got, changed := bindCaptionAndFigureKeepNext(docXML, &templateprofile.Profile{})
+	if changed != 1 {
+		t.Fatalf("changed = %d, want 1; got=%s", changed, got)
+	}
+	pFig := paragraphContaining(got, "图3-19 直流电压下垂控制原理图")
+	if !strings.Contains(pFig, `<w:keepLines/>`) {
+		t.Errorf("expected keepLines on same-paragraph object+caption: %s", pFig)
+	}
+	if !strings.Contains(pFig, `<w:keepNext/>`) {
+		t.Errorf("expected keepNext chaining to English caption Figure 3-19: %s", pFig)
+	}
+	if _, again := bindCaptionAndFigureKeepNext(got, &templateprofile.Profile{}); again != 0 {
+		t.Fatalf("expected idempotent 0 changes, got %d", again)
+	}
+}

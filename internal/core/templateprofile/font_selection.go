@@ -19,7 +19,9 @@ func FontSlotDefinitelyUnused(name string, runs []ResolvedRun) bool {
 		}
 		// A known EastAsia hint routes supported quotes through that slot;
 		// the hint-free fallback cannot contradict the actual observation.
-		if fontSlotApplies(name, run.Text) && !(name == "FontHAnsi" && hintExcludesHighANSI(run)) {
+		if fontSlotApplies(name, run.Text) &&
+			!(name == "FontHAnsi" && hintExcludesHighANSI(run)) &&
+			!(name == "FontEastAsia" && hintExcludesEastAsia(run)) {
 			return false
 		}
 	}
@@ -62,6 +64,24 @@ func hintExcludesHighANSI(run ResolvedRun) bool {
 		if !known || slot != "FontASCII" && slot != "FontEastAsia" {
 			return false
 		}
+	}
+	return true
+}
+
+// hintExcludesEastAsia 保守证明无 eastAsia hint 的纯拉丁/拉丁连字 run（例如 PDF 拷贝带入的 ﬀ/ﬁ/ﬂ/ﬃ/ﬄ）
+// 绝不会路由至 FontEastAsia 槽位；对 0x2000..0x27BF 等中英共用标点（如“”—）仍保持保守 false。
+func hintExcludesEastAsia(run ResolvedRun) bool {
+	if (run.Style.FontHint != "" && run.Style.FontHint != "default") || run.FontScope != "" {
+		return false
+	}
+	for _, ch := range run.Text {
+		if unicode.IsSpace(ch) || unicode.IsControl(ch) {
+			continue
+		}
+		if ch < 128 || (ch >= 0xfb00 && ch <= 0xfb06) {
+			continue
+		}
+		return false
 	}
 	return true
 }

@@ -387,3 +387,30 @@ func TestApplyThreeLineTableBordersPreservesGridAndRemovesVerticalBorders(t *tes
 		}
 	}
 }
+
+func TestApplyParagraphPropertiesClearsCompetingStartEndIndent(t *testing.T) {
+	para := `<w:p><w:pPr><w:ind w:start="480" w:startChars="200" w:end="240" w:endChars="100"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>`
+	spec := ParagraphPropertiesSpec{
+		LeftChars:     0,
+		LeftCharsSet:  true,
+		RightChars:    0,
+		RightCharsSet: true,
+	}
+	updated, changed := ApplyParagraphProperties(para, spec)
+	if !changed {
+		t.Fatal("ApplyParagraphProperties() changed = false, want true")
+	}
+	for _, want := range []string{`w:leftChars="0"`, `w:rightChars="0"`} {
+		if !strings.Contains(updated, want) {
+			t.Errorf("missing %s in: %s", want, updated)
+		}
+	}
+	for _, bad := range []string{`w:start=`, `w:startChars=`, `w:end=`, `w:endChars=`} {
+		if strings.Contains(updated, bad) {
+			t.Errorf("competing attr %s remained in: %s", bad, updated)
+		}
+	}
+	if second, changedAgain := ApplyParagraphProperties(updated, spec); changedAgain || second != updated {
+		t.Fatalf("expected idempotent second call, changed=%v xml=%s", changedAgain, second)
+	}
+}

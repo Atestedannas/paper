@@ -63,6 +63,8 @@ func (r LibreOfficeRenderer) exportFilterOptionsMap() map[string]pdfExportOption
 		"ReduceImageResolution":  {Type: "boolean", Value: "false"},
 		"EmbedStandardFonts":     {Type: "boolean", Value: "true"},
 		"ExportBookmarks":        {Type: "boolean", Value: "true"},
+		"ExportNotes":            {Type: "boolean", Value: "false"},
+		"ExportNotesInMargin":    {Type: "boolean", Value: "false"},
 		"SelectPdfVersion":       {Type: "long", Value: "17"},
 	}
 	if r.BookmarkDestinations {
@@ -87,6 +89,8 @@ func (r LibreOfficeRenderer) unoconvertFilterOptionArgs() []string {
 		"ReduceImageResolution",
 		"EmbedStandardFonts",
 		"ExportBookmarks",
+		"ExportNotes",
+		"ExportNotesInMargin",
 		"SelectPdfVersion",
 	}
 	if r.BookmarkDestinations {

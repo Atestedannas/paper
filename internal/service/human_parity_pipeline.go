@@ -113,6 +113,9 @@ func ExecuteHumanParityFormatPipeline(
 	if _, err := templateapply.ApplyTemplateNumberingAndCaptionAlignment(ctx, outputPath, profile, assignments); err != nil {
 		return nil, fmt.Errorf("align numbering and captions: %w", err)
 	}
+	if _, err := templateapply.ApplyAcademicTextMicroNormalization(ctx, outputPath, profile, assignments); err != nil {
+		return nil, fmt.Errorf("apply academic text micro normalization: %w", err)
+	}
 
 	// 6. Run 级原位角色样式规划应用与三线表格式化
 	ast, err = paperast.Extract(outputPath)
@@ -123,8 +126,17 @@ func ExecuteHumanParityFormatPipeline(
 	if _, err := templateapply.ApplyRoleFormatPlan(ctx, outputPath, profile, assignments); err != nil {
 		return nil, fmt.Errorf("apply role format plan: %w", err)
 	}
+	if _, err := templateapply.ApplyInlineCircledNoteSuperscripts(ctx, outputPath, assignments); err != nil {
+		return nil, fmt.Errorf("apply circled note superscripts: %w", err)
+	}
+	if _, err := templateapply.ApplyInlineBracketCitationSuperscripts(ctx, outputPath, profile, assignments); err != nil {
+		return nil, fmt.Errorf("apply bracket citation superscripts: %w", err)
+	}
 	if _, err := templateapply.ApplyTableFormatting(ctx, outputPath, profile); err != nil {
 		return nil, fmt.Errorf("apply table formatting: %w", err)
+	}
+	if _, err := templateapply.NormalizeStandaloneFigureParagraphs(ctx, outputPath, assignments, profile); err != nil {
+		return nil, fmt.Errorf("normalize standalone figure paragraphs: %w", err)
 	}
 
 	// 7. 生成原生 Word TOC 自动目录域（含参考文献/致谢）
@@ -160,12 +172,28 @@ func ExecuteHumanParityFormatPipeline(
 		}
 	}
 
+	if _, err := templateapply.NormalizeDisplayFormulaTabStops(ctx, outputPath, profile, assignments); err != nil {
+		return nil, fmt.Errorf("normalize display formula tab stops: %w", err)
+	}
+	if _, err := templateapply.NormalizeDocumentPhysicalLayer(ctx, outputPath, profile, assignments); err != nil {
+		return nil, fmt.Errorf("normalize document physical layer: %w", err)
+	}
+	if _, err := templateapply.FormatFootnotesInDOCX(ctx, outputPath, profile); err != nil {
+		return nil, fmt.Errorf("format footnotes: %w", err)
+	}
+
 	if _, err := transplant.NormalizeFinalDOCX(outputPath); err != nil {
 		return nil, fmt.Errorf("normalize final DOCX: %w", err)
 	}
 	// NormalizeFinalDOCX 会清洗部分表格标记，重刷一次表格规则以保留 <w:tblHeader/>、<w:cantSplit/> 与准确三线表线宽
 	if _, err := templateapply.ApplyTableFormatting(ctx, outputPath, profile); err != nil {
 		return nil, fmt.Errorf("re-apply table formatting: %w", err)
+	}
+	if _, err := templateapply.NormalizeCoverTitleFormat(ctx, outputPath); err != nil {
+		return nil, fmt.Errorf("normalize cover title format: %w", err)
+	}
+	if _, err := templateapply.NormalizeCoverInfoTableAndDateFormat(ctx, outputPath, profile); err != nil {
+		return nil, fmt.Errorf("normalize cover info table and date format: %w", err)
 	}
 	if _, err := ooxmlpkg.RepairPropertyOrder(outputPath); err != nil {
 		return nil, fmt.Errorf("repair property order: %w", err)

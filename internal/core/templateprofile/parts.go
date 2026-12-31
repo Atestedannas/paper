@@ -20,6 +20,7 @@ type templateParts struct {
 	Theme                 templatePart
 	Headers               []templatePart
 	Footers               []templatePart
+	Footnotes             templatePart
 }
 
 func extractTemplateParts(pkg *ooxmlpkg.DocxPackage) (templateParts, error) {
@@ -35,6 +36,7 @@ func extractTemplateParts(pkg *ooxmlpkg.DocxPackage) (templateParts, error) {
 		Theme:                 extractThemePart(pkg),
 		Headers:               extractHeaderParts(pkg),
 		Footers:               extractFooterParts(pkg),
+		Footnotes:             readOptionalPart(pkg, "word/footnotes.xml"),
 	}, nil
 }
 

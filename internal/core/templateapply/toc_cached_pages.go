@@ -423,7 +423,7 @@ func readTOCPageBindings(raw string) (map[string][]*tocPageLink, map[string]int,
 							textLink.pageTextCount++
 							textLink.page, textLink.pageStart, textLink.pageEnd = text, textStart, offset
 						}
-						if textIsLiteral {
+						if textIsLiteral && strings.TrimSpace(text) != "" {
 							textLink.literalPageTextCount++
 							textLink.page, textLink.pageStart, textLink.pageEnd = text, textStart, offset
 						}

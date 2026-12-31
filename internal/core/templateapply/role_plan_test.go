@@ -676,3 +676,54 @@ func TestInlineLabelAbstractTitleFallbackSymmetry(t *testing.T) {
 		t.Fatalf("ValidateRoleFormatPlan() = %v, %v, want clean", issues, err)
 	}
 }
+
+func TestCompareRoleStyleSkipsOrphanLineRuleWithoutLineValue(t *testing.T) {
+	item := FormatPlanItem{NodeID: "p:H2TEST", Role: "heading_2"}
+	expectedOrphan := templateprofile.StyleRule{Line: "", LineRule: "auto"}
+	actual := templateprofile.StyleRule{Line: "400", LineRule: "exact"}
+	if issues := compareRoleStyle(item, expectedOrphan, actual); len(issues) != 0 {
+		t.Fatalf("orphan LineRule without Line value should produce 0 issues, got %+v", issues)
+	}
+
+	expectedPaired := templateprofile.StyleRule{Line: "360", LineRule: "auto"}
+	issues := compareRoleStyle(item, expectedPaired, actual)
+	if len(issues) != 2 {
+		t.Fatalf("paired Line+LineRule mismatch should report 2 issues, got %+v", issues)
+	}
+}
+
+func TestValidateRoleFormatPlanExemptsFigureKeepNextCarrierBodyFromSampledKeepNextFalse(t *testing.T) {
+	bodyXML := `<w:p w14:paraId="B1"><w:pPr><w:keepNext/><w:jc w:val="left"/></w:pPr><w:r><w:t>① 实现界面</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="B2"><w:pPr><w:keepNext/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p>` +
+		`<w:p w14:paraId="B3"><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>图4.1 登录界面</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="B4"><w:pPr><w:keepNext/><w:jc w:val="left"/></w:pPr><w:r><w:t>这是一段普通的长正文段落，不应该携带 keepNext 标记，否则会导致分页异常。</w:t></w:r></w:p>`
+	assigns := []roleclassify.Assignment{
+		{NodeID: "P:B1", Index: 0, Role: "body", Trusted: true, Confidence: 1},
+		{NodeID: "P:B2", Index: 1, Role: "body", Trusted: true, Confidence: 1},
+		{NodeID: "P:B4", Index: 3, Role: "body", Trusted: true, Confidence: 1},
+	}
+	prof := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"body": {KeepNextSet: true, KeepNext: false},
+		},
+	}
+	path := writeCQRWSTDocx(t, bodyXML)
+	issues, err := ValidateRoleFormatPlan(context.Background(), path, prof, assigns)
+	if err != nil {
+		t.Fatalf("ValidateRoleFormatPlan error = %v", err)
+	}
+	for _, iss := range issues {
+		if iss.NodeID == "P:B1" || iss.NodeID == "P:B2" {
+			t.Errorf("expected carrier node %s exempted, got issue %+v", iss.NodeID, iss)
+		}
+	}
+	foundB4 := false
+	for _, iss := range issues {
+		if iss.NodeID == "P:B4" && iss.Property == "keepNext" {
+			foundB4 = true
+		}
+	}
+	if !foundB4 {
+		t.Errorf("expected ordinary body P:B4 to still report keepNext violation, got %+v", issues)
+	}
+}

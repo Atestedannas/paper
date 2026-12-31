@@ -175,19 +175,125 @@ func ValidateVisibleContentPreservedWithAuthorizedRewrites(before, after paperas
 			allowedInserts[a]++
 			continue
 		}
-		if b != "" && a != "" && b != a && isAcademicCorePreserved(b, a) {
+		if b != "" && a != "" && b != a && (isAcademicCorePreserved(b, a) || isAuthorizedCoverBannerDisambiguate(r.Reason, b, a)) {
 			rewritePairs[b+"\x00"+a]++
 		}
 	}
 	return validateVisibleContentPreserved(before, after, allowedInserts, rewritePairs)
 }
 
+var authorizedCoverBannerVariants = []string{
+	"本科毕业论文/设计",
+	"本科毕业论文 / 设计",
+	"本科毕业论文（设计）",
+	"本科毕业论文(设计)",
+}
+
+func isAuthorizedCoverBannerDisambiguate(reason, before, after string) bool {
+	if reason != "cover_banner_disambiguate" {
+		return false
+	}
+	for _, v := range authorizedCoverBannerVariants {
+		if strings.Contains(before, v) && strings.ReplaceAll(before, v, "本科毕业论文") == after {
+			return true
+		}
+	}
+	return false
+}
+
 var (
 	authHeadingPrefixStrip  = regexp.MustCompile(`^(?:第\s*[0-9一二三四五六七八九十百]+\s*章|[0-9]+(?:\.[0-9]+)*|[一二三四五六七八九十]+[、.．\s])\s*`)
 	authCaptionRefNorm      = regexp.MustCompile(`([图表])\s*(\d+)\s*[-.．—–]\s*(\d+)`)
 	authZeroWidthReplacer   = strings.NewReplacer("\u200B", "", "\u200C", "", "\u200D", "", "\uFEFF", "")
-	authPunctNormReplacer   = strings.NewReplacer("。", ".", "，", ",", "：", ":", "；", ";", "、", ";", "（", "(", "）", ")", "【", "[", "】", "]", "［", "[", "］", "]")
+	authPunctNormReplacer   = strings.NewReplacer("。", ".", "．", ".", "，", ",", "：", ":", "；", ";", "、", ";", "（", "(", "）", ")", "【", "[", "】", "]", "［", "[", "］", "]")
+	authDupPunctCollapsePat = regexp.MustCompile(`([,;]){2,}`)
+	authKeywordCNPrefixPat  = regexp.MustCompile(`^(?:关\s*键\s*词|关\s*键\s*字)\s*[:：]?[\s\x{3000}]*`)
+	authKeywordENPrefixPat  = regexp.MustCompile(`(?i)^key\s*words?\s*[:：]?[\s\x{3000}]*`)
+	authKeywordMultiSepPat  = regexp.MustCompile(`(?:[;；,，、\t\x{3000}]+|[ ]{2,})`)
 )
+
+func isKeywordPhraseJoinASCII(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '.' || r == '+' || r == '#'
+}
+
+func splitAuthorizedKeywordTerms(body string, isCN bool) []string {
+	cleaned := strings.TrimSpace(strings.TrimRight(strings.TrimSpace(body), ";；,，、.。"))
+	if cleaned == "" {
+		return nil
+	}
+	parts := authKeywordMultiSepPat.Split(cleaned, -1)
+	var terms []string
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if !isCN || !strings.ContainsRune(part, ' ') {
+			terms = append(terms, part)
+			continue
+		}
+		// 中文关键词在两侧均非 ASCII 字母/数字/连字符时允许单空格拆分，保护英文短语内部单空格
+		runes := []rune(part)
+		var cur strings.Builder
+		for i, r := range runes {
+			if r == ' ' {
+				prevASCII := i > 0 && isKeywordPhraseJoinASCII(runes[i-1])
+				nextASCII := i+1 < len(runes) && isKeywordPhraseJoinASCII(runes[i+1])
+				if !prevASCII && !nextASCII {
+					if t := strings.TrimSpace(cur.String()); t != "" {
+						terms = append(terms, t)
+					}
+					cur.Reset()
+					continue
+				}
+			}
+			cur.WriteRune(r)
+		}
+		if t := strings.TrimSpace(cur.String()); t != "" {
+			terms = append(terms, t)
+		}
+	}
+	return terms
+}
+
+// isKeywordCorePreserved 仅放行同语言族关键词行的分隔符规范化与去尾标点，严防删词或改词。
+func isKeywordCorePreserved(before, after string) bool {
+	isCN := false
+	var bodyB, bodyA string
+	if locB := authKeywordCNPrefixPat.FindStringIndex(before); locB != nil && locB[0] == 0 {
+		locA := authKeywordCNPrefixPat.FindStringIndex(after)
+		if locA == nil || locA[0] != 0 {
+			return false
+		}
+		isCN = true
+		bodyB = before[locB[1]:]
+		bodyA = after[locA[1]:]
+	} else if locB := authKeywordENPrefixPat.FindStringIndex(before); locB != nil && locB[0] == 0 {
+		locA := authKeywordENPrefixPat.FindStringIndex(after)
+		if locA == nil || locA[0] != 0 {
+			return false
+		}
+		bodyB = before[locB[1]:]
+		bodyA = after[locA[1]:]
+	} else {
+		return false
+	}
+	termsB := splitAuthorizedKeywordTerms(bodyB, isCN)
+	termsA := splitAuthorizedKeywordTerms(bodyA, isCN)
+	if len(termsB) == 0 || len(termsB) != len(termsA) {
+		return false
+	}
+	for i := range termsB {
+		if isCN {
+			if termsB[i] != termsA[i] {
+				return false
+			}
+		} else if !strings.EqualFold(termsB[i], termsA[i]) {
+			return false
+		}
+	}
+	return true
+}
 
 func isAcademicCorePreserved(before, after string) bool {
 	// 1. 双字居中大标题空格变化或零宽字符/不间断空格清洗（如“摘要” <-> “摘  要” / 剔除 \u200B）
@@ -196,9 +302,14 @@ func isAcademicCorePreserved(before, after string) bool {
 	if strings.Join(strings.Fields(cleanB), "") == strings.Join(strings.Fields(cleanA), "") {
 		return true
 	}
-	// 1b. 全半角标点与括号形式规范化（如 GB/T 7714 参考文献 （第四册） <-> (第四册)）
-	if strings.Join(strings.Fields(authPunctNormReplacer.Replace(cleanB)), "") ==
-		strings.Join(strings.Fields(authPunctNormReplacer.Replace(cleanA)), "") {
+	// 1b. 全半角标点、括号形式与重复分号/逗号规范化（如 GB/T 7714 参考文献 （第四册） <-> (第四册)、;; <-> ;）
+	normPB := authDupPunctCollapsePat.ReplaceAllString(authPunctNormReplacer.Replace(cleanB), "$1")
+	normPA := authDupPunctCollapsePat.ReplaceAllString(authPunctNormReplacer.Replace(cleanA), "$1")
+	if strings.Join(strings.Fields(normPB), "") == strings.Join(strings.Fields(normPA), "") {
+		return true
+	}
+	// 1c. 关键词分隔符规范化与去尾分号（词项数量与内容须严格一致）
+	if isKeywordCorePreserved(cleanB, cleanA) {
 		return true
 	}
 	// 2. 图表编号与正文图表引用分隔符规范化（如“图3-1” <-> “图3.1”、“如表 2-1 所列” <-> “如表2.1所列”）

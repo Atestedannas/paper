@@ -230,3 +230,47 @@ func TestInlineSuperscriptSkipsRunsWithNonTextChildren(t *testing.T) {
 		t.Fatalf("expected circled notes inside sym/noBreakHyphen runs skipped, got %d", chNote)
 	}
 }
+
+func TestApplyInlineBracketCitationSuperscriptsInsideInternalHyperlinkAndNestedField(t *testing.T) {
+	doc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p w14:paraId="H0"><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:t>未闭合域</w:t></w:r></w:p>
+    <w:p w14:paraId="H1"><w:r><w:t>Between Gotland and Mainland </w:t></w:r><w:hyperlink w:anchor="_bookmark38" w:history="1"><w:r><w:t>[6].</w:t></w:r></w:hyperlink></w:p>
+    <w:p w14:paraId="H2"><w:r><w:t>外部链接 </w:t></w:r><w:hyperlink r:id="rId5"><w:r><w:t>https://example.com/[1]</w:t></w:r></w:hyperlink></w:p>
+    <w:p w14:paraId="H3"><w:r><w:t>文献</w:t></w:r><w:hyperlink w:anchor="_bm1"><w:r><w:t>[2]</w:t></w:r></w:hyperlink><w:r><w:t>指出</w:t></w:r></w:p>
+    <w:p w14:paraId="H4"><w:r><w:t>输人变量取值为  [7,8]</w:t></w:r></w:p>
+    <w:p w14:paraId="H5"><w:r><w:t>跨段未闭合域后正文引用[9]。</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+	assigns := []roleclassify.Assignment{
+		{NodeID: "p:H0", Role: "body", Trusted: true, Index: 0},
+		{NodeID: "p:H1", Role: "body", Trusted: true, Index: 1},
+		{NodeID: "p:H2", Role: "body", Trusted: true, Index: 2},
+		{NodeID: "p:H3", Role: "body", Trusted: true, Index: 3},
+		{NodeID: "p:H4", Role: "body", Trusted: true, Index: 4},
+		{NodeID: "p:H5", Role: "body", Trusted: true, Index: 5},
+	}
+	prof := &templateprofile.Profile{RulePack: templateprofile.RulePack{CitationStyle: "superscript_bracket"}}
+
+	got, ch := ApplyInlineBracketCitationSuperscriptsInDocumentXML(doc, prof, assigns)
+	if ch != 2 {
+		t.Fatalf("expected exactly H1 and H5 changed, got %d:\n%s", ch, got)
+	}
+	if !strings.Contains(got, `<w:hyperlink w:anchor="_bookmark38" w:history="1">`) ||
+		!strings.Contains(got, `<w:vertAlign w:val="superscript"/></w:rPr><w:t>[6]</w:t></w:r><w:r><w:t>.</w:t></w:r></w:hyperlink>`) {
+		t.Fatalf("internal hyperlink [6]. not split cleanly with superscript [6]:\n%s", got)
+	}
+	if !strings.Contains(got, `<w:hyperlink r:id="rId5"><w:r><w:t>https://example.com/[1]</w:t></w:r></w:hyperlink>`) {
+		t.Fatalf("external hyperlink must stay untouched:\n%s", got)
+	}
+	if !strings.Contains(got, `<w:hyperlink w:anchor="_bm1"><w:r><w:t>[2]</w:t></w:r></w:hyperlink>`) {
+		t.Fatalf("guarded 文献[2] inside internal hyperlink must stay non-superscript:\n%s", got)
+	}
+	if !strings.Contains(got, `<w:t>输人变量取值为  [7,8]</w:t>`) {
+		t.Fatalf("math range 取值为 [7,8] must stay non-superscript:\n%s", got)
+	}
+	if !strings.Contains(got, `<w:vertAlign w:val="superscript"/></w:rPr><w:t>[9]</w:t>`) {
+		t.Fatalf("unclosed field in H0 must not block H5 citation [9]:\n%s", got)
+	}
+}

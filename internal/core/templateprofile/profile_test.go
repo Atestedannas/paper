@@ -967,3 +967,57 @@ func TestMergeRulePackCoversAllFields(t *testing.T) {
 		t.Fatalf("expected BlindReview explicitly disabled via BlindReviewSet, got %+v", closed)
 	}
 }
+
+func TestExtractOOXML2012StartEndIndentAndHeaderBottomBorder(t *testing.T) {
+	pXML := `<w:p><w:pPr><w:ind w:hangingChars="204" w:startChars="174" w:endChars="0" w:end="0"/></w:pPr><w:r><w:t>[1] 示例文献</w:t></w:r></w:p>`
+	style := extractStyle("references", pXML)
+	if style.LeftChars != "174" || style.RightChars != "0" || style.RightTwips != "0" || style.HangingChars != "204" {
+		t.Fatalf("OOXML 2012 start/end indent extraction mismatch: %+v", style)
+	}
+
+	singleHdr := `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6"/></w:pBdr></w:pPr><w:r><w:t>某大学本科论文</w:t></w:r></w:p></w:hdr>`
+	if got := extractHeaderFooterRule(singleHdr); !got.HasUnderline || got.HasDoubleLine {
+		t.Fatalf("single bottom border header mismatch: %+v", got)
+	}
+
+	doubleHdr := `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:pBdr><w:bottom w:val="thickThinSmallGap" w:sz="6"/></w:pBdr></w:pPr><w:r><w:t>某大学本科论文</w:t></w:r></w:p></w:hdr>`
+	if got := extractHeaderFooterRule(doubleHdr); !got.HasDoubleLine {
+		t.Fatalf("thickThinSmallGap bottom border header mismatch: %+v", got)
+	}
+}
+
+func TestExtractHeaderFooterVariantsDoesNotOverwriteWithTrailingEmptySection(t *testing.T) {
+	parts := templateParts{
+		DocumentRelationships: templatePart{
+			Name: "word/_rels/document.xml.rels",
+			XML: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+				`<Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header9.xml"/>` +
+				`<Relationship Id="rIdH2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header10.xml"/>` +
+				`<Relationship Id="rIdH3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header14.xml"/>` +
+				`<Relationship Id="rIdH4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header15.xml"/>` +
+				`</Relationships>`,
+		},
+		Headers: []templatePart{
+			{Name: "word/header9.xml", XML: `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>浙江大学本科生毕业论文（设计）</w:t></w:r></w:p></w:hdr>`},
+			{Name: "word/header10.xml", XML: `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>毕业论文（设计）题目</w:t></w:r></w:p></w:hdr>`},
+			{Name: "word/header14.xml", XML: `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:hdr>`},
+			{Name: "word/header15.xml", XML: `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:hdr>`},
+		},
+	}
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>` +
+		`<w:p><w:pPr><w:sectPr><w:headerReference w:type="even" r:id="rIdH1"/><w:headerReference w:type="default" r:id="rIdH2"/></w:sectPr></w:pPr></w:p>` +
+		`<w:sectPr><w:headerReference w:type="even" r:id="rIdH3"/><w:headerReference w:type="default" r:id="rIdH4"/></w:sectPr>` +
+		`</w:body></w:document>`
+
+	prof := &Profile{}
+	extractHeaderFooterVariantsFromParts(prof, parts, docXML, themeFontResolver{})
+	if prof.Header.Text != "毕业论文（设计）题目" {
+		t.Fatalf("expected Header.Text preserved, got %q", prof.Header.Text)
+	}
+	if prof.HeaderEven.Text != "浙江大学本科生毕业论文（设计）" {
+		t.Fatalf("expected HeaderEven.Text preserved, got %q", prof.HeaderEven.Text)
+	}
+	if prof.RulePack.HeaderPolicy != "odd_even" || prof.RulePack.OddHeaderText != "毕业论文（设计）题目" || prof.RulePack.EvenHeaderText != "浙江大学本科生毕业论文（设计）" {
+		t.Fatalf("unexpected odd_even RulePack: %+v", prof.RulePack)
+	}
+}

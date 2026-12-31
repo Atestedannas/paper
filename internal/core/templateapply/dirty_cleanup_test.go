@@ -146,3 +146,103 @@ func TestCleanDirtyFormattingInvisibleCharsAndTrailingBreaksAndLedger(t *testing
 		t.Fatalf("ValidateVisibleContentPreservedWithAuthorizedRewrites() = %+v, want clean", issues)
 	}
 }
+
+func TestCleanDirtyFormattingStripsRunSpacingAndNeutralizesReferenceHyperlinks(t *testing.T) {
+	profile := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{"body": {FirstLineChars: "200"}},
+	}
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>` +
+		// 正文：run 级异常字距 -5 / -10 清除，保留 pPr 段落行距与 spacing=0
+		`<w:p w14:paraId="S1"><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr>` +
+		`<w:r><w:rPr><w:spacing w:val="-5"/><w:strike/><w:position w:val="4"/><w:color w:val="010205"/></w:rPr><w:t>紧密文字</w:t></w:r>` +
+		`<w:r><w:rPr><w:spacing w:val="0"/><w:vertAlign w:val="superscript"/><w:position w:val="2"/></w:rPr><w:t>2</w:t></w:r></w:p>` +
+		// 参考文献：外部超链接剥离 rStyle，写纯黑无下划线，清字距挤压，且保留 hyperlink r:id 跳转结构
+		`<w:p w14:paraId="R1"><w:r><w:rPr><w:color w:val="0563C1"/><w:spacing w:val="-10"/></w:rPr><w:t>[1] 参考来源. </w:t></w:r>` +
+		`<w:hyperlink r:id="rIdExt1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:spacing w:val="-4"/><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr><w:t>https://example.edu/paper</w:t></w:r></w:hyperlink></w:p>` +
+		`</w:body></w:document>`
+
+	assignments := []roleclassify.Assignment{
+		{NodeID: "p:S1", Role: "body", Index: 0, Trusted: true},
+		{NodeID: "p:R1", Role: "references", Index: 1, Trusted: true},
+	}
+
+	got, changed := CleanDirtyFormattingInDocumentXML(docXML, profile, assignments)
+	if changed != 2 {
+		t.Fatalf("changed = %d, want 2; got=%s", changed, got)
+	}
+	for _, removed := range []string{`w:val="-5"`, `w:val="-10"`, `w:val="-4"`, `<w:strike/>`, `w:position w:val="4"`, `w:rStyle w:val="Hyperlink"`, `w:val="0563C1"`, `w:val="010205"`, `w:u w:val="single"`} {
+		if strings.Contains(got, removed) {
+			t.Errorf("expected dirty artifact %q removed: %s", removed, got)
+		}
+	}
+	for _, kept := range []string{`<w:spacing w:line="360" w:lineRule="auto"/>`, `<w:spacing w:val="0"/>`, `<w:vertAlign w:val="superscript"/>`, `<w:position w:val="2"/>`, `<w:hyperlink r:id="rIdExt1">`, `<w:color w:val="000000"/>`, `<w:u w:val="none"/>`} {
+		if !strings.Contains(got, kept) {
+			t.Errorf("expected preserved/normalized markup %q missing: %s", kept, got)
+		}
+	}
+	if _, again := CleanDirtyFormattingInDocumentXML(got, profile, assignments); again != 0 {
+		t.Fatalf("expected idempotent 0 changes on second pass, got %d", again)
+	}
+}
+
+func TestHideVisibleCommentReferenceRunsPreservesNodeAndText(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>` +
+		`<w:p w14:paraId="REF1"><w:r><w:rPr><w:rFonts w:eastAsia="黑体"/><w:b/><w:sz w:val="32"/></w:rPr><w:t>参考文献</w:t></w:r>` +
+		`<w:r><w:rPr><w:rFonts w:eastAsia="黑体"/><w:b/><w:vanish w:val="false"/><w:sz w:val="32"/></w:rPr><w:commentReference w:id="4"/></w:r></w:p>` +
+		`</w:body></w:document>`
+	assigns := []roleclassify.Assignment{{NodeID: "p:REF1", Role: "references_title", Index: 0, Trusted: true}}
+	got, changed := CleanDirtyFormattingInDocumentXML(docXML, &templateprofile.Profile{}, assigns)
+	if changed != 1 {
+		t.Fatalf("changed = %d, want 1; got=%s", changed, got)
+	}
+	if !strings.Contains(got, `<w:commentReference w:id="4"/>`) {
+		t.Fatalf("commentReference node must be preserved: %s", got)
+	}
+	if strings.Contains(got, `w:vanish w:val="false"`) {
+		t.Fatalf("visible vanish=false must be replaced: %s", got)
+	}
+	if !strings.Contains(got, `<w:vanish/>`) {
+		t.Fatalf("expected <w:vanish/> added to commentReference run: %s", got)
+	}
+	if strings.Contains(got, `<w:vanish/></w:rPr><w:t>参考文献</w:t>`) {
+		t.Fatalf("visible heading text run must not be hidden: %s", got)
+	}
+	if _, again := CleanDirtyFormattingInDocumentXML(got, &templateprofile.Profile{}, assigns); again != 0 {
+		t.Fatalf("expected idempotent 0 changes on second pass, got %d", again)
+	}
+}
+
+func TestCleanDirtyFormattingStripsSingleLeadingSpaceRunInBodyParagraph(t *testing.T) {
+	profile := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"body": {FirstLineChars: "200"},
+		},
+	}
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>` +
+		`<w:p w14:paraId="S1"><w:r><w:t xml:space="preserve"> </w:t></w:r><w:r><w:t>核心代码</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="S2"><w:r><w:t xml:space="preserve"> 实现原理</w:t></w:r></w:p>` +
+		`<w:p w14:paraId="S3"><w:r><w:t xml:space="preserve"> </w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+	assigns := []roleclassify.Assignment{
+		{NodeID: "P:S1", Index: 0, Role: "body", Trusted: true},
+		{NodeID: "P:S2", Index: 1, Role: "body", Trusted: true},
+		{NodeID: "P:S3", Index: 2, Role: "body", Trusted: true},
+	}
+
+	got, changed := CleanDirtyFormattingInDocumentXML(docXML, profile, assigns)
+	if changed != 2 {
+		t.Fatalf("changed = %d, want 2 (S1 + S2); got=%s", changed, got)
+	}
+	if strings.Contains(got, `<w:t xml:space="preserve"> </w:t></w:r><w:r><w:t>核心代码</w:t></w:r>`) {
+		t.Errorf("expected single leading space run stripped before 核心代码: %s", got)
+	}
+	if !strings.Contains(got, `<w:t>核心代码</w:t>`) || !strings.Contains(got, `<w:t>实现原理</w:t>`) {
+		t.Errorf("expected visible text preserved: %s", got)
+	}
+	if !strings.Contains(got, `<w:p w14:paraId="S3"><w:r><w:t xml:space="preserve"> </w:t></w:r></w:p>`) {
+		t.Errorf("expected pure blank paragraph S3 untouched: %s", got)
+	}
+	if _, again := CleanDirtyFormattingInDocumentXML(got, profile, assigns); again != 0 {
+		t.Fatalf("expected idempotent 0 changes, got %d", again)
+	}
+}

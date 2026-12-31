@@ -76,12 +76,13 @@ type outerParagraphSpan struct {
 var (
 	calloutPtSizePattern    = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(?:磅|pt)\b`)
 	calloutFixedLinePattern = regexp.MustCompile(`固定值\s*(\d+(?:\.\d+)?)\s*磅`)
-	calloutMultiLinePattern = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*倍行距`)
+	calloutMultiLinePattern = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*倍行间?距`)
 	calloutIndentPattern    = regexp.MustCompile(`首行缩进\s*([一二三四两1-9])\s*个?(?:字符|字|格)`)
 	calloutHangingPattern   = regexp.MustCompile(`悬挂缩进\s*([一二三四两1-9])\s*个?(?:字符|字|格)`)
 	calloutStepIndentPat    = regexp.MustCompile(`依次(?:向?右|左)?缩进\s*([一二三四两1-9])\s*个?(?:字符|字|格)`)
 	calloutLeftIndentPat    = regexp.MustCompile(`(?:向?右缩进|左缩进)\s*([一二三四两1-9])\s*个?(?:字符|字|格)`)
 	numberedRefEntryPattern = regexp.MustCompile(`^\[\d+\]\s*[^\[\]]+\[[JMDCNRSEBP](?:/[A-Z]+)?\]`)
+	coverDateHostPattern    = regexp.MustCompile(`^\s*(?:(?:19|20)[0-9Xx]{2}|[Xx]{4})\s*年(?:\s*[0-9Xx]{0,2}\s*月)?(?:\s*[0-9Xx]{0,2}\s*日)?\s*$`)
 )
 
 var chineseSizeToHalfPt = []struct {
@@ -509,8 +510,19 @@ var (
 	exemplarArtsH4Pattern            = regexp.MustCompile(`^[（(]\d+[）)]\s*\S`)
 )
 
+// stripTOCLeaderSuffix 去除目录点线/省略号及后续页码，统一支持……、...、．．．、…。
+func stripTOCLeaderSuffix(trimmed string) string {
+	clean := trimmed
+	for _, sep := range []string{"……", "...", "．．．", "…"} {
+		if idx := strings.Index(clean, sep); idx >= 0 {
+			clean = clean[:idx]
+		}
+	}
+	return strings.TrimSpace(clean)
+}
+
 func inferExemplarHeadingLevel(trimmed string) int {
-	clean := strings.TrimSpace(strings.Split(trimmed, "……")[0])
+	clean := stripTOCLeaderSuffix(trimmed)
 	switch {
 	case exemplarSciH4Pattern.MatchString(clean):
 		return 4
@@ -603,6 +615,9 @@ func inferExemplarHostRole(hostText string, inTable, inTOC, inRefs, inThanks, in
 
 	if lvl := inferExemplarHeadingLevel(trimmed); lvl >= 1 && lvl <= 4 && len([]rune(trimmed)) <= 48 && !strings.HasSuffix(trimmed, "。") {
 		return fmt.Sprintf("heading_%d", lvl)
+	}
+	if !inTable && coverDateHostPattern.MatchString(trimmed) {
+		return "cover_date"
 	}
 	if len([]rune(compact)) <= 32 && !strings.HasSuffix(compact, "。") && isFrontCoverFieldText(compact, trimmed) {
 		return "cover_field"
@@ -836,6 +851,15 @@ func ExtractCalloutAndCommentRoleBindings(documentXML, commentsXML string, scope
 					role = "figure_caption"
 				}
 			}
+			if overrideRole, blockBody := calloutMentionsNonBodySubject(c); blockBody {
+				if role == "" || role == "body" || (overrideRole == "cover_date" && role == "cover_field") {
+					if overrideRole != "" {
+						role = overrideRole
+					} else {
+						continue
+					}
+				}
+			}
 			if role == "" {
 				continue
 			}
@@ -861,7 +885,52 @@ func hasAnyParsedCalloutRule(r CalloutParsedRule) bool {
 		r.FigureCaptionPosition != "" || r.TableCaptionPosition != ""
 }
 
-var annotationClauseMarkerPattern = regexp.MustCompile(`(?:[“"]?(?:正标题|副标题|摘要内容|“?摘要[：:]?”?|关键词内容|“?关键词[：:]?”?|英文摘要内容|“?Abstract[：:]?”?|“?Key\s*words[：:]?”?|“?目录”二字|目录内容|一级标题|二级标题|三级标题|四级标题|图题|表头及内容|表格内容|注释标题|参考文献标题|参考文献内容|文献顶格|致谢标题|致谢内容|附录标题|附录内容|页眉|页脚|选题题目|封面)[：:]?)`)
+var calloutDeletionHintPattern = regexp.MustCompile(`[（(]\s*(?:正文删除此框|正文删除|用时请删除此注|用时请删除|打印时删除此框|成稿时删除)\s*[）)]`)
+
+func stripCalloutDeletionHints(text string) string {
+	return strings.TrimSpace(calloutDeletionHintPattern.ReplaceAllString(text, ""))
+}
+
+func calloutMentionsNonBodySubject(text string) (overrideRole string, blockBody bool) {
+	compact := strings.Join(strings.Fields(stripCalloutDeletionHints(text)), "")
+	lower := strings.ToLower(compact)
+	switch {
+	case strings.Contains(compact, "表注") || strings.Contains(compact, "表格注"):
+		return "table_note", true
+	case strings.Contains(compact, "图注") || strings.Contains(compact, "图片注"):
+		return "figure_note", true
+	case strings.Contains(compact, "脚注"):
+		return "footnote", true
+	case strings.Contains(compact, `英文“摘要”`) || strings.Contains(compact, `英文"摘要"`) || strings.Contains(compact, "英文摘要") || strings.Contains(lower, "abstract”") || strings.Contains(lower, `abstract"`):
+		return "abstract_en_body", true
+	case strings.Contains(compact, "英文标题") || strings.Contains(compact, "英文题目") || strings.Contains(compact, "英文论文题目"):
+		return "title_en", true
+	case strings.Contains(compact, "中文标题") || strings.Contains(compact, "中文题目"):
+		return "title", true
+	case strings.Contains(compact, "一、二级标题") || strings.Contains(compact, "一二级标题") || strings.Contains(compact, "一级、二级标题") ||
+		strings.Contains(compact, "各级标题") || strings.Contains(compact, "章标题") || strings.Contains(compact, "节标题") || strings.Contains(compact, "标题均"):
+		return "heading_1", true
+	case strings.Contains(compact, "只填写年份和月份") || strings.Contains(compact, "填写年份和月份") ||
+		strings.Contains(compact, "答辩的月份") || strings.Contains(compact, "封面日期") || strings.Contains(compact, "落款日期") ||
+		(strings.Contains(compact, "年月") && (strings.Contains(compact, "初稿不写") || strings.Contains(compact, "答辩") || strings.Contains(compact, "封面"))):
+		return "cover_date", true
+	case strings.Contains(compact, "姓名用") || strings.Contains(compact, "作者姓名") || strings.Contains(compact, "指导教师") ||
+		strings.Contains(compact, "学号") || strings.Contains(compact, "学院名称") || strings.Contains(compact, "专业名称"):
+		return "cover_field", true
+	case strings.Contains(compact, "表题") || strings.Contains(compact, "表标题") || strings.Contains(compact, "表头"):
+		return "table_caption", true
+	case strings.Contains(compact, "图题") || strings.Contains(compact, "图标题") || strings.Contains(compact, "图号和图名"):
+		return "figure_caption", true
+	}
+	for _, kw := range []string{"表格", "参考文献", "封面", "页眉", "页脚", "页码", "页眉页脚", "关键词", "注释", "题注", "摘要页", "目录", "目次", "公式", "致谢", "谢辞", "附录"} {
+		if strings.Contains(compact, kw) {
+			return "", true
+		}
+	}
+	return "", false
+}
+
+var annotationClauseMarkerPattern = regexp.MustCompile(`(?:[“"]?(?:正标题|副标题|英文标题|英文题目|英文论文题目|中文标题|中文题目|摘要内容|“?摘要[：:]?”?|关键词内容|“?关键词[：:]?”?|英文摘要内容|英文[“"]?摘要[”"]?|“?Abstract[：:]?”?|“?Key\s*words[：:]?”?|“?目录”二字|目录内容|一、二级标题|一二级标题|一级、二级标题|各级标题|章标题|节标题|一级标题|二级标题|三级标题|四级标题|表标题|图标题|图题|图注|图片注|表注|表格注|脚注|表头及内容|表格内容|注释标题|参考文献标题|参考文献内容|文献顶格|致谢标题|致谢内容|附录标题|附录内容|页眉|页脚|选题题目|封面|姓名用|作者姓名|指导教师|学号|学院名称|专业名称)[：:]?)`)
 
 // SplitMultiSubjectCalloutClauses 将单个气泡中可能包含多个对象说明的文本（例如“正标题：… 副标题：…”、“致谢内容：… 附录标题：…”）
 // 拆分为按主语精准定位的规范条款列表，彻底解决“气泡挂载在邻近错误段落导致规则张冠李戴”的问题。
@@ -904,6 +973,15 @@ func SplitMultiSubjectCalloutClauses(rawText string) []TemplateAnnotationClause 
 	}
 	out := make([]TemplateAnnotationClause, 0, len(segments))
 	for _, seg := range segments {
+		compactSeg := strings.Join(strings.Fields(seg), "")
+		if strings.HasPrefix(compactSeg, "一、二级标题") || strings.HasPrefix(compactSeg, "一二级标题") || strings.HasPrefix(compactSeg, "一级、二级标题") {
+			parsed := ParseCalloutFormatRule(seg)
+			out = append(out,
+				TemplateAnnotationClause{TargetRole: "heading_1", ClauseText: seg, Parsed: parsed},
+				TemplateAnnotationClause{TargetRole: "heading_2", ClauseText: seg, Parsed: parsed},
+			)
+			continue
+		}
 		role := matchExplicitCalloutSubjectRole(seg)
 		if role == "" {
 			continue
@@ -963,6 +1041,15 @@ func matchExplicitCalloutSubjectRole(seg string) string {
 		return "title"
 	case strings.HasPrefix(compact, "副标题"):
 		return "subtitle"
+	case strings.HasPrefix(compact, "英文标题") || strings.HasPrefix(compact, "英文题目") || strings.HasPrefix(compact, "英文论文题目"):
+		return "title_en"
+	case strings.HasPrefix(compact, "中文标题") || strings.HasPrefix(compact, "中文题目"):
+		return "title"
+	case strings.HasPrefix(compact, "各级标题") || strings.HasPrefix(compact, "章标题") || strings.HasPrefix(compact, "节标题"):
+		return "heading_1"
+	case strings.HasPrefix(compact, "姓名用") || strings.HasPrefix(compact, "作者姓名") || strings.HasPrefix(compact, "指导教师") ||
+		strings.HasPrefix(compact, "学号") || strings.HasPrefix(compact, "学院名称") || strings.HasPrefix(compact, "专业名称"):
+		return "cover_field"
 	case strings.HasPrefix(compact, "摘要内容") || strings.HasPrefix(compact, "中文摘要正文"):
 		return "abstract_body"
 	case strings.HasPrefix(compact, "“摘要") || strings.HasPrefix(compact, "\"摘要") || strings.HasPrefix(compact, "摘要标题"):
@@ -991,10 +1078,18 @@ func matchExplicitCalloutSubjectRole(seg string) string {
 		return "heading_4"
 	case strings.HasPrefix(compact, "表头及内容") || strings.HasPrefix(compact, "表格内容"):
 		return "table_body"
-	case strings.HasPrefix(compact, "表题") || strings.HasPrefix(compact, "表头"):
+	case strings.HasPrefix(compact, "表题") || strings.HasPrefix(compact, "表标题") || strings.HasPrefix(compact, "表头"):
 		return "table_caption"
-	case strings.HasPrefix(compact, "图题") || strings.HasPrefix(compact, "图号和图名"):
+	case strings.HasPrefix(compact, "图题") || strings.HasPrefix(compact, "图标题") || strings.HasPrefix(compact, "图号和图名"):
 		return "figure_caption"
+	case strings.HasPrefix(compact, "表注") || strings.HasPrefix(compact, "表格注"):
+		return "table_note"
+	case strings.HasPrefix(compact, "图注") || strings.HasPrefix(compact, "图片注"):
+		return "figure_note"
+	case strings.HasPrefix(compact, "脚注"):
+		return "footnote"
+	case strings.HasPrefix(compact, `英文“摘要”`) || strings.HasPrefix(compact, `英文"摘要"`) || strings.HasPrefix(compact, "英文摘要"):
+		return "abstract_en_body"
 	case strings.HasPrefix(compact, "参考文献标题"):
 		return "references_title"
 	case strings.HasPrefix(compact, "文献顶格") || strings.HasPrefix(compact, "参考文献内容"):

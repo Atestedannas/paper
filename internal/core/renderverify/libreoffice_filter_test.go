@@ -31,6 +31,8 @@ func TestLibreOfficeEvidenceExportRequestsBookmarksAndTaggedFooter(t *testing.T)
 		"ReduceImageResolution":  {"boolean", "false"},
 		"EmbedStandardFonts":     {"boolean", "true"},
 		"ExportBookmarks":        {"boolean", "true"},
+		"ExportNotes":            {"boolean", "false"},
+		"ExportNotesInMargin":    {"boolean", "false"},
 		"SelectPdfVersion":       {"long", "17"},
 	} {
 		if got := baseProps[key]; got.Type != want.typ || got.Value != want.val {
@@ -71,6 +73,8 @@ func TestUnoconvertArgsAndFallbackToSoffice(t *testing.T) {
 		"ReduceImageResolution=false",
 		"EmbedStandardFonts=true",
 		"ExportBookmarks=true",
+		"ExportNotes=false",
+		"ExportNotesInMargin=false",
 		"SelectPdfVersion=17",
 		"ExportBookmarksToPDFDestination=true",
 		"UseTaggedPDF=true",

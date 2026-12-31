@@ -1,6 +1,7 @@
 package templateprofile
 
 import (
+	"context"
 	"encoding/xml"
 	"os"
 	"path/filepath"
@@ -267,5 +268,212 @@ func TestSplitMultiSubjectCalloutClausesIgnoresObjectMentions(t *testing.T) {
 	}
 	if clauses[1].Parsed.FontSizeHalfPt != "21" || !strings.Contains(clauses[1].ClauseText, "三级标题为止") {
 		t.Fatalf("toc_entry clause lost trailing rule text: %+v", clauses[1])
+	}
+}
+
+func TestExtractCalloutRoleBindingsDoesNotPolluteBodyWithTableNoteOrAbstractEN(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>这是一段足够长的正文内容用于测试浮动批注不会误把表注或英文摘要格式污染到正文。</w:t></w:r>` +
+		`<w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml"><v:textbox><w:txbxContent><w:p><w:r><w:t>引用数据要注明数据来源，表注应用宋体五号字，单倍行距</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>` +
+		`<w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml"><v:textbox><w:txbxContent><w:p><w:r><w:t>英文“摘要”用Times New Roman加粗四号字，正文用Times New Roman四号字，行距20磅</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>` +
+		`</w:p>` +
+		`</w:body></w:document>`
+
+	bindings := ExtractCalloutRoleBindings(docXML, nil, "")
+	var foundTableNote, foundAbstractEN bool
+	for _, b := range bindings {
+		if b.Role == "body" {
+			t.Fatalf("non-body callout polluted body: %+v", b)
+		}
+		if b.Role == "table_note" && b.Parsed.FontSizeHalfPt == "21" {
+			foundTableNote = true
+		}
+		if b.Role == "abstract_en_body" && b.Parsed.FontSizeHalfPt == "28" {
+			foundAbstractEN = true
+		}
+	}
+	if !foundTableNote || !foundAbstractEN {
+		t.Fatalf("expected routed table_note(21) and abstract_en_body(28), got: %+v", bindings)
+	}
+}
+
+func TestExtractCalloutRoleBindingsDoesNotPolluteBodyWithTitleNameOrHeadings(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>这是一段足够长的正文内容用于测试浮动批注不会误把姓名、英文标题或一二级标题格式污染到正文。</w:t></w:r>` +
+		`<w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml"><v:textbox><w:txbxContent><w:p><w:r><w:t>姓名用Times New Roman四号，居中，段后空1行</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>` +
+		`<w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml"><v:textbox><w:txbxContent><w:p><w:r><w:t>英文标题用Times New Roman加粗小二号，1.5倍行距，段前段后空一行</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>` +
+		`<w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml"><v:textbox><w:txbxContent><w:p><w:r><w:t>一、二级标题均用黑体小四号，前后段空0.5行，顶格书写</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>` +
+		`</w:p>` +
+		`</w:body></w:document>`
+
+	bindings := ExtractCalloutRoleBindings(docXML, nil, "")
+	var foundCover, foundTitleEN, foundH1, foundH2 bool
+	for _, b := range bindings {
+		if b.Role == "body" {
+			t.Fatalf("non-body callout polluted body: %+v", b)
+		}
+		switch b.Role {
+		case "cover_field":
+			foundCover = true
+		case "title_en":
+			foundTitleEN = true
+		case "heading_1":
+			foundH1 = true
+		case "heading_2":
+			foundH2 = true
+		}
+	}
+	if !foundCover || !foundTitleEN || !foundH1 || !foundH2 {
+		t.Fatalf("expected cover_field/title_en/heading_1/heading_2 routed, got: %+v", bindings)
+	}
+}
+
+func TestExtractCalloutRoleBindingsDoesNotPolluteBodyWithPageNumberCallout(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>这是一段足够长的正文内容用于测试页码气泡不会污染正文字号或字体。</w:t></w:r>` +
+		`<w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml"><v:textbox><w:txbxContent><w:p><w:r><w:t>页码从摘要页为第1页编写，用宋体小五号，阿拉伯数字标识，格式为外侧对齐</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>` +
+		`</w:p>` +
+		`</w:body></w:document>`
+
+	bindings := ExtractCalloutRoleBindings(docXML, nil, "")
+	for _, b := range bindings {
+		if b.Role == "body" {
+			t.Fatalf("page-number callout polluted body: %+v", b)
+		}
+	}
+}
+
+func TestCalloutMultipleLineIntervalAndTableTitleDeletionHint(t *testing.T) {
+	parsed := ParseCalloutFormatRule("正文，宋体、小四、1.5倍行间距，首行缩进两个字符")
+	if parsed.Line != "360" || parsed.LineRule != "auto" || parsed.FontEastAsia != "宋体" || parsed.FontSizeHalfPt != "24" || parsed.FirstLineChars != "200" {
+		t.Fatalf("ParseCalloutFormatRule(1.5倍行间距) = %+v, want 宋体/24/360(auto)/flc=200", parsed)
+	}
+
+	raw := `表标题序号按“章节-次序”编写，如第三章的第一个图序号为“图3-1”，序号和内容之间空两格；标题五号黑体加粗，居中，段前、段后各空0.5行。（正文删除此框）`
+	role, block := calloutMentionsNonBodySubject(raw)
+	if role != "table_caption" || !block {
+		t.Fatalf("calloutMentionsNonBodySubject(表标题+正文删除此框) = (%q, %v), want (table_caption, true)", role, block)
+	}
+
+	sicnuPath := filepath.Join("..", "..", "..", "output", "official-templates-20260929", "sicnu-self-study-2026.docx")
+	if _, err := os.Stat(sicnuPath); err == nil {
+		prof, err := Build(context.Background(), sicnuPath, Options{})
+		if err != nil {
+			t.Fatalf("Build(SICNU) error = %v", err)
+		}
+		for prop, ev := range prof.Styles["body"].PropertyEvidence {
+			if strings.HasPrefix(ev.Source, "callout_requirement:") && strings.Contains(ev.Source, "表标题") {
+				t.Errorf("SICNU body.%s still polluted by table_caption callout: %+v", prop, ev)
+			}
+		}
+	}
+}
+
+func TestExtractHeaderFooterRuleStripsInlineFormatAnnotation(t *testing.T) {
+	headerXML := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+		`<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` +
+		`<w:p><w:r><w:t>常州大学本科生毕业论文（设计）（居中 宋体 小四号）</w:t></w:r></w:p></w:hdr>`
+
+	rule := extractHeaderFooterRule(headerXML)
+	if rule.Text != "常州大学本科生毕业论文（设计）" {
+		t.Fatalf("expected stripped header text preserving （设计）, got %q", rule.Text)
+	}
+	if rule.FontEastAsia != "宋体" || rule.FontSizeHalfPt != "24" {
+		t.Fatalf("expected 宋体/24 parsed from inline annotation, got eastAsia=%q size=%q", rule.FontEastAsia, rule.FontSizeHalfPt)
+	}
+}
+
+func TestExtractLocalRulePackFullWidthGB7714AndExemplarSuperscriptCitation(t *testing.T) {
+	paras := []paragraph{
+		{Text: "参考文献著录规则（GB／T 7714—2015），将序号置于方括号中，并设置字体属性为上标。"},
+	}
+	rp := extractLocalRulePack(paras)
+	if rp.ReferenceStandard != "GB/T 7714" {
+		t.Fatalf("ReferenceStandard = %q, want GB/T 7714", rp.ReferenceStandard)
+	}
+	if rp.CitationStyle != "superscript_bracket" {
+		t.Fatalf("CitationStyle = %q, want superscript_bracket", rp.CitationStyle)
+	}
+
+	// 纯著者-出版年制不误触发
+	ayProfile := &Profile{}
+	ayXML := `<w:p><w:r><w:t>采用著者-出版年制。</w:t></w:r></w:p><w:p><w:r><w:t>示例</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>[1]</w:t></w:r></w:p>`
+	raw := []outerParagraphSpan{{raw: `<w:p><w:r><w:t>示例</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>[1]</w:t></w:r></w:p>`}}
+	detectSuperscriptCitationFromExemplars(ayProfile, ayXML, raw, 0, len(raw))
+	if ayProfile.RulePack.CitationStyle != "" {
+		t.Fatalf("pure author-year template must not trigger superscript_bracket, got %q", ayProfile.RulePack.CitationStyle)
+	}
+
+	// 范例正文含连续上标 [1] 拆分 run 应触发
+	supProfile := &Profile{}
+	supXML := `<w:p><w:r><w:t>正文引用示例</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>[</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1-3</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>]</w:t></w:r></w:p>`
+	supRaw := []outerParagraphSpan{{raw: supXML}}
+	detectSuperscriptCitationFromExemplars(supProfile, supXML, supRaw, 0, len(supRaw))
+	if supProfile.RulePack.CitationStyle != "superscript_bracket" {
+		t.Fatalf("exemplar superscript citation should set superscript_bracket, got %q", supProfile.RulePack.CitationStyle)
+	}
+}
+
+func TestDetectDynamicChapterHeaderHandlesDoubleClickPlaceholder(t *testing.T) {
+	prof := &Profile{}
+	headers := []templatePart{
+		{Name: "word/header10.xml", XML: `<w:hdr><w:p><w:r><w:t>中国农业大学本科生毕业论文（设计）</w:t></w:r></w:p><w:p><w:r><w:t>第二章 双击页眉修改此处章节名称</w:t></w:r></w:p></w:hdr>`},
+		{Name: "word/header11.xml", XML: `<w:hdr><w:p><w:r><w:t>中国农业大学本科生毕业论文（设计）</w:t></w:r></w:p><w:p><w:r><w:t>第三章 双击页眉修改此处章节名称</w:t></w:r></w:p></w:hdr>`},
+	}
+	detectDynamicChapterHeaderFromParts(prof, headers)
+	if !prof.RulePack.DynamicChapterHeader {
+		t.Fatalf("expected DynamicChapterHeader=true for double-click chapter placeholders")
+	}
+	if prof.RulePack.HeaderLeftText != "中国农业大学本科生毕业论文（设计）" {
+		t.Fatalf("HeaderLeftText = %q, want 中国农业大学本科生毕业论文（设计）", prof.RulePack.HeaderLeftText)
+	}
+	if strings.Contains(prof.RulePack.StaticHeaderText, "双击页眉") {
+		t.Fatalf("StaticHeaderText leaked placeholder: %q", prof.RulePack.StaticHeaderText)
+	}
+}
+
+func TestCoverDateCalloutDoesNotPolluteCoverField(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:tbl><w:tr><w:tc><w:p><w:r><w:t>学院</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>计算机工程学院</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>指导教师</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>张老师</w:t></w:r>` +
+		`<w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml"><v:textbox><w:txbxContent><w:p><w:r><w:t>要求：从学院到指导教师都要填写，并填写全称，宋体、小二号、加粗、居中。</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>` +
+		`</w:p></w:tc></w:tr></w:tbl>` +
+		`<w:p><w:r><w:t>202X年   月</w:t></w:r>` +
+		`<w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml"><v:textbox><w:txbxContent><w:p><w:r><w:t>要求：宋体、三号、加粗，只填写年份和月份（初稿不写，答辩稿、终稿时填写参加答辩的月份）。</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>` +
+		`</w:p>` +
+		`</w:body></w:document>`
+
+	bindings := ExtractCalloutRoleBindings(docXML, nil, "")
+	var fieldSz, dateSz string
+	for _, b := range bindings {
+		if b.Role == "cover_field" && b.Parsed.FontSizeHalfPt != "" {
+			fieldSz = b.Parsed.FontSizeHalfPt
+		}
+		if b.Role == "cover_date" && b.Parsed.FontSizeHalfPt != "" {
+			dateSz = b.Parsed.FontSizeHalfPt
+		}
+	}
+	if fieldSz != "36" || dateSz != "32" {
+		t.Fatalf("expected cover_field sz=36 and cover_date sz=32 without crosstalk, got field=%q date=%q all=%+v", fieldSz, dateSz, bindings)
+	}
+
+	tplPath := filepath.Join("..", "..", "..", "uploads", "template.docx")
+	if _, err := os.Stat(tplPath); err == nil {
+		prof, err := Build(context.Background(), tplPath, Options{})
+		if err != nil {
+			t.Fatalf("Build(CQRWST template) failed: %v", err)
+		}
+		if got := prof.Styles["cover_field_label"].FontSizeHalfPt; got != "36" {
+			t.Errorf("CQRWST cover_field_label sz=%q, want 36", got)
+		}
+		if got := prof.Styles["cover_field"].FontSizeHalfPt; got != "36" {
+			t.Errorf("CQRWST cover_field sz=%q, want 36", got)
+		}
+		if got := prof.Styles["cover_date"].FontSizeHalfPt; got != "32" {
+			t.Errorf("CQRWST cover_date sz=%q, want 32", got)
+		}
 	}
 }

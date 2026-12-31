@@ -78,7 +78,7 @@ func runOnlineRenderLayoutGate(
 		return false, nil
 	}
 
-	needBodyTotal := profile != nil && profile.RulePack.BodyPageWrapper == "chinese_total"
+	needBodyTotal := profile != nil && (profile.RulePack.BodyPageWrapper == "chinese_total" || profile.RulePack.PageNumbering == "chinese_page_total")
 	opts := buildOnlineLayoutAuditOptions(docxPath, profile)
 	initialReport, initialBodyTotal, err := auditDocxWithLibreOfficeOptions(ctx, renderer, docxPath, opts, needBodyTotal, true)
 	if err != nil {
@@ -123,23 +123,53 @@ func runOnlineRenderLayoutGate(
 		break
 	}
 
+	// 若本轮触发过版面修复或目录页码/对齐存在偏差，自动二次同步 TOC 制表位与 PAGEREF 缓存，
+	// 并在缓存更新后重跑一轮只读审计以同步 report、bodyTotal 与共享 PDF 缓存。
+	needTOCRefresh := repaired
+	hasTOCAlignDrift := false
+	for _, d := range report.Defects {
+		if d.Kind == "rendered_toc_page_mismatch" {
+			needTOCRefresh = true
+		}
+		if d.Kind == "rendered_toc_alignment_drift" {
+			needTOCRefresh = true
+			hasTOCAlignDrift = true
+		}
+	}
+	if needTOCRefresh {
+		if hasTOCAlignDrift {
+			if tabReps, tabErr := repairWorkflowTOCPageTabs(docxPath); tabErr == nil && len(tabReps) > 0 {
+				repaired = true
+				fileprocessor.FormatLogPrintf(ctx, "渲染门禁目录制表位修复：清理 %d 项页码前冲突制表位", len(tabReps))
+			}
+		}
+		if tocRep, tocErr := refreshLocalTOC(ctx, docxPath); tocErr == nil && tocRep.Changed {
+			repaired = true
+			fileprocessor.FormatLogPrintf(ctx, "渲染门禁二次同步目录页码缓存：条目=%d 已验证=%d", tocRep.Entries, tocRep.Verified)
+			if reAudit, reBodyTotal, reErr := auditDocxWithLibreOfficeOptions(ctx, renderer, docxPath, opts, needBodyTotal, true); reErr == nil {
+				report = reAudit
+				bodyTotal = reBodyTotal
+			}
+		}
+	}
+
 	// 利用本轮真实渲染得到的正文最大页码刷新页脚 SECTIONPAGES 缓存（保留动态域本身与 rPr）
 	if bodyTotal > 0 {
 		if cacheUpdated, cacheErr := updateFooterSectionPagesCache(docxPath, bodyTotal); cacheErr == nil && cacheUpdated {
 			repaired = true
 			fileprocessor.FormatLogPrintf(ctx, "页脚 SECTIONPAGES 缓存已同步更新为真实正文总页数：%d", bodyTotal)
+			if refreshedPDF, refreshErr := renderAndCacheUpdatedDocxPDF(ctx, renderer, docxPath); refreshErr != nil {
+				fileprocessor.FormatLogPrintf(ctx, "刷新 SECTIONPAGES 缓存后重导共享 PDF 失败：%v", refreshErr)
+			} else if refreshedPDF {
+				fileprocessor.FormatLogPrintf(ctx, "已用更新后的 SECTIONPAGES 缓存重新导出并写入共享 PDF 缓存")
+			}
 		}
 	}
 
 	sourceSHA, _ := pdfpreflight.FileSHA256(docxPath)
 	attachLayoutAuditReportWithSHA(result, report, sourceSHA)
 	for _, d := range report.Defects {
-		result.VerifyResult.RepairableIssues = append(result.VerifyResult.RepairableIssues, verify.Issue{
-			Kind:     d.Kind,
-			Severity: string(d.Severity),
-			Message:  d.Message,
-			Target:   d.Target,
-		})
+		result.VerifyResult.RepairableIssues = append(result.VerifyResult.RepairableIssues, verify.IssueFromLayoutDefect(d))
 	}
 	if len(report.Defects) > 0 {
 		result.VerifyResult.Passed = false
@@ -220,11 +250,50 @@ func auditDocxWithLibreOfficeOptions(
 	return report, bodyTotal, nil
 }
 
+func renderAndCacheUpdatedDocxPDF(
+	ctx context.Context,
+	renderer renderverify.LibreOfficeRenderer,
+	docxPath string,
+) (bool, error) {
+	tmpDir, err := os.MkdirTemp(filepath.Dir(docxPath), "layout-gate-pdf-")
+	if err != nil {
+		return false, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	renderCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	artifact, err := renderer.RenderPDF(renderCtx, docxPath, tmpDir)
+	if err != nil {
+		return false, err
+	}
+	sha, shaErr := pdfpreflight.FileSHA256(docxPath)
+	if shaErr != nil || sha == "" {
+		return false, shaErr
+	}
+	if err := renderverify.StoreSharedPDFCache("", sha, artifact.Path); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func buildOnlineLayoutAuditOptions(docxPath string, profile *templateprofile.Profile) renderverify.LayoutAuditOptions {
+	expectStart := 0
+	if profile != nil && profile.RulePack.BodyPageStart > 0 {
+		expectStart = profile.RulePack.BodyPageStart
+	}
 	opts := renderverify.LayoutAuditOptions{
-		TOCNoFooter:      profile != nil && profile.RulePack.TOCNoFooter,
-		CheckCoverFooter: true,
-		FigureLandmarks:  extractWPGLandmarksFromDocx(docxPath),
+		TOCNoFooter:               profile != nil && profile.RulePack.TOCNoFooter,
+		CheckCoverFooter:          true,
+		CheckCaptionOrphan:        true,
+		CheckPageNumberContinuity: true,
+		CheckTOCPageConsistency:   true,
+		CheckBottomOrphanHeading:  true,
+		CheckHeaderFooterVisual:   true,
+		CheckCoverOverflow:        true,
+		ExpectBodyPageStart:       expectStart,
+		FigureLandmarks:           extractWPGLandmarksFromDocx(docxPath),
 	}
 	if opts.PythonBin == "" {
 		opts.PythonBin = strings.TrimSpace(os.Getenv("PDF_TEXT_PYTHON"))
@@ -304,6 +373,7 @@ func repairOnlineLayoutDefects(
 	var isolatedAnchors []string
 	var figureLandmarks []string
 	var tableAnchors []string
+	var captionAnchors []string
 	minOverflowRatio := 0.0
 	for _, d := range defects {
 		if !d.AutoFixable {
@@ -311,7 +381,7 @@ func repairOnlineLayoutDefects(
 		}
 		kinds[d.Kind] = true
 		switch d.Kind {
-		case "rendered_isolated_heading_page":
+		case "rendered_isolated_heading_page", "rendered_bottom_orphan_heading":
 			if d.AnchorText != "" {
 				isolatedAnchors = append(isolatedAnchors, d.AnchorText)
 			}
@@ -326,6 +396,10 @@ func repairOnlineLayoutDefects(
 			if d.AnchorText != "" {
 				tableAnchors = append(tableAnchors, d.AnchorText)
 			}
+		case "rendered_caption_orphan":
+			if d.AnchorText != "" {
+				captionAnchors = append(captionAnchors, d.AnchorText)
+			}
 		}
 	}
 	baseName := filepath.Base(docxPath)
@@ -334,9 +408,21 @@ func repairOnlineLayoutDefects(
 			log.Printf("[LAYOUT_RENDER_GATE] repair step=%s docx=%s err=%v", step, baseName, err)
 		}
 	}
-	if kinds["rendered_isolated_heading_page"] {
+	if kinds["rendered_isolated_heading_page"] || kinds["rendered_bottom_orphan_heading"] {
 		_, err := templateapply.RepairIsolatedHeadingPages(ctx, docxPath, isolatedAnchors)
 		logRepairErr("RepairIsolatedHeadingPages", err)
+	}
+	if kinds["rendered_header_visual_defect"] || kinds["rendered_footer_off_center"] {
+		_, err := templateapply.RepairHeaderFooterIndentationAndSpacing(ctx, docxPath)
+		logRepairErr("RepairHeaderFooterIndentationAndSpacing", err)
+	}
+	if kinds["rendered_cover_overflow"] {
+		_, err := templateapply.RepairCoverOverflowInDOCX(ctx, docxPath)
+		logRepairErr("RepairCoverOverflowInDOCX", err)
+	}
+	if kinds["rendered_toc_alignment_drift"] {
+		_, err := repairWorkflowTOCPageTabs(docxPath)
+		logRepairErr("repairWorkflowTOCPageTabs", err)
 	}
 	if kinds["rendered_isolated_heading_page"] || kinds["rendered_blank_page"] {
 		_, _, err := templateapply.PolishPostValidationLayoutInPlace(ctx, docxPath, profile)
@@ -365,6 +451,10 @@ func repairOnlineLayoutDefects(
 	if kinds["rendered_field_error"] {
 		_, err := templateapply.RepairBrokenReferenceFields(ctx, docxPath)
 		logRepairErr("RepairBrokenReferenceFields", err)
+	}
+	if kinds["rendered_caption_orphan"] {
+		_, err := templateapply.RepairOrphanCaptions(ctx, docxPath, profile, captionAnchors)
+		logRepairErr("RepairOrphanCaptions", err)
 	}
 	_, err := ooxmlpkg.RepairPropertyOrder(docxPath)
 	logRepairErr("RepairPropertyOrder", err)

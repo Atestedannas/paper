@@ -269,6 +269,11 @@ type RulePack struct {
 	TableTopBorderEighthPt     int      `json:"table_top_border_eighth_pt,omitempty"`
 	TableHeaderBorderEighthPt  int      `json:"table_header_border_eighth_pt,omitempty"`
 	TableBottomBorderEighthPt  int      `json:"table_bottom_border_eighth_pt,omitempty"`
+	TableCellMarginTopTwips    int      `json:"table_cell_margin_top_twips,omitempty"`
+	TableCellMarginBottomTwips int      `json:"table_cell_margin_bottom_twips,omitempty"`
+	TableCellMarginLeftTwips   int      `json:"table_cell_margin_left_twips,omitempty"`
+	TableCellMarginRightTwips  int      `json:"table_cell_margin_right_twips,omitempty"`
+	TableCellMarginSet         bool     `json:"table_cell_margin_set,omitempty"`
 	TableContinuedCaption      bool     `json:"table_continued_caption,omitempty"`
 	TableContinuedCaptionStyle string   `json:"table_continued_caption_style,omitempty"`
 	ReferenceStyle             string   `json:"reference_style,omitempty"`
@@ -1370,6 +1375,8 @@ func Extract(templatePath string) (*Profile, error) {
 	applyUniformTOCRequirements(profile)
 	applyKeywordLabelInstructions(profile, paras)
 	deriveNumericHeadingFontStyle(profile, styleSamples["heading_3"], paras, styleSet)
+	sampleTemplateFootnoteStyle(profile, parts, themeFonts, styleSet, profile.Numbering)
+	sampleTemplateTableCellMargins(profile, documentXML)
 	profile.SectionFormats = buildSectionFormatMap(profile.Styles)
 	if len(profile.Conflicts) > 0 {
 		return profile, fmt.Errorf("模板正文规则存在冲突，需确认后再排版：%s", profile.Conflicts[0].Evidence)
@@ -1462,15 +1469,22 @@ func extractLocalRulePack(paras []paragraph) RulePack {
 	var rules RulePack
 	for _, para := range paras {
 		text := normalizeLabel(para.Text)
+		lower := strings.ToLower(text)
+		authorYearOnly := (strings.Contains(text, "著者-出版年") || strings.Contains(lower, "author-year")) &&
+			!strings.Contains(text, "顺序编码")
 		if strings.Contains(text, "\u539f\u521b\u6027\u58f0\u660e") || strings.Contains(text, "\u539f\u521b\u6027\u7533\u660e") || strings.Contains(text, "\u5b66\u672f\u8bda\u4fe1\u58f0\u660e") {
 			rules.RequiredSections = appendUniqueRuleSection(rules.RequiredSections, "originality_declaration")
 		}
-		if strings.Contains(text, "\u6587\u732e\u5f15\u7528") &&
-			strings.Contains(text, "\u4e0a\u6807") &&
-			strings.Contains(text, "[1]") {
+		hasCiteSubject := strings.Contains(text, "引用") || strings.Contains(text, "文献") || strings.Contains(text, "标注")
+		hasSuperscript := strings.Contains(text, "上标") || strings.Contains(text, "右上角")
+		hasBracketSeq := strings.Contains(text, "方括号") || strings.Contains(text, "[1]") ||
+			strings.Contains(text, "[]") || strings.Contains(text, "[ ]") ||
+			strings.Contains(text, "顺序编码") || strings.Contains(text, "序号")
+		if !authorYearOnly && hasCiteSubject && hasSuperscript && hasBracketSeq {
 			rules.CitationStyle = "superscript_bracket"
 		}
-		if strings.Contains(strings.ToUpper(text), "GB7714") || strings.Contains(strings.ToUpper(text), "GB/T7714") {
+		normStd := strings.ToUpper(strings.ReplaceAll(text, "／", "/"))
+		if strings.Contains(normStd, "GB7714") || strings.Contains(normStd, "GB/T7714") {
 			rules.ReferenceStandard = "GB/T 7714"
 		}
 	}
@@ -2080,6 +2094,13 @@ func mergeRulePack(base RulePack, override RulePack) RulePack {
 	}
 	if override.TableBottomBorderEighthPt > 0 {
 		base.TableBottomBorderEighthPt = override.TableBottomBorderEighthPt
+	}
+	if override.TableCellMarginSet {
+		base.TableCellMarginTopTwips = override.TableCellMarginTopTwips
+		base.TableCellMarginBottomTwips = override.TableCellMarginBottomTwips
+		base.TableCellMarginLeftTwips = override.TableCellMarginLeftTwips
+		base.TableCellMarginRightTwips = override.TableCellMarginRightTwips
+		base.TableCellMarginSet = true
 	}
 	if override.TableContinuedCaption {
 		base.TableContinuedCaption = true
@@ -2851,8 +2872,16 @@ func numberedHeadingLevel(text string) int {
 	if first[0] >= '0' && first[0] <= '9' || strings.ContainsRune("×+-=/％%", first[0]) {
 		return 0
 	}
-	// Headings are typically short; very long text is likely body content
-	if len(first) > 80 || strings.ContainsAny(title, "。！？；;，,") ||
+	// Headings are typically short; very long text is likely body content.
+	// For manual TOC entries padded with long full-width/half-width dot leaders
+	// (e.g. "2.1 xxx．．．．．．．．．4"), measure only the heading text before the leader.
+	checkTitle := title
+	if hasTOCLeader(title) {
+		if stripped := stripTOCLeaderSuffix(title); stripped != "" {
+			checkTitle = stripped
+		}
+	}
+	if len([]rune(checkTitle)) > 80 || strings.ContainsAny(checkTitle, "。！？；;，,") ||
 		strings.HasPrefix(title, "年") || strings.HasPrefix(title, "月") ||
 		strings.HasPrefix(title, "日") || strings.HasPrefix(title, "天") {
 		return 0
@@ -3074,9 +3103,21 @@ func extractStyle(label string, raw string) StyleRule {
 		}
 		style.FirstLineTwips = attributes["w:firstLine"]
 		style.LeftTwips = attributes["w:left"]
+		if style.LeftTwips == "" {
+			style.LeftTwips = attributes["w:start"]
+		}
 		style.RightTwips = attributes["w:right"]
+		if style.RightTwips == "" {
+			style.RightTwips = attributes["w:end"]
+		}
 		style.LeftChars = attributes["w:leftChars"]
+		if style.LeftChars == "" {
+			style.LeftChars = attributes["w:startChars"]
+		}
 		style.RightChars = attributes["w:rightChars"]
+		if style.RightChars == "" {
+			style.RightChars = attributes["w:endChars"]
+		}
 		style.HangingTwips = attributes["w:hanging"]
 		style.HangingChars = attributes["w:hangingChars"]
 
@@ -3538,6 +3579,10 @@ func extractHeaderFooterVariantsFromParts(profile *Profile, parts templateParts,
 		contents[part.Name] = part.XML
 	}
 
+	var headerFirst, headerEven, headerDefault HeaderFooterRule
+	var footerFirst, footerEven, footerDefault HeaderFooterRule
+	var hasHeaderFirst, hasHeaderEven, hasHeaderDefault bool
+	var hasFooterFirst, hasFooterEven, hasFooterDefault bool
 	for _, reference := range headerFooterReferencePattern.FindAllString(documentXML, -1) {
 		values := attrs(reference)
 		content, ok := contents[targets[values["r:id"]]]
@@ -3548,18 +3593,42 @@ func extractHeaderFooterVariantsFromParts(profile *Profile, parts templateParts,
 		kind := values["w:type"]
 		switch {
 		case strings.HasPrefix(reference, "<w:header") && kind == "first":
-			profile.HeaderFirst = rule
+			headerFirst = preferHeaderFooterVariant(headerFirst, rule)
+			hasHeaderFirst = true
 		case strings.HasPrefix(reference, "<w:header") && kind == "even":
-			profile.HeaderEven = rule
+			headerEven = preferHeaderFooterVariant(headerEven, rule)
+			hasHeaderEven = true
 		case strings.HasPrefix(reference, "<w:header"):
-			profile.Header = rule
+			headerDefault = preferHeaderFooterVariant(headerDefault, rule)
+			hasHeaderDefault = true
 		case kind == "first":
-			profile.FooterFirst = rule
+			footerFirst = preferHeaderFooterVariant(footerFirst, rule)
+			hasFooterFirst = true
 		case kind == "even":
-			profile.FooterEven = rule
+			footerEven = preferHeaderFooterVariant(footerEven, rule)
+			hasFooterEven = true
 		default:
-			profile.Footer = rule
+			footerDefault = preferHeaderFooterVariant(footerDefault, rule)
+			hasFooterDefault = true
 		}
+	}
+	if hasHeaderFirst {
+		profile.HeaderFirst = headerFirst
+	}
+	if hasHeaderEven {
+		profile.HeaderEven = headerEven
+	}
+	if hasHeaderDefault {
+		profile.Header = headerDefault
+	}
+	if hasFooterFirst {
+		profile.FooterFirst = footerFirst
+	}
+	if hasFooterEven {
+		profile.FooterEven = footerEven
+	}
+	if hasFooterDefault {
+		profile.Footer = footerDefault
 	}
 	if profile.HeaderEven.Exists && (strings.TrimSpace(profile.HeaderEven.Text) != "" || profile.HeaderEven.HasPageField) {
 		profile.RulePack.HeaderPolicy = "odd_even"
@@ -3568,16 +3637,113 @@ func extractHeaderFooterVariantsFromParts(profile *Profile, parts templateParts,
 	}
 }
 
+func headerFooterVariantScore(rule HeaderFooterRule) int {
+	score := len([]rune(strings.TrimSpace(rule.Text)))
+	if rule.HasPageField {
+		score += 100
+	}
+	if rule.HasNumPages {
+		score += 200
+	}
+	if rule.HasDoubleLine {
+		score += 100
+	}
+	if rule.HasUnderline {
+		score += 30
+	}
+	return score
+}
+
+func preferHeaderFooterVariant(existing, candidate HeaderFooterRule) HeaderFooterRule {
+	if !existing.Exists {
+		return candidate
+	}
+	existingScore := headerFooterVariantScore(existing)
+	candidateScore := headerFooterVariantScore(candidate)
+	if candidateScore > existingScore {
+		return candidate
+	}
+	if existingScore == 0 && candidateScore == 0 {
+		return candidate
+	}
+	return existing
+}
+
+func stripInlineHeaderFormatAnnotation(text string) (string, string) {
+	cleaned := strings.TrimSpace(text)
+	var annotations []string
+	for cleaned != "" {
+		var openRune rune
+		switch {
+		case strings.HasSuffix(cleaned, "）"):
+			openRune = '（'
+		case strings.HasSuffix(cleaned, ")"):
+			openRune = '('
+		default:
+			return cleaned, strings.Join(annotations, " ")
+		}
+		runes := []rune(cleaned)
+		depth := 0
+		openIdx := -1
+		closeRune := runes[len(runes)-1]
+		for i := len(runes) - 1; i >= 0; i-- {
+			if runes[i] == closeRune {
+				depth++
+			} else if runes[i] == openRune {
+				depth--
+				if depth == 0 {
+					openIdx = i
+					break
+				}
+			}
+		}
+		if openIdx < 0 {
+			break
+		}
+		inner := strings.TrimSpace(string(runes[openIdx+1 : len(runes)-1]))
+		if inner == "" || !IsInstructionCalloutText(inner) {
+			break
+		}
+		skip := false
+		for _, biz := range []string{"论文", "设计", "本科", "硕士", "博士"} {
+			if strings.Contains(inner, biz) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			break
+		}
+		annotations = append([]string{inner}, annotations...)
+		cleaned = strings.TrimSpace(string(runes[:openIdx]))
+	}
+	return cleaned, strings.Join(annotations, " ")
+}
+
+var (
+	headerBottomDoubleBorderPat = regexp.MustCompile(`<w:bottom\b[^>]*w:val="(?:double|(?:thinThick|thickThin)[^"]*)"`)
+	headerBottomSingleBorderPat = regexp.MustCompile(`(?s)<w:pBdr\b[^>]*>.*?<w:bottom\b[^>]*w:val="single"`)
+)
+
+func hasHeaderBottomDoubleLine(cleaned string) bool {
+	return strings.Contains(cleaned, `w:val="double"`) || headerBottomDoubleBorderPat.MatchString(cleaned)
+}
+
+func hasHeaderBottomSingleLine(cleaned string) bool {
+	return headerBottomSingleBorderPat.MatchString(cleaned)
+}
+
 func extractHeaderFooterRule(raw string) HeaderFooterRule {
 	cleaned, stripped := StripInstructionCalloutsFromXML(raw)
-	text := extractText(cleaned)
+	rawText := extractText(cleaned)
+	text, inlineAnnot := stripInlineHeaderFormatAnnotation(rawText)
 	rule := HeaderFooterRule{
 		Exists:        true,
 		Text:          text,
 		HasPageField:  strings.Contains(cleaned, " PAGE "),
 		HasNumPages:   strings.Contains(cleaned, " NUMPAGES ") || hasChineseTotalPageText(text),
-		HasDoubleLine: strings.Contains(cleaned, `w:val="double"`),
-		HasUnderline:  strings.Contains(cleaned, "<w:u ") || strings.Contains(cleaned, "<w:u/>"),
+		HasDoubleLine: hasHeaderBottomDoubleLine(cleaned),
+		HasUnderline:  strings.Contains(cleaned, "<w:u ") || strings.Contains(cleaned, "<w:u/>") || hasHeaderBottomSingleLine(cleaned),
 	}
 	if font := fontPattern.FindString(cleaned); font != "" {
 		fontAttrs := attrs(font)
@@ -3586,6 +3752,18 @@ func extractHeaderFooterRule(raw string) HeaderFooterRule {
 	}
 	if size := sizePattern.FindString(cleaned); size != "" {
 		rule.FontSizeHalfPt = attrs(size)["w:val"]
+	}
+	if inlineAnnot != "" && (rule.FontSizeHalfPt == "" || rule.FontEastAsia == "" || rule.FontAscii == "") {
+		parsed := ParseCalloutFormatRule(inlineAnnot)
+		if rule.FontSizeHalfPt == "" && parsed.FontSizeHalfPt != "" {
+			rule.FontSizeHalfPt = parsed.FontSizeHalfPt
+		}
+		if rule.FontEastAsia == "" && parsed.FontEastAsia != "" {
+			rule.FontEastAsia = parsed.FontEastAsia
+		}
+		if rule.FontAscii == "" && parsed.FontASCII != "" {
+			rule.FontAscii = parsed.FontASCII
+		}
 	}
 	if stripped > 0 && (rule.FontSizeHalfPt == "" || rule.FontEastAsia == "" || rule.FontAscii == "") {
 		xmlBody := strings.TrimSpace(raw)

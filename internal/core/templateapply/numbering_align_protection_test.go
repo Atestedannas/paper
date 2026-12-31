@@ -127,4 +127,13 @@ func TestRewriteSimpleParagraphProtectsRichInlineObjects(t *testing.T) {
 	if !chBM || afterBM != "[1]整段书签" || !strings.Contains(outBM, `name="bm11"`) || strings.Contains(outBM, `<w:r><w:rPr><w:b/></w:rPr>`) {
 		t.Fatalf("expected full-paragraph bookmark rewritten without leaking pPr/rPr into run, changed=%v after=%q out=%s", chBM, afterBM, outBM)
 	}
+
+	// 跨 rPr 边界仅删除常规 run 开头的冗余空白：应保留加粗标签 run 并在常规 run 内原地消除空白
+	kwCross := `<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">关键词： </w:t></w:r><w:r><w:rPr><w:rFonts w:eastAsia="宋体"/></w:rPr><w:t xml:space="preserve">  机器学习；深度学习</w:t></w:r></w:p>`
+	outKW, _, afterKW, chKW := rewriteSimpleParagraphPreservingBookmarks(kwCross, func(vis string) (string, bool) {
+		return "关键词：机器学习；深度学习", true
+	})
+	if !chKW || afterKW != "关键词：机器学习；深度学习" || !strings.Contains(outKW, `<w:rPr><w:b/></w:rPr>`) || !strings.Contains(outKW, `<w:rPr><w:rFonts w:eastAsia="宋体"/></w:rPr>`) {
+		t.Fatalf("expected cross-rPr whitespace trim preserving both runs' rPr, changed=%v after=%q out=%s", chKW, afterKW, outKW)
+	}
 }

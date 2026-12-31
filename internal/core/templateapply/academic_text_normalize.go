@@ -21,15 +21,26 @@ var (
 	academicKeywordsCNSepPat   = regexp.MustCompile(`\s*[；;、，,]\s*`)
 	academicKeywordsENSepPat   = regexp.MustCompile(`(?:\s*[；;，,、\t\x{3000}]\s*|[ ]{2,})`)
 	academicRefLeadPat         = regexp.MustCompile(`^(?:【\s*(\d+)\s*】|［\s*(\d+)\s*］|\[\s*(\d+)\s*\][.．、]?)\s*(\S.*)$`)
-	academicRefProtectedPat    = regexp.MustCompile(`(?:https?://[^\s\x{3000}，。；：、（）《》]+|《[^》]*》|[\p{Han}]{2,8}：[\p{Han}A-Za-z0-9·]*(?:出版社|大学|学院|研究院|研究所|书局|印书馆|编辑部|杂志社|报社|学会|中心|委员会|署|局))`)
+	academicRefProtectedPat    = regexp.MustCompile(`(?:(?i)\bDOI\s*[:：]\s*[^\s\x{3000}，。；]+|https?://[^\s\x{3000}，。；：、（）《》]+|《[^》]*》|[\p{Han}]{2,8}：[\p{Han}A-Za-z0-9·]*(?:出版社|大学|学院|研究院|研究所|书局|印书馆|编辑部|杂志社|报社|学会|中心|委员会|署|局))`)
 	academicRefHasHanPat       = regexp.MustCompile(`\p{Han}`)
 	academicRefFullwidthPuncts = strings.NewReplacer(
 		"。", ".",
+		"．", ".",
 		"，", ",",
 		"：", ":",
 		"（", "(",
 		"）", ")",
+		"［", "[",
+		"］", "]",
 	)
+	academicRefSpaceBeforePunctPat = regexp.MustCompile(`([A-Za-z0-9\x{4e00}-\x{9fff}\)\]])[ ]+([,;:.])`)
+	academicRefDupPunctPat         = regexp.MustCompile(`([,;]){2,}`)
+	academicRefDupCNPunctPat       = regexp.MustCompile(`([，；]){2,}`)
+	academicRefTightCommaENPat     = regexp.MustCompile(`([A-Za-z]),([A-Za-z])`)
+	academicRefEtAlTightPat        = regexp.MustCompile(`(?i)\b(et\s+al\.)([A-Za-z])`)
+	academicRefDocTypeTightPat     = regexp.MustCompile(`(\[(?:J|M|D|C|N|R|S|P|Z|EB/OL|DB/OL|CP/OL)\]\.)([A-Za-z])`)
+	academicRefENJournalYearPat    = regexp.MustCompile(`([A-Za-z]),((?:19|20)\d{2}\b)`)
+	academicRefENYearIssuePat      = regexp.MustCompile(`(\b(?:19|20)\d{2}),(\d+\()`)
 )
 
 // ApplyAcademicTextMicroNormalization 对 2-4 级标题编号间距、中英文关键词分隔符与末尾标点、
@@ -416,15 +427,17 @@ func normalizeReferenceItemTextWithMode(vis string, preserveCN bool) (string, bo
 		next = "[" + num + "] " + rest
 	}
 
-	// preserve_cn 模式下，含中文的参考文献仅统一行首序号，保留中文全角标点
+	// preserve_cn 模式下，含中文的参考文献仅统一行首序号并折叠连续重复逗号/分号，保留中文全角标点
 	if preserveCN && academicRefHasHanPat.MatchString(next) {
+		next = academicRefDupPunctPat.ReplaceAllString(next, "$1")
+		next = academicRefDupCNPunctPat.ReplaceAllString(next, "$1")
 		if next == trimmed {
 			return vis, false
 		}
 		return next, true
 	}
 
-	// 保护 URL、《书名号》及“出版地：出版社/机构”全角冒号不被替换为半角标点
+	// 保护 URL、DOI、《书名号》及“出版地：出版社/机构”全角冒号不被替换为半角标点
 	var protected []string
 	masked := academicRefProtectedPat.ReplaceAllStringFunc(next, func(match string) string {
 		idx := len(protected)
@@ -432,6 +445,16 @@ func normalizeReferenceItemTextWithMode(vis string, preserveCN bool) (string, bo
 		return fmt.Sprintf("\x00REFPROT%d\x00", idx)
 	})
 	masked = academicRefFullwidthPuncts.Replace(masked)
+	masked = academicRefSpaceBeforePunctPat.ReplaceAllString(masked, "$1$2")
+	masked = academicRefDupPunctPat.ReplaceAllString(masked, "$1")
+	masked = academicRefTightCommaENPat.ReplaceAllString(masked, "$1, $2")
+	// 仅对纯英文参考文献补齐 et al. 后、文献类型标识后及卷期年份逗号后的标准单空格，不影响中文 GB/T 7714 紧凑写法
+	if !academicRefHasHanPat.MatchString(masked) {
+		masked = academicRefEtAlTightPat.ReplaceAllString(masked, "$1 $2")
+		masked = academicRefDocTypeTightPat.ReplaceAllString(masked, "$1 $2")
+		masked = academicRefENJournalYearPat.ReplaceAllString(masked, "$1, $2")
+		masked = academicRefENYearIssuePat.ReplaceAllString(masked, "$1, $2")
+	}
 	for i, orig := range protected {
 		masked = strings.Replace(masked, fmt.Sprintf("\x00REFPROT%d\x00", i), orig, 1)
 	}

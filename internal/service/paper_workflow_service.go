@@ -24,6 +24,7 @@ import (
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
 	"github.com/paper-format-checker/backend/internal/core/paperast"
 	"github.com/paper-format-checker/backend/internal/core/paperparse"
+	"github.com/paper-format-checker/backend/internal/core/renderverify"
 	"github.com/paper-format-checker/backend/internal/core/repaircontract"
 	"github.com/paper-format-checker/backend/internal/core/roleclassify"
 	"github.com/paper-format-checker/backend/internal/core/templateapply"
@@ -1409,9 +1410,18 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 		}
 		fileprocessor.FormatLogPrintf(ctx, "多节页眉页脚与页码映射：实际修改=%d", sectionHFChanges)
 
-		formulaTabChanges, formulaTabErr := templateapply.NormalizeDisplayFormulaTabStops(ctx, outputPath, profile, roleAssignments)
+		formulaTabChanges, formulaRewrites, formulaTabErr := templateapply.NormalizeDisplayFormulaTabStopsWithRewrites(ctx, outputPath, profile, roleAssignments)
 		if formulaTabErr != nil {
 			return nil, fmt.Errorf("normalize display formula tab stops: %w", formulaTabErr)
+		}
+		if len(formulaRewrites) > 0 {
+			for _, rw := range formulaRewrites {
+				authorizedTextRewrites = append(authorizedTextRewrites, repaircontract.AuthorizedTextRewrite{
+					Before: rw.Before,
+					After:  rw.After,
+					Reason: rw.Reason,
+				})
+			}
 		}
 		if formulaTabChanges > 0 {
 			fileprocessor.FormatLogPrintf(ctx, "独立编号公式双制表位与防裁切归一化：实际修改=%d", formulaTabChanges)
@@ -1453,6 +1463,11 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 	if err != nil {
 		return nil, fmt.Errorf("normalize cover title format: %w", err)
 	}
+	coverInfoNormalized, err := templateapply.NormalizeCoverInfoTableAndDateFormat(ctx, outputPath, profile)
+	if err != nil {
+		return nil, fmt.Errorf("normalize cover info table and date format: %w", err)
+	}
+	coverNormalized += coverInfoNormalized
 	reordered, err := ooxmlpkg.RepairPropertyOrder(outputPath)
 	if err != nil {
 		return nil, fmt.Errorf("repair final OOXML property order: %w", err)
@@ -1476,11 +1491,18 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 	if transplantEnabled {
 		verifier.WithoutSchoolSpecificRules()
 	}
-	// LoopController 在当前生产路径中不注入 PatchWriter（传 nil），作为单次确定性验证门使用：
-	// 前置各确定性修复 pass 已完成，此处执行校验并在未通过时直接转入 manual_review。
-	result, err := workflow.NewLoopController(nil, nil, verifier).Run(ctx, workflow.RunInput{OutputPath: outputPath})
+	var patchWriter workflow.PatchWriter
+	if !transplantEnabled && profile != nil && isWorkflowSelfHealEnabled() {
+		patchWriter = newWorkflowSelfHealPatchWriter(profile, roleAssignments)
+	}
+	// 首次确定性验证门：挂载白名单安全自愈 PatchWriter（带 LoopController 快照与无退化自动回滚）；
+	// 仅在问题命中可安全幂等修复的白名单且不破坏表/图/节结构时执行，否则保持只读或自动回滚转 manual_review。
+	result, err := workflow.NewLoopController(nil, patchWriter, verifier).Run(ctx, workflow.RunInput{OutputPath: outputPath})
 	if err != nil {
 		return nil, err
+	}
+	if result.Attempts > 0 || result.RolledBack {
+		fileprocessor.FormatLogPrintf(ctx, "验证闭环自愈：attempts=%d, rolled_back=%v, rollback_reason=%s, summary=%v", result.Attempts, result.RolledBack, result.RollbackReason, result.PatchSummary)
 	}
 	fileprocessor.FormatLogSection(ctx, "第5步：确定性验证")
 	logWorkflowVerifyResult(ctx, "首次验证", result.VerifyResult)
@@ -2058,6 +2080,17 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 	if err := attachWorkflowRuleAudit(&result, audit); err != nil {
 		return nil, err
 	}
+	var matrixRenderAudit *renderverify.LayoutAuditReport
+	if result.VerifyResult.RenderResult != nil {
+		matrixRenderAudit = result.VerifyResult.RenderResult.LayoutAudit
+	}
+	if matrix, matrixErr := verify.EvaluateComplianceMatrix(ctx, outputPath, profile, roleAssignments, matrixRenderAudit); matrixErr != nil {
+		fileprocessor.FormatLogPrintf(ctx, "量化合规矩阵计算跳过：%v", matrixErr)
+	} else if matrix != nil {
+		result.VerifyResult.ComplianceMatrix = matrix
+		fileprocessor.FormatLogPrintf(ctx, "量化合规矩阵（%s）：总通过率=%.1f%% (%d/%d) 必过全满=%t",
+			matrix.Version, matrix.OverallPassRate, matrix.TotalPassed, matrix.TotalChecks, matrix.AllRequiredPassed)
+	}
 	completeWorkflowFormatCompliance(diagnosis, audit, result.VerifyResult, finalSHA)
 	if diagnosis.PDFDiagnostics != nil && diagnosis.PDFDiagnostics.Status == formatcheck.Conflict {
 		markWorkflowPDFReview(&result, "pdf_preflight_stale", diagnosis.PDFDiagnostics.Reason, outputPath)
@@ -2242,6 +2275,20 @@ func (s *paperWorkflowService) persistWorkflowContracts(ctx context.Context, job
 		}).Error
 }
 
+func replaceSectionPagesCache(src, totalStr string) string {
+	return sectionPagesCacheFieldPattern.ReplaceAllStringFunc(src, func(match string) string {
+		sub := sectionPagesCacheFieldPattern.FindStringSubmatch(match)
+		if len(sub) != 6 {
+			return match
+		}
+		dirtyAttr := sub[2]
+		if !strings.Contains(sub[1], "w:dirty=") && !strings.Contains(sub[3], "w:dirty=") {
+			dirtyAttr = ` w:dirty="true"`
+		}
+		return sub[1] + dirtyAttr + sub[3] + totalStr + sub[5]
+	})
+}
+
 // updateFooterSectionPagesCache 仅刷新 word/footer*.xml 中 SECTIONPAGES 动态域的缓存文本为真实正文总页数，
 // 并确保 begin 节点带有 w:dirty="true"，同时完整保留动态域指令与 <w:rPr> 字体字号格式。
 func updateFooterSectionPagesCache(outputPath string, total int) (bool, error) {
@@ -2266,7 +2313,7 @@ func updateFooterSectionPagesCache(outputPath string, total int) (bool, error) {
 		if !strings.Contains(src, "SECTIONPAGES") {
 			continue
 		}
-		updated := sectionPagesCacheFieldPattern.ReplaceAllString(src, `${1} w:dirty="true"${3}`+totalStr+`${5}`)
+		updated := replaceSectionPagesCache(src, totalStr)
 		if updated == src {
 			continue
 		}
@@ -2306,7 +2353,7 @@ func repairRenderedPageFooterTotal(outputPath string, result verify.Result) (boo
 		updated := string(content)
 		if strings.Contains(updated, "SECTIONPAGES") {
 			// SECTIONPAGES 语义精确等同正文节总页数：刷新缓存并标记 dirty，保留动态域本身。
-			updated = sectionPagesCacheFieldPattern.ReplaceAllString(updated, `${1} w:dirty="true"${3}`+totalStr+`${5}`)
+			updated = replaceSectionPagesCache(updated, totalStr)
 		} else if strings.Contains(updated, "NUMPAGES") {
 			// NUMPAGES 会连带统计封面/目录，无法直接作为正文页数，故替换为已测得的正文总页数。
 			updated = totalPagesFieldBlockPattern.ReplaceAllString(updated, `<w:r><w:t>`+totalStr+`</w:t></w:r>`)
@@ -2746,14 +2793,26 @@ func workflowCaptionReferenceKey(label string, chapter string, ordinal string) s
 
 func renderedBodyPageTotal(pageTexts []string) int {
 	maxPage := 0
+	totalPDFPages := len(pageTexts)
 	for _, text := range pageTexts {
-		match := renderedChineseTotalFooterPattern.FindStringSubmatch(strings.Join(strings.Fields(text), ""))
-		if len(match) != 3 {
+		matches := renderedChineseTotalFooterPattern.FindAllStringSubmatch(strings.Join(strings.Fields(text), ""), -1)
+		if len(matches) == 0 {
 			continue
 		}
-		current, err := strconv.Atoi(match[1])
-		if err == nil && current > maxPage {
-			maxPage = current
+		// 优先取页面末尾（页脚区）的最后一个合法匹配，并限制不超过 PDF 物理总页数以防正文误匹配。
+		for i := len(matches) - 1; i >= 0; i-- {
+			match := matches[i]
+			if len(match) != 3 {
+				continue
+			}
+			current, err := strconv.Atoi(match[1])
+			if err != nil || current <= 0 || current > totalPDFPages {
+				continue
+			}
+			if current > maxPage {
+				maxPage = current
+			}
+			break
 		}
 	}
 	return maxPage

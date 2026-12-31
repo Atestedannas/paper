@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -52,11 +53,18 @@ type FigureLandmarkRule struct {
 
 // LayoutAuditOptions 控制渲染 PDF 通用版面体检的行为与阈值。
 type LayoutAuditOptions struct {
-	TOCNoFooter      bool                 `json:"toc_no_footer,omitempty"`
-	CheckCoverFooter bool                 `json:"check_cover_footer,omitempty"`
-	MarginMinPt      float64              `json:"margin_min_pt,omitempty"`
-	FigureLandmarks  []FigureLandmarkRule `json:"figure_landmarks,omitempty"`
-	PythonBin        string               `json:"python_bin,omitempty"`
+	TOCNoFooter               bool                 `json:"toc_no_footer,omitempty"`
+	CheckCoverFooter          bool                 `json:"check_cover_footer,omitempty"`
+	CheckCaptionOrphan        bool                 `json:"check_caption_orphan,omitempty"`
+	CheckPageNumberContinuity bool                 `json:"check_page_number_continuity,omitempty"`
+	CheckTOCPageConsistency   bool                 `json:"check_toc_page_consistency,omitempty"`
+	CheckBottomOrphanHeading  bool                 `json:"check_bottom_orphan_heading,omitempty"`
+	CheckHeaderFooterVisual   bool                 `json:"check_header_footer_visual,omitempty"`
+	CheckCoverOverflow        bool                 `json:"check_cover_overflow,omitempty"`
+	ExpectBodyPageStart       int                  `json:"expect_body_page_start,omitempty"`
+	MarginMinPt               float64              `json:"margin_min_pt,omitempty"`
+	FigureLandmarks           []FigureLandmarkRule `json:"figure_landmarks,omitempty"`
+	PythonBin                 string               `json:"python_bin,omitempty"`
 }
 
 // LayoutDefect 描述 PDF 体检检出的一条通用版面缺陷（含精确页码与可选定向修复上下文）。
@@ -87,13 +95,72 @@ var (
 		"错误! 未定义书签",
 		"错误！未定义书签",
 		"error! reference source not found",
+		"error: reference source not found",
 		"error! bookmark not defined",
+		"error: bookmark not defined",
 	}
 	layoutIsolatedHeadingPattern = regexp.MustCompile(`^(?:目录|目次|参考文献|致谢|谢辞|摘要|引言|绪论|结论|附录[A-Za-z0-9一二三四]?|abstract)$`)
 	layoutRomanPagePattern       = regexp.MustCompile(`(?i)^[IVXLCDM]{1,7}$`)
 	layoutTOCDotLeaderPattern    = regexp.MustCompile(`(?:……|\.{3,})\s*(?:\d+|[IVXLCDM]+)?$`)
+	layoutTOCOrphanLeaderLinePat = regexp.MustCompile(`^(?:\.{6,}|……{2,}|…{4,})\s*(?:\d+|[IVXLCDM]+)$`)
 	layoutWrapFragPattern        = regexp.MustCompile(`^(?:\.\d+|\d+\.|[)）\]%]+|\d{1,2}|[0-9a-zA-Z=<>≤≥+\-]+\(?)$`)
+	layoutFigCaptionPrefixPat    = regexp.MustCompile(`(?i)^(?:图\s*\d+(?:[-.．]\d+)?|(?:figure|fig\.?)\s*\d+(?:[-.．]\d+)?)`)
+	layoutTblCaptionPrefixPat    = regexp.MustCompile(`^表\s*\d+(?:[-.．]\d+)?`)
+	layoutArabicFooterPat        = regexp.MustCompile(`(?:第\s*(\d+)\s*页|^\s*[-—–]?\s*(\d+)\s*[-—–]?\s*$)`)
+	layoutTOCArabicEntryPat      = regexp.MustCompile(`^(.*?)\s*(?:……|\.{3,}|…{2,})\s*(\d+)\s*$`)
+	layoutBottomHeadingPat       = regexp.MustCompile(`^(?:第\s*[一二三四五六七八九十百零\d]+\s*[章节篇]|[1-9]\d{0,2}(?:\.\d+){0,3}\s+\S|[一二三四五六七八九十]+[、.．]\s*\S|参考文献$|致\s*谢$|谢\s*辞$|结\s*论$|总\s*结$|摘\s*要$|引\s*言$|绪\s*论$|附\s*录\s*[A-Za-z0-9一二三四]?)`)
+	layoutHeaderBadTokens        = []string{"XXX", "××", "202X", "双击页眉", "修改此处", "楷体小5", "宋体小5", "宋体五号", "（居中", "小四号）", "小五号）", "符号和缩略语说明"}
+	layoutCoverMarkerPat         = regexp.MustCompile(`(?:本科毕业论文|毕业设计|学位论文|学\s*号|指导教师|学院|大学)`)
+	layoutCoverUnresolvedPattern = regexp.MustCompile(`(?:本科毕业论文\s*/\s*设计|论文\s*/\s*设计|202[Xx]\s*年|X{4,})`)
+	layoutFrontSectionMarkerPat  = regexp.MustCompile(`(?i)(?:摘\s*要|abstract|目\s*录|目\s*次|声明|承诺|授权|参考文献|致\s*谢|绪\s*论|引\s*言|^第\s*[一1]\s*章|^1\s+\S)`)
+	layoutDBColumnTypePat        = regexp.MustCompile(`(?i)\b(?:varchar|datetime|timestamp|bigint|tinyint|smallint|decimal|boolean|nvarchar|char\(\d+\))\b`)
+	layoutPureIntTokenPat        = regexp.MustCompile(`^\d+$`)
 )
+
+func minCenterOffsetFromPaperOrBody(center, pageWidth float64, bodyBlocks []PageBlock) float64 {
+	minOffset := abs(center - pageWidth/2.0)
+	// 若模板存在非对称装订线（如 left=1800, right=1133, gutter=567），页眉/页脚居中于正文版心而非纸张物理中点，
+	// 当正文块覆盖宽版心时，允许以版心中点为合法居中基准。
+	if len(bodyBlocks) == 0 {
+		return minOffset
+	}
+	minX0, maxX1 := pageWidth, 0.0
+	for _, bb := range bodyBlocks {
+		if bb.X1-bb.X0 < 20 {
+			continue
+		}
+		if bb.X0 < minX0 {
+			minX0 = bb.X0
+		}
+		if bb.X1 > maxX1 {
+			maxX1 = bb.X1
+		}
+	}
+	if maxX1-minX0 >= pageWidth*0.45 && minX0 >= 18.0 && maxX1 <= pageWidth-18.0 {
+		contentOffset := abs(center - (minX0+maxX1)/2.0)
+		if contentOffset < minOffset {
+			minOffset = contentOffset
+		}
+	}
+	return minOffset
+}
+
+func looksLikeTableDataRow(text string) bool {
+	fields := strings.Fields(text)
+	if len(fields) >= 4 && layoutPureIntTokenPat.MatchString(fields[0]) {
+		return true
+	}
+	if layoutDBColumnTypePat.MatchString(text) {
+		return true
+	}
+	yesNoCount := 0
+	for _, f := range fields {
+		if f == "是" || f == "否" {
+			yesNoCount++
+		}
+	}
+	return yesNoCount >= 2
+}
 
 // AuditPDF 提取渲染后的 PDF 页面坐标并执行 6 类与学校无关的通用版面体检。
 func AuditPDF(ctx context.Context, pdfPath string, opts LayoutAuditOptions) (LayoutAuditReport, error) {
@@ -500,8 +567,14 @@ func AuditPDFPages(pages []PageLayout, opts LayoutAuditOptions) LayoutAuditRepor
 			}
 		}
 
-		// 1. 域报错体检
-		fullLower := strings.ToLower(p.RawText + "\n" + strings.Join(bodyTexts, "\n"))
+		// 1. 域报错体检（覆盖正文、页眉与页脚所有块，捕获 LibreOffice 页眉 STYLEREF 报错）
+		var allBlockTexts []string
+		for _, b := range p.Blocks {
+			if t := strings.TrimSpace(b.Text); t != "" {
+				allBlockTexts = append(allBlockTexts, t)
+			}
+		}
+		fullLower := strings.ToLower(p.RawText + "\n" + strings.Join(allBlockTexts, "\n"))
 		for _, errNeedle := range layoutFieldErrorTexts {
 			if strings.Contains(fullLower, errNeedle) {
 				report.Defects = append(report.Defects, LayoutDefect{
@@ -574,6 +647,21 @@ func AuditPDFPages(pages []PageLayout, opts LayoutAuditOptions) LayoutAuditRepor
 			isTOCPage = true
 		} else if !hasTOCDotEntry && compactBody != "" {
 			inTOCSection = false
+		}
+		// 封面未消歧模板占位检测（仅针对第 1 页非目录封面正文区）
+		if p.Page == 1 && !isTOCPage && layoutCoverMarkerPat.MatchString(compactBody) {
+			joinedBody := strings.Join(bodyTexts, " ")
+			if m := layoutCoverUnresolvedPattern.FindString(joinedBody); m != "" {
+				report.Defects = append(report.Defects, LayoutDefect{
+					Kind:        "rendered_cover_unresolved_placeholder",
+					Severity:    SeverityError,
+					Page:        p.Page,
+					Message:     fmt.Sprintf("封面残留未消歧模板字样或占位符（%q）", m),
+					AutoFixable: false,
+					Target:      "cover",
+					AnchorText:  m,
+				})
+			}
 		}
 		if opts.TOCNoFooter && isTOCPage {
 			for _, fb := range footerBlocks {
@@ -680,8 +768,595 @@ func AuditPDFPages(pages []PageLayout, opts LayoutAuditOptions) LayoutAuditRepor
 		}
 	}
 
+	// 7~9. 人工级增强视觉检查（均按开关启用，且仅在具备结构化坐标提取时执行以防 rsc 误报）
+	auditEnhancedLayoutRules(pages, opts, &report)
+
 	report.Passed = len(report.Defects) == 0
 	return report
+}
+
+type parsedLayoutPageInfo struct {
+	page         PageLayout
+	width        float64
+	height       float64
+	headerCut    float64
+	footerCut    float64
+	headerBlocks []PageBlock
+	bodyBlocks   []PageBlock
+	footerBlocks []PageBlock
+	bodyDraw     []PageRect
+	tableRuleYs  []float64
+	footerText   string
+	isTOCPage    bool
+	arabicNum    int
+	hasArabic    bool
+	structured   bool
+}
+
+func auditEnhancedLayoutRules(pages []PageLayout, opts LayoutAuditOptions, report *LayoutAuditReport) {
+	if !opts.CheckCaptionOrphan && !opts.CheckPageNumberContinuity && !opts.CheckTOCPageConsistency &&
+		!opts.CheckBottomOrphanHeading && !opts.CheckHeaderFooterVisual && !opts.CheckCoverOverflow {
+		return
+	}
+	infos := make([]parsedLayoutPageInfo, 0, len(pages))
+	inTOC := false
+	for _, p := range pages {
+		w, h := p.Width, p.Height
+		if w <= 0 {
+			w = 595.28
+		}
+		if h <= 0 {
+			h = 841.89
+		}
+		hCut := h * 0.085
+		fCut := h * 0.905
+		info := parsedLayoutPageInfo{
+			page:       p,
+			width:      w,
+			height:     h,
+			headerCut:  hCut,
+			footerCut:  fCut,
+			structured: p.Extractor == "pymupdf" || p.Extractor == "fitz" || p.Extractor == "pypdf",
+		}
+		var footerParts []string
+		var bodyTextBuf strings.Builder
+		hasTOCDot := false
+		for _, b := range p.Blocks {
+			txt := strings.TrimSpace(b.Text)
+			if txt == "" {
+				continue
+			}
+			if b.Y1 < hCut {
+				info.headerBlocks = append(info.headerBlocks, b)
+				continue
+			}
+			if b.Y0 > fCut {
+				info.footerBlocks = append(info.footerBlocks, b)
+				footerParts = append(footerParts, txt)
+				continue
+			}
+			info.bodyBlocks = append(info.bodyBlocks, b)
+			bodyTextBuf.WriteString(txt)
+			if layoutTOCDotLeaderPattern.MatchString(txt) {
+				hasTOCDot = true
+			}
+		}
+		sort.SliceStable(info.bodyBlocks, func(i, j int) bool {
+			return info.bodyBlocks[i].Y0 < info.bodyBlocks[j].Y0
+		})
+		for _, d := range p.Drawings {
+			dw := d.X1 - d.X0
+			dh := d.Y1 - d.Y0
+			if dw >= w*0.35 && dh <= 6 && d.Y1 >= hCut && d.Y0 <= fCut {
+				info.tableRuleYs = append(info.tableRuleYs, (d.Y0+d.Y1)/2.0)
+			}
+			if dw >= 24 && dh >= 24 && !(dw > w*0.96 && dh > h*0.96) {
+				if d.Y1 >= hCut && d.Y0 <= fCut {
+					info.bodyDraw = append(info.bodyDraw, d)
+				}
+			}
+		}
+		compact := compactAuditText(bodyTextBuf.String())
+		hasTOCHead := strings.Contains(compact, "目录") || strings.Contains(compact, "目次")
+		if hasTOCHead && (hasTOCDot || len([]rune(compact)) <= 12) {
+			info.isTOCPage = true
+			inTOC = true
+		} else if inTOC && hasTOCDot {
+			info.isTOCPage = true
+		} else if !hasTOCDot && compact != "" {
+			inTOC = false
+		}
+		info.footerText = strings.TrimSpace(strings.Join(footerParts, " "))
+		// 先从底部向上逐块、逐行解析页码（避免正文底行与页码合并为同一块，如 "1）前端代码：\n26"，导致页码漏检）
+		for fi := len(footerParts) - 1; fi >= 0 && !info.hasArabic; fi-- {
+			lines := strings.Split(footerParts[fi], "\n")
+			for li := len(lines) - 1; li >= 0; li-- {
+				if n, ok := parseArabicFooterPageNumber(lines[li]); ok {
+					info.arabicNum = n
+					info.hasArabic = true
+					break
+				}
+			}
+		}
+		if !info.hasArabic {
+			if n, ok := parseArabicFooterPageNumber(info.footerText); ok {
+				info.arabicNum = n
+				info.hasArabic = true
+			}
+		}
+		if !info.hasArabic && strings.TrimSpace(p.RawText) != "" {
+			if n, ok := parseTrailingRawChineseFooterPage(p.RawText); ok {
+				info.arabicNum = n
+				info.hasArabic = true
+			}
+		}
+		infos = append(infos, info)
+	}
+
+	// 规则 7：图题/表题与对应图/表跨页分离
+	if opts.CheckCaptionOrphan {
+		for i, info := range infos {
+			if !info.structured || len(info.bodyBlocks) == 0 || info.isTOCPage {
+				continue
+			}
+			// 7a. 表题落在页底最后 1 块且下方无任何表格/图形/正文行
+			last := info.bodyBlocks[len(info.bodyBlocks)-1]
+			lastTxt := strings.TrimSpace(strings.ReplaceAll(last.Text, "\n", " "))
+			if last.Y1 > info.height*0.78 && len([]rune(lastTxt)) <= 80 && layoutTblCaptionPrefixPat.MatchString(lastTxt) && !strings.HasSuffix(lastTxt, "。") {
+				hasBelowDraw := false
+				for _, d := range info.bodyDraw {
+					if d.Y0 >= last.Y0-4 {
+						hasBelowDraw = true
+						break
+					}
+				}
+				if !hasBelowDraw && i+1 < len(infos) {
+					report.Defects = append(report.Defects, LayoutDefect{
+						Kind:        "rendered_caption_orphan",
+						Severity:    SeverityError,
+						Page:        info.page.Page,
+						Pages:       []int{info.page.Page, infos[i+1].page.Page},
+						Message:     fmt.Sprintf("第 %d 页表题 %q 孤立落在页底，与紧随表格跨页分离", info.page.Page, lastTxt),
+						AutoFixable: true,
+						Target:      fmt.Sprintf("page:%d", info.page.Page),
+						AnchorText:  lastTxt,
+					})
+				}
+			}
+			// 7b. 图题孤立落在页首第 1 块且上方无图、而上一页底部存在图
+			if i > 0 {
+				first := info.bodyBlocks[0]
+				firstTxt := strings.TrimSpace(strings.ReplaceAll(first.Text, "\n", " "))
+				if first.Y0 < info.height*0.22 && len([]rune(firstTxt)) <= 100 && layoutFigCaptionPrefixPat.MatchString(firstTxt) && !strings.HasSuffix(firstTxt, "。") {
+					prev := infos[i-1]
+					prevBottomHasMedia := false
+					for _, d := range prev.bodyDraw {
+						if d.Y1 > prev.height*0.60 {
+							prevBottomHasMedia = true
+							break
+						}
+					}
+					curTopHasMedia := false
+					for _, d := range info.bodyDraw {
+						if d.Y1 <= first.Y0+6 {
+							curTopHasMedia = true
+							break
+						}
+					}
+					if prevBottomHasMedia && !curTopHasMedia {
+						report.Defects = append(report.Defects, LayoutDefect{
+							Kind:        "rendered_caption_orphan",
+							Severity:    SeverityError,
+							Page:        info.page.Page,
+							Pages:       []int{prev.page.Page, info.page.Page},
+							Message:     fmt.Sprintf("第 %d 页图题 %q 与第 %d 页底部图片跨页分离", info.page.Page, firstTxt, prev.page.Page),
+							AutoFixable: true,
+							Target:      fmt.Sprintf("page:%d", info.page.Page),
+							AnchorText:  firstTxt,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	// 规则 8：正文阿拉伯页码起始值与连续性校验
+	if opts.CheckPageNumberContinuity {
+		firstBodySeen := false
+		prevArabic := 0
+		prevPhysPage := 0
+		for _, info := range infos {
+			if !info.structured || info.isTOCPage || !info.hasArabic {
+				continue
+			}
+			if !firstBodySeen {
+				firstBodySeen = true
+				if opts.ExpectBodyPageStart > 0 && info.arabicNum != opts.ExpectBodyPageStart {
+					report.Defects = append(report.Defects, LayoutDefect{
+						Kind:        "rendered_page_number_discontinuity",
+						Severity:    SeverityWarning,
+						Page:        info.page.Page,
+						Message:     fmt.Sprintf("第 %d 页正文起始页码为 %d，预期为 %d", info.page.Page, info.arabicNum, opts.ExpectBodyPageStart),
+						AutoFixable: false,
+						Target:      fmt.Sprintf("page:%d", info.page.Page),
+					})
+				}
+			} else if info.arabicNum != prevArabic+1 {
+				report.Defects = append(report.Defects, LayoutDefect{
+					Kind:        "rendered_page_number_discontinuity",
+					Severity:    SeverityWarning,
+					Page:        info.page.Page,
+					Pages:       []int{prevPhysPage, info.page.Page},
+					Message:     fmt.Sprintf("第 %d 页页码不连续（上一页 %d -> 当前页 %d）", info.page.Page, prevArabic, info.arabicNum),
+					AutoFixable: false,
+					Target:      fmt.Sprintf("page:%d", info.page.Page),
+				})
+			}
+			prevArabic = info.arabicNum
+			prevPhysPage = info.page.Page
+		}
+	}
+
+	// 规则 9：目录宣称页码与章节实际渲染页码一致性校验
+	if opts.CheckTOCPageConsistency {
+		type tocEntryClaim struct {
+			title   string
+			compact string
+			page    int
+			tocPhys int
+		}
+		var claims []tocEntryClaim
+		for _, info := range infos {
+			if !info.structured || !info.isTOCPage {
+				continue
+			}
+			for _, b := range info.bodyBlocks {
+				for _, line := range strings.Split(b.Text, "\n") {
+					m := layoutTOCArabicEntryPat.FindStringSubmatch(strings.TrimSpace(line))
+					if len(m) != 3 {
+						continue
+					}
+					title := strings.TrimSpace(m[1])
+					pg, err := strconv.Atoi(m[2])
+					comp := compactAuditText(title)
+					if err == nil && pg > 0 && len([]rune(comp)) >= 2 {
+						claims = append(claims, tocEntryClaim{title: title, compact: comp, page: pg, tocPhys: info.page.Page})
+					}
+				}
+			}
+		}
+		if len(claims) > 0 {
+			for _, cl := range claims {
+				var matchedPages []int
+				for _, info := range infos {
+					if info.isTOCPage || !info.hasArabic || info.page.Page <= cl.tocPhys {
+						continue
+					}
+					hit := false
+					for _, b := range info.bodyBlocks {
+						for _, line := range strings.Split(b.Text, "\n") {
+							lc := compactAuditText(line)
+							if lc == cl.compact || (len([]rune(cl.compact)) >= 4 && strings.HasPrefix(lc, cl.compact) && len([]rune(lc)) <= len([]rune(cl.compact))+2) {
+								hit = true
+								break
+							}
+						}
+						if hit {
+							break
+						}
+					}
+					if hit {
+						matchedPages = append(matchedPages, info.arabicNum)
+					}
+				}
+				if len(matchedPages) == 1 && matchedPages[0] != cl.page {
+					report.Defects = append(report.Defects, LayoutDefect{
+						Kind:        "rendered_toc_page_mismatch",
+						Severity:    SeverityWarning,
+						Page:        cl.tocPhys,
+						Message:     fmt.Sprintf("目录条目 %q 标注页码 %d，实际渲染在第 %d 页", cl.title, cl.page, matchedPages[0]),
+						AutoFixable: true,
+						Target:      fmt.Sprintf("page:%d", cl.tocPhys),
+						AnchorText:  cl.title,
+					})
+				}
+			}
+		}
+		// 目录右端页码列对齐漂移检查
+		for _, info := range infos {
+			if !info.structured || !info.isTOCPage {
+				continue
+			}
+			var rightEdges []float64
+			for _, b := range info.bodyBlocks {
+				if layoutTOCArabicEntryPat.MatchString(strings.TrimSpace(strings.ReplaceAll(b.Text, "\n", " "))) {
+					rightEdges = append(rightEdges, b.X1)
+				}
+			}
+			if len(rightEdges) < 3 {
+				continue
+			}
+			sorted := append([]float64(nil), rightEdges...)
+			sort.Float64s(sorted)
+			median := sorted[len(sorted)/2]
+			driftCount := 0
+			for _, x1 := range rightEdges {
+				if abs(x1-median) > 24.0 {
+					driftCount++
+				}
+			}
+			if driftCount >= 2 {
+				report.Defects = append(report.Defects, LayoutDefect{
+					Kind:        "rendered_toc_alignment_drift",
+					Severity:    SeverityWarning,
+					Page:        info.page.Page,
+					Message:     fmt.Sprintf("第 %d 页目录右端页码列存在 %d 条明显错位（中位数 x1=%.1f）", info.page.Page, driftCount, median),
+					AutoFixable: true,
+					Target:      fmt.Sprintf("page:%d", info.page.Page),
+				})
+			}
+		}
+		// 目录孤立引导点行检查（整行仅剩引导点与页码、无任何标题文字；独立遍历避免被 len(rightEdges)<3 跳过）
+		for _, info := range infos {
+			if !info.structured || !info.isTOCPage {
+				continue
+			}
+			for _, b := range info.bodyBlocks {
+				foundOrphan := false
+				for _, line := range strings.Split(b.Text, "\n") {
+					trimmedLine := strings.TrimSpace(line)
+					if layoutTOCOrphanLeaderLinePat.MatchString(trimmedLine) {
+						report.Defects = append(report.Defects, LayoutDefect{
+							Kind:        "rendered_toc_orphan_leader_line",
+							Severity:    SeverityWarning,
+							Page:        info.page.Page,
+							Message:     fmt.Sprintf("第 %d 页目录存在孤立引导点行（仅剩点线与页码 %q）", info.page.Page, trimmedLine),
+							AutoFixable: true,
+							Target:      fmt.Sprintf("page:%d", info.page.Page),
+						})
+						foundOrphan = true
+						break
+					}
+				}
+				if foundOrphan {
+					break
+				}
+			}
+		}
+	}
+
+	// 规则 10：页底孤立标题（标题留在页尾、正文掉到下一页）
+	if opts.CheckBottomOrphanHeading {
+		for i, info := range infos {
+			if !info.structured || info.isTOCPage || len(info.bodyBlocks) == 0 || i+1 >= len(infos) || info.page.Page == 1 {
+				continue
+			}
+			last := info.bodyBlocks[len(info.bodyBlocks)-1]
+			lastTxt := strings.TrimSpace(strings.ReplaceAll(last.Text, "\n", " "))
+			rc := len([]rune(lastTxt))
+			if last.Y0 <= info.height*0.76 || rc < 2 || rc > 45 {
+				continue
+			}
+			if strings.HasSuffix(lastTxt, "。") || strings.HasSuffix(lastTxt, "！") || strings.HasSuffix(lastTxt, "？") || strings.HasSuffix(lastTxt, ".") {
+				continue
+			}
+			if layoutTblCaptionPrefixPat.MatchString(lastTxt) || layoutFigCaptionPrefixPat.MatchString(lastTxt) || looksLikeTableDataRow(lastTxt) {
+				continue
+			}
+			if !layoutBottomHeadingPat.MatchString(lastTxt) || looksLikeProseNotHeading(lastTxt) {
+				continue
+			}
+			hasBelowDraw := false
+			for _, d := range info.bodyDraw {
+				if d.Y0 >= last.Y0-4 {
+					hasBelowDraw = true
+					break
+				}
+			}
+			// 若末块下方紧贴表格水平封底线，或位于表格非首列且同页存在表题，视为表格数据行而非孤立标题
+			looksLikeTableBottomRow := false
+			for _, ry := range info.tableRuleYs {
+				if ry >= last.Y0-4 && ry <= last.Y1+16 {
+					looksLikeTableBottomRow = true
+					break
+				}
+			}
+			if !looksLikeTableBottomRow && last.X0 > info.width*0.28 {
+				blockCenter := (last.X0 + last.X1) / 2.0
+				if abs(blockCenter-info.width/2.0) > 20.0 {
+					for _, bb := range info.bodyBlocks {
+						bt := strings.TrimSpace(bb.Text)
+						if layoutTblCaptionPrefixPat.MatchString(bt) || strings.HasPrefix(bt, "续表") {
+							looksLikeTableBottomRow = true
+							break
+						}
+					}
+				}
+			}
+			if !hasBelowDraw && !looksLikeTableBottomRow {
+				report.Defects = append(report.Defects, LayoutDefect{
+					Kind:        "rendered_bottom_orphan_heading",
+					Severity:    SeverityError,
+					Page:        info.page.Page,
+					Pages:       []int{info.page.Page, infos[i+1].page.Page},
+					Message:     fmt.Sprintf("第 %d 页页底出现孤立标题 %q，正文掉入下一页", info.page.Page, lastTxt),
+					AutoFixable: true,
+					Target:      fmt.Sprintf("page:%d", info.page.Page),
+					AnchorText:  lastTxt,
+				})
+			}
+		}
+	}
+
+	// 规则 11：页眉/页脚视觉体检（占位符、折行压正文、水平居中偏移、页脚贴底裁切）
+	if opts.CheckHeaderFooterVisual {
+		for _, info := range infos {
+			if !info.structured {
+				continue
+			}
+			// 页眉检查
+			if len(info.headerBlocks) > 0 {
+				maxHdrY1 := 0.0
+				hdrDefect := ""
+				for _, hb := range info.headerBlocks {
+					if hb.Y1 > maxHdrY1 {
+						maxHdrY1 = hb.Y1
+					}
+					htxt := strings.TrimSpace(hb.Text)
+					compactHdr := compactAuditText(htxt)
+					for _, tok := range layoutHeaderBadTokens {
+						if strings.Contains(htxt, tok) || strings.Contains(compactHdr, tok) {
+							hdrDefect = fmt.Sprintf("第 %d 页页眉残留占位符 %q: %q", info.page.Page, tok, htxt)
+							break
+						}
+					}
+					if hdrDefect == "" && (compactHdr == "论文题目" || compactHdr == "毕业论文题目" || compactHdr == "毕业设计题目") {
+						hdrDefect = fmt.Sprintf("第 %d 页页眉残留模板占位题目 %q", info.page.Page, htxt)
+					}
+					if hdrDefect == "" && strings.Contains(htxt, "\n") && (hb.Y1-hb.Y0) > 28.0 {
+						hdrDefect = fmt.Sprintf("第 %d 页页眉异常折行（高度 %.1fpt）: %q", info.page.Page, hb.Y1-hb.Y0, htxt)
+					}
+					if hdrDefect != "" {
+						break
+					}
+				}
+				if hdrDefect == "" && len(info.bodyBlocks) > 0 && info.bodyBlocks[0].Y0-maxHdrY1 < 3.0 {
+					hdrDefect = fmt.Sprintf("第 %d 页页眉贴近/压住正文（间距 %.1fpt）", info.page.Page, info.bodyBlocks[0].Y0-maxHdrY1)
+				}
+				// 单块非左右分栏居中页眉偏移检查
+				if hdrDefect == "" && len(info.headerBlocks) == 1 {
+					hb := info.headerBlocks[0]
+					htxt := strings.TrimSpace(hb.Text)
+					bw := hb.X1 - hb.X0
+					if !strings.Contains(htxt, "\n") && bw > 10 && bw < info.width*0.72 && hb.X0 > info.width*0.18 && hb.X1 < info.width*0.82 {
+						center := (hb.X0 + hb.X1) / 2.0
+						paperCenter := info.width / 2.0
+						if minCenterOffsetFromPaperOrBody(center, info.width, info.bodyBlocks) > 18.0 {
+							hdrDefect = fmt.Sprintf("第 %d 页居中页眉水平偏移 %.1fpt（中心=%.1f，页宽中点=%.1f）: %q", info.page.Page, center-paperCenter, center, paperCenter, htxt)
+						}
+					}
+				}
+				if hdrDefect != "" {
+					report.Defects = append(report.Defects, LayoutDefect{
+						Kind:        "rendered_header_visual_defect",
+						Severity:    SeverityError,
+						Page:        info.page.Page,
+						Message:     hdrDefect,
+						AutoFixable: true,
+						Target:      fmt.Sprintf("page:%d", info.page.Page),
+					})
+				}
+			}
+			// 页脚检查（单个居中页码块偏心或贴底裁切）
+			if len(info.footerBlocks) == 1 {
+				fb := info.footerBlocks[0]
+				ftxt := strings.TrimSpace(fb.Text)
+				bw := fb.X1 - fb.X0
+				if footerHasPageNumberToken(ftxt) && bw > 2 && bw < info.width*0.45 && fb.X0 > info.width*0.25 && fb.X1 < info.width*0.75 {
+					center := (fb.X0 + fb.X1) / 2.0
+					if fb.Y1 > info.height-6.0 {
+						report.Defects = append(report.Defects, LayoutDefect{
+							Kind:        "rendered_footer_off_center",
+							Severity:    SeverityWarning,
+							Page:        info.page.Page,
+							Message:     fmt.Sprintf("第 %d 页页脚贴近纸张底边可能被裁切（y1=%.1f，页高=%.1f）: %q", info.page.Page, fb.Y1, info.height, ftxt),
+							AutoFixable: true,
+							Target:      fmt.Sprintf("page:%d", info.page.Page),
+						})
+					} else {
+						paperCenter := info.width / 2.0
+						minOffset := minCenterOffsetFromPaperOrBody(center, info.width, info.bodyBlocks)
+						if minOffset > 18.0 {
+							report.Defects = append(report.Defects, LayoutDefect{
+								Kind:        "rendered_footer_off_center",
+								Severity:    SeverityWarning,
+								Page:        info.page.Page,
+								Message:     fmt.Sprintf("第 %d 页居中页脚水平偏移 %.1fpt（中心=%.1f，页宽中点=%.1f）: %q", info.page.Page, center-paperCenter, center, paperCenter, ftxt),
+								AutoFixable: true,
+								Target:      fmt.Sprintf("page:%d", info.page.Page),
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 规则 12：封面溢出残尾页体检（第 2 页仅有 <=2 块极短无图无章节标记尾巴）
+	if opts.CheckCoverOverflow && len(infos) >= 2 && infos[0].structured && infos[1].structured {
+		p1 := infos[0]
+		p2 := infos[1]
+		var p1Buf strings.Builder
+		for _, b := range p1.bodyBlocks {
+			p1Buf.WriteString(b.Text)
+		}
+		p1Compact := compactAuditText(p1Buf.String())
+		if !p1.isTOCPage && layoutCoverMarkerPat.MatchString(p1Compact) &&
+			!p2.isTOCPage && !p2.page.HasMedia && len(p2.bodyDraw) == 0 && len(p2.bodyBlocks) > 0 && len(p2.bodyBlocks) <= 2 {
+			var p2Buf strings.Builder
+			maxY1 := 0.0
+			for _, b := range p2.bodyBlocks {
+				p2Buf.WriteString(b.Text)
+				if b.Y1 > maxY1 {
+					maxY1 = b.Y1
+				}
+			}
+			p2Compact := compactAuditText(p2Buf.String())
+			if len([]rune(p2Compact)) > 0 && len([]rune(p2Compact)) <= 24 && maxY1 < p2.height*0.32 && !layoutFrontSectionMarkerPat.MatchString(p2Compact) {
+				report.Defects = append(report.Defects, LayoutDefect{
+					Kind:        "rendered_cover_overflow",
+					Severity:    SeverityWarning,
+					Page:        2,
+					Pages:       []int{1, 2},
+					Message:     fmt.Sprintf("封面疑似溢出到第 2 页形成残尾页（%q）", p2Compact),
+					AutoFixable: true,
+					Target:      "page:2",
+					AnchorText:  p2Compact,
+				})
+			}
+		}
+	}
+}
+
+func parseArabicFooterPageNumber(text string) (int, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return 0, false
+	}
+	m := layoutArabicFooterPat.FindStringSubmatch(trimmed)
+	if len(m) != 3 {
+		return 0, false
+	}
+	numStr := m[1]
+	if numStr == "" {
+		numStr = m[2]
+	}
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n <= 0 || n > 2000 {
+		return 0, false
+	}
+	return n, true
+}
+
+var layoutRawChineseTotalFooterPat = regexp.MustCompile(`第\s*(\d+)\s*页\s*共\s*\d+\s*页`)
+
+// parseTrailingRawChineseFooterPage 在页脚坐标块与正文底行粘连时，兜底从 RawText 最后 2 个非空行提取中文总页脚页码。
+func parseTrailingRawChineseFooterPage(rawText string) (int, bool) {
+	rawLines := strings.Split(rawText, "\n")
+	checked := 0
+	for i := len(rawLines) - 1; i >= 0 && checked < 2; i-- {
+		line := strings.TrimSpace(rawLines[i])
+		if line == "" {
+			continue
+		}
+		checked++
+		if m := layoutRawChineseTotalFooterPat.FindStringSubmatch(line); len(m) == 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 2000 {
+				return n, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func footerHasPageNumberToken(text string) bool {
@@ -800,4 +1475,19 @@ func extractTableAnchorKeywords(bodyTexts []string) string {
 		}
 	}
 	return strings.Join(picked, "|")
+}
+
+// looksLikeProseNotHeading 识别看似匹配章/节号前缀但实质为正文综述长句的行（如
+// "第4 章：校园SNS 系统的实现，展示了..."），避免误报页底孤立标题。
+func looksLikeProseNotHeading(text string) bool {
+	if strings.ContainsAny(text, "，,；;。！？") {
+		return true
+	}
+	if idx := strings.Index(text, "："); idx >= 0 {
+		after := strings.TrimSpace(text[idx+len("："):])
+		if len([]rune(after)) > 6 {
+			return true
+		}
+	}
+	return false
 }

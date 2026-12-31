@@ -26,6 +26,12 @@ var (
 	dirtyColorPattern            = regexp.MustCompile(`<w:color\b([^>]*)/>`)
 	dirtyColorValAttrPattern     = regexp.MustCompile(`\bw:val="([^"]+)"`)
 	dirtyCharScalePattern        = regexp.MustCompile(`<w:w\b([^>]*)/>`)
+	dirtyRunSpacingPattern       = regexp.MustCompile(`<w:spacing\b([^>]*)/>`)
+	dirtyRunStrikePattern        = regexp.MustCompile(`<w:d?strike\b[^>]*/>`)
+	dirtyRunPositionPattern      = regexp.MustCompile(`<w:position\b([^>]*)/>`)
+	dirtyRunStylePattern         = regexp.MustCompile(`<w:rStyle\b[^>]*/>`)
+	dirtyRunUnderlinePattern     = regexp.MustCompile(`<w:u\b[^>]*/>`)
+	dirtyRunTagPattern           = regexp.MustCompile(`(?s)<w:r(?:\s[^>]*)?>.*?</w:r>`)
 	dirtyVanishPattern           = regexp.MustCompile(`<w:vanish\b[^>]*/>`)
 	dirtySoftBreakTagPattern     = regexp.MustCompile(`<w:br(?:\s+w:type="textWrapping")?\s*/>`)
 )
@@ -38,10 +44,71 @@ var dirtyNeutralShadingFills = map[string]bool{
 }
 
 var dirtyPasteDarkGrayColors = map[string]bool{
-	"333333": true, "222222": true, "262626": true, "2C2C2C": true,
-	"303133": true, "404040": true, "444444": true, "555555": true,
+	"010205": true, "111111": true, "1C1C1C": true, "212529": true,
+	"2D2D2D": true, "333333": true, "222222": true, "262626": true,
+	"2C2C2C": true, "303133": true, "3B3B3B": true, "404040": true,
+	"444444": true, "4A4A4A": true, "505050": true, "555555": true,
 	"595959": true, "666666": true, "1F1F1F": true, "1A1A1A": true,
 	"2B2B2B": true, "3C3C3C": true,
+}
+
+var dirtyReferenceWebBlueColors = map[string]bool{
+	"0563C1": true, "0000FF": true, "0000EE": true, "1155CC": true,
+	"0070C0": true, "0066CC": true, "4472C4": true,
+}
+
+func stripRunCharSpacingAndStrike(rPr string) string {
+	updated := dirtyRunSpacingPattern.ReplaceAllStringFunc(rPr, func(tag string) string {
+		m := dirtyColorValAttrPattern.FindStringSubmatch(tag)
+		if len(m) == 2 && strings.TrimSpace(m[1]) != "0" {
+			return ""
+		}
+		return tag
+	})
+	updated = dirtyRunStrikePattern.ReplaceAllStringFunc(updated, func(tag string) string {
+		if strings.Contains(tag, `w:val="0"`) || strings.Contains(tag, `w:val="false"`) {
+			return tag
+		}
+		return ""
+	})
+	if !strings.Contains(updated, "<w:vertAlign") {
+		updated = dirtyRunPositionPattern.ReplaceAllStringFunc(updated, func(tag string) string {
+			m := dirtyColorValAttrPattern.FindStringSubmatch(tag)
+			if len(m) == 2 && strings.TrimSpace(m[1]) != "0" {
+				return ""
+			}
+			return tag
+		})
+	}
+	return updated
+}
+
+func sanitizeReferenceHyperlinkRuns(hyperlinkXML string) string {
+	return dirtyRunTagPattern.ReplaceAllStringFunc(hyperlinkXML, func(run string) string {
+		if loc := dirtyRPrBlockPattern.FindStringIndex(run); loc != nil {
+			rPr := run[loc[0]:loc[1]]
+			updated := dirtyRunStylePattern.ReplaceAllString(rPr, "")
+			updated = stripRunCharSpacingAndStrike(updated)
+			updated = dirtyHighlightPattern.ReplaceAllString(updated, "")
+			updated = removeNeutralShading(updated)
+			if dirtyColorPattern.MatchString(updated) {
+				updated = dirtyColorPattern.ReplaceAllString(updated, `<w:color w:val="000000"/>`)
+			} else {
+				updated = strings.Replace(updated, "</w:rPr>", `<w:color w:val="000000"/></w:rPr>`, 1)
+			}
+			if dirtyRunUnderlinePattern.MatchString(updated) {
+				updated = dirtyRunUnderlinePattern.ReplaceAllString(updated, `<w:u w:val="none"/>`)
+			} else {
+				updated = strings.Replace(updated, "</w:rPr>", `<w:u w:val="none"/></w:rPr>`, 1)
+			}
+			return run[:loc[0]] + updated + run[loc[1]:]
+		}
+		openEnd := strings.Index(run, ">")
+		if openEnd < 0 {
+			return run
+		}
+		return run[:openEnd+1] + `<w:rPr><w:color w:val="000000"/><w:u w:val="none"/></w:rPr>` + run[openEnd+1:]
+	})
 }
 
 // CleanDirtyFormatting 在应用模板首行缩进前清洗学生原稿正文/摘要/致谢段落首部的手敲全角/连续半角空格伪缩进，
@@ -119,12 +186,17 @@ func CleanDirtyFormattingInDocumentXMLWithRewrites(documentXML string, profile *
 		if role == "" {
 			role = roleByIndex[elemIdx]
 		}
-		if looksLikeCodeParagraph(elem) {
+		if role != "references" && looksLikeCodeParagraph(elem) {
 			return elem
 		}
 		origVis := strings.TrimSpace(html.UnescapeString(paragraphPlainText(elem)))
 		current := elem
 		changed := false
+		// 隐藏纯 <w:commentReference/> run 的印刷可见性（保留节点本身，消除 LibreOffice 渲染出的 ≡ 小框符号）
+		if hidden, ok := hideVisibleCommentReferenceRuns(current); ok {
+			current = hidden
+			changed = true
+		}
 		if roleRequiresCleanLeadingSpaces(role, profile) {
 			if cleaned, ok := stripParagraphLeadingManualIndentSpaces(current); ok {
 				current = cleaned
@@ -156,6 +228,41 @@ func CleanDirtyFormattingInDocumentXMLWithRewrites(documentXML string, profile *
 		return elem
 	})
 	return updated, changes, rewrites
+}
+
+var dirtyVanishFalsePattern = regexp.MustCompile(`<w:vanish\b[^>]*\bw:val="(?:false|0|off)"[^>]*/>`)
+
+// hideVisibleCommentReferenceRuns 仅对不含可见文字 (<w:t) 的纯 <w:commentReference/> run 注入 <w:vanish/>，
+// 完整保留批注引用节点以满足结构保全契约，并消除 LibreOffice/WPS 将 <w:vanish w:val="false"/> 渲染成 ≡ 小框图标的缺陷。
+func hideVisibleCommentReferenceRuns(paraXML string) (string, bool) {
+	if !strings.Contains(paraXML, "<w:commentReference") {
+		return paraXML, false
+	}
+	changed := false
+	updated := dirtyRunTagPattern.ReplaceAllStringFunc(paraXML, func(run string) string {
+		if !strings.Contains(run, "<w:commentReference") || strings.Contains(run, "<w:t") {
+			return run
+		}
+		if loc := dirtyRPrBlockPattern.FindStringIndex(run); loc != nil {
+			rPr := run[loc[0]:loc[1]]
+			if dirtyVanishFalsePattern.MatchString(rPr) {
+				changed = true
+				return run[:loc[0]] + dirtyVanishFalsePattern.ReplaceAllString(rPr, `<w:vanish/>`) + run[loc[1]:]
+			}
+			if strings.Contains(rPr, "<w:vanish") {
+				return run
+			}
+			changed = true
+			return run[:loc[0]] + strings.Replace(rPr, "</w:rPr>", `<w:vanish/></w:rPr>`, 1) + run[loc[1]:]
+		}
+		openEnd := strings.Index(run, ">")
+		if openEnd < 0 {
+			return run
+		}
+		changed = true
+		return run[:openEnd+1] + `<w:rPr><w:vanish/></w:rPr>` + run[openEnd+1:]
+	})
+	return updated, changed
 }
 
 func roleRequiresCleanLeadingSpaces(role string, profile *templateprofile.Profile) bool {
@@ -228,15 +335,23 @@ func sanitizePastedDirtyProperties(paraXML string, role string) (string, bool) {
 		}
 	}
 
-	// 2. Run 级：跳过超链接内部，仅净化普通 run 的直接 <w:rPr>
+	// 2. Run 级：非参考文献角色跳过超链接内部；参考文献外部链接保留跳转但去蓝去下划线
 	next = dirtyHyperlinkOrRunPattern.ReplaceAllStringFunc(next, func(block string) string {
 		if strings.HasPrefix(block, "<w:hyperlink") {
+			if role == "references" && strings.Contains(block, `r:id="`) {
+				return sanitizeReferenceHyperlinkRuns(block)
+			}
 			return block
 		}
 		return dirtyRPrBlockPattern.ReplaceAllStringFunc(block, func(rPr string) string {
 			updated := dirtyHighlightPattern.ReplaceAllString(rPr, "")
-			updated = removeNeutralShading(updated)
+			if role == "references" {
+				updated = dirtyShdPattern.ReplaceAllString(updated, "")
+			} else {
+				updated = removeNeutralShading(updated)
+			}
 			updated = dirtyVanishPattern.ReplaceAllString(updated, "")
+			updated = stripRunCharSpacingAndStrike(updated)
 			updated = dirtyCharScalePattern.ReplaceAllStringFunc(updated, func(tag string) string {
 				m := dirtyColorValAttrPattern.FindStringSubmatch(tag)
 				if len(m) == 2 && strings.TrimSpace(m[1]) != "100" {
@@ -246,8 +361,11 @@ func sanitizePastedDirtyProperties(paraXML string, role string) (string, bool) {
 			})
 			updated = dirtyColorPattern.ReplaceAllStringFunc(updated, func(tag string) string {
 				m := dirtyColorValAttrPattern.FindStringSubmatch(tag)
-				if len(m) == 2 && dirtyPasteDarkGrayColors[strings.ToUpper(strings.TrimSpace(m[1]))] {
-					return `<w:color w:val="000000"/>`
+				if len(m) == 2 {
+					hex := strings.ToUpper(strings.TrimSpace(m[1]))
+					if dirtyPasteDarkGrayColors[hex] || (role == "references" && dirtyReferenceWebBlueColors[hex]) {
+						return `<w:color w:val="000000"/>`
+					}
 				}
 				return tag
 			})
@@ -402,6 +520,9 @@ func stripParagraphLeadingManualIndentSpaces(paraXML string) (string, bool) {
 	if strings.Contains(paraXML, "<w:fldChar") || strings.Contains(paraXML, "<w:instrText") {
 		return paraXML, false
 	}
+	if strings.TrimSpace(paragraphPlainText(paraXML)) == "" {
+		return paraXML, false
+	}
 	locs := dirtyFirstTextElementPattern.FindAllStringSubmatchIndex(paraXML, -1)
 	if len(locs) == 0 {
 		return paraXML, false
@@ -424,7 +545,7 @@ func stripParagraphLeadingManualIndentSpaces(paraXML string) (string, bool) {
 				cursor = loc[1]
 				continue
 			}
-			// 检查前导空白：至少 1 个全角空格(\u3000)/制表符，或至少 2 个连续半角空格
+			// 检查前导空白：全角空格(\u3000)/制表符或任意误敲的前导半角空格（含独立 run 单空格）
 			leadingRunes := 0
 			hasFullWidthOrTab := false
 			spaceCount := 0
@@ -441,7 +562,7 @@ func stripParagraphLeadingManualIndentSpaces(paraXML string) (string, bool) {
 					break
 				}
 			}
-			if leadingRunes > 0 && (hasFullWidthOrTab || spaceCount >= 2) {
+			if leadingRunes > 0 && (hasFullWidthOrTab || spaceCount >= 1) {
 				runes := []rune(decoded)
 				rest := string(runes[leadingRunes:])
 				if rest == "" && len(locs) > 1 {

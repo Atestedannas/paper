@@ -26,33 +26,40 @@ const (
 )
 
 var (
-	tblElementPattern      = regexp.MustCompile(`(?s)<w:tbl\b[^>]*>.*?</w:tbl>`)
-	tblPropertiesPattern   = regexp.MustCompile(`(?s)<w:tblPr\b[^>]*>.*?</w:tblPr>|<w:tblPr\b[^>]*/>`)
-	tblBordersBlockPattern = regexp.MustCompile(`(?s)<w:tblBorders\b[^>]*>.*?</w:tblBorders>|<w:tblBorders\b[^>]*/>`)
-	tblWidthPattern        = regexp.MustCompile(`<w:tblW\b([^>]*)/>`)
-	tblFloatPattern        = regexp.MustCompile(`(?s)<w:tblpPr\b[^>]*>.*?</w:tblpPr>|<w:tblpPr\b[^>]*/>|<w:tblOverlap\b[^>]*/>`)
-	tblJCElementPattern    = regexp.MustCompile(`<w:jc\b[^>]*/>`)
-	tblGridPattern         = regexp.MustCompile(`(?s)<w:tblGrid\b[^>]*>.*?</w:tblGrid>`)
-	tblGridColPattern      = regexp.MustCompile(`<w:gridCol\b([^>]*)/>`)
-	tblRowPattern          = regexp.MustCompile(`(?s)<w:tr\b[^>]*>.*?</w:tr>`)
-	tblRowPropsPattern     = regexp.MustCompile(`(?s)<w:trPr\b[^>]*>.*?</w:trPr>|<w:trPr\b[^>]*/>`)
-	tblCellPattern         = regexp.MustCompile(`(?s)<w:tc\b[^>]*>.*?</w:tc>`)
-	tblCellPropsPattern    = regexp.MustCompile(`(?s)<w:tcPr\b[^>]*>.*?</w:tcPr>|<w:tcPr\b[^>]*/>`)
-	tblCellWidthPattern    = regexp.MustCompile(`<w:tcW\b([^>]*)/>`)
-	tblCellBordersPattern  = regexp.MustCompile(`(?s)<w:tcBorders\b[^>]*>.*?</w:tcBorders>|<w:tcBorders\b[^>]*/>`)
-	tblGridSpanPattern     = regexp.MustCompile(`<w:gridSpan\b[^>]*\bw:val="(\d+)"[^>]*/>`)
-	tblParagraphPattern    = regexp.MustCompile(`(?s)<w:p\b[^>]*>.*?</w:p>`)
-	tblAttrWPattern        = regexp.MustCompile(`\bw:w="(\d+)"`)
-	tblAttrTypePattern     = regexp.MustCompile(`\bw:type="([^"]+)"`)
-	tblCaptionCheckPattern = regexp.MustCompile(`^\s*表\s*\d+(?:[-.．]\d+)?\b`)
-	figCaptionCheckPattern = regexp.MustCompile(`(?i)^\s*(?:图\s*\d+(?:[-.．]\d+)?(?:\s|[^\d]|$)|(?:figure|fig\.?)\s*\d+(?:[-.．]\d+)?(?:\s|[:：.]|$))`)
-	tblVMergeRestartPat    = regexp.MustCompile(`<w:vMerge\b[^>]*\bw:val="restart"`)
-	tblVMergeContinuePat   = regexp.MustCompile(`<w:vMerge\s*/>|<w:vMerge\b[^>]*\bw:val="continue"`)
-	tblShortNumericCellPat = regexp.MustCompile(`^[-+]?\d+(?:[.,]\d+)?%?$`)
-	bodyChapterCNPattern   = regexp.MustCompile(`^第[一二三四五六七八九十百零\d]+章`)
-	bodyChapterDecPattern  = regexp.MustCompile(`^[1-9]\d*(?:\.\d+)*\s+\S`)
-	bodyChapterHanPattern  = regexp.MustCompile(`^[一二三四五六七八九十]+、\S`)
-	bodyTOCStylePattern    = regexp.MustCompile(`(?i)<w:pStyle\b[^>]*\bw:val="TOC\d*"`)
+	tblElementPattern        = regexp.MustCompile(`(?s)<w:tbl\b[^>]*>.*?</w:tbl>`)
+	tblPropertiesPattern     = regexp.MustCompile(`(?s)<w:tblPr\b[^>]*>.*?</w:tblPr>|<w:tblPr\b[^>]*/>`)
+	tblBordersBlockPattern   = regexp.MustCompile(`(?s)<w:tblBorders\b[^>]*>.*?</w:tblBorders>|<w:tblBorders\b[^>]*/>`)
+	tblShdPattern            = regexp.MustCompile(`<w:shd\b[^>]*/>`)
+	tblStylePattern          = regexp.MustCompile(`<w:tblStyle\b[^>]*/>`)
+	tblLookPattern           = regexp.MustCompile(`<w:tblLook\b[^>]*/>`)
+	tblRunHyperlinkRStyle    = regexp.MustCompile(`<w:rStyle\b[^>]*/>`)
+	tblRunUnderlinePattern   = regexp.MustCompile(`<w:u\b[^>]*/>`)
+	tblWidthPattern          = regexp.MustCompile(`<w:tblW\b([^>]*)/>`)
+	tblFloatPattern          = regexp.MustCompile(`(?s)<w:tblpPr\b[^>]*>.*?</w:tblpPr>|<w:tblpPr\b[^>]*/>|<w:tblOverlap\b[^>]*/>`)
+	tblJCElementPattern      = regexp.MustCompile(`<w:jc\b[^>]*/>`)
+	tblGridPattern           = regexp.MustCompile(`(?s)<w:tblGrid\b[^>]*>.*?</w:tblGrid>`)
+	tblGridColPattern        = regexp.MustCompile(`<w:gridCol\b([^>]*)/>`)
+	tblRowPattern            = regexp.MustCompile(`(?s)<w:tr\b[^>]*>.*?</w:tr>`)
+	tblRowPropsPattern       = regexp.MustCompile(`(?s)<w:trPr\b[^>]*>.*?</w:trPr>|<w:trPr\b[^>]*/>`)
+	tblCellPattern           = regexp.MustCompile(`(?s)<w:tc\b[^>]*>.*?</w:tc>`)
+	tblCellPropsPattern      = regexp.MustCompile(`(?s)<w:tcPr\b[^>]*>.*?</w:tcPr>|<w:tcPr\b[^>]*/>`)
+	tblCellWidthPattern      = regexp.MustCompile(`<w:tcW\b([^>]*)/>`)
+	tblCellBordersPattern    = regexp.MustCompile(`(?s)<w:tcBorders\b[^>]*>.*?</w:tcBorders>|<w:tcBorders\b[^>]*/>`)
+	tblGridSpanPattern       = regexp.MustCompile(`<w:gridSpan\b[^>]*\bw:val="(\d+)"[^>]*/>`)
+	tblParagraphPattern      = regexp.MustCompile(`(?s)<w:p\b[^>]*>.*?</w:p>`)
+	tblAttrWPattern          = regexp.MustCompile(`\bw:w="(\d+)"`)
+	tblAttrTypePattern       = regexp.MustCompile(`\bw:type="([^"]+)"`)
+	tblCaptionCheckPattern   = regexp.MustCompile(`(?i)^\s*(?:(?:续\s*)?表\s*\d+(?:[-.．]\d+)?\b|(?:continued\s+)?table\s*\d+(?:[-.．]\d+)?\b)`)
+	englishTblCaptionPattern = regexp.MustCompile(`(?i)^\s*(?:continued\s+)?table\s*\d+(?:[-.．]\d+)?\b`)
+	keepNextDisabledPattern  = regexp.MustCompile(`<w:keepNext\b[^>]*\bw:val="(?:0|false|off)"[^>]*/>`)
+	figCaptionCheckPattern   = regexp.MustCompile(`(?i)^\s*(?:图\s*\d+(?:[-.．]\d+)?(?:\s|[^\d]|$)|(?:figure|fig\.?)\s*\d+(?:[-.．]\d+)?(?:\s|[:：.]|$))`)
+	tblVMergeRestartPat      = regexp.MustCompile(`<w:vMerge\b[^>]*\bw:val="restart"`)
+	tblVMergeContinuePat     = regexp.MustCompile(`<w:vMerge\s*/>|<w:vMerge\b[^>]*\bw:val="continue"`)
+	tblShortNumericCellPat   = regexp.MustCompile(`^[-+]?\d+(?:[.,]\d+)?%?$`)
+	bodyChapterCNPattern     = regexp.MustCompile(`^第[一二三四五六七八九十百零\d]+章`)
+	bodyChapterDecPattern    = regexp.MustCompile(`^[1-9]\d*(?:\.\d+)*\s+\S`)
+	bodyChapterHanPattern    = regexp.MustCompile(`^[一二三四五六七八九十]+、\S`)
+	bodyTOCStylePattern      = regexp.MustCompile(`(?i)<w:pStyle\b[^>]*\bw:val="TOC\d*"`)
 )
 
 // ApplyTableFormatting 按模板动态提取规范格式化文档中的表格与图表防断页关系：
@@ -114,14 +121,14 @@ func ApplyTableFormattingToDocumentXML(documentXML string, profile *templateprof
 		if protected {
 			out.WriteString(tableXML)
 		} else if isCodeBoxTable(tableXML) {
-			// 1x1 代码框/算法框表：仅约束总宽不超出页面版心，100% 保护原有四周边框、底纹与代码缩进左对齐
+			// 1x1 代码框/算法框表：约束总宽不超出页面版心，并显式锁定非居中代码段落左对齐，保护四周边框、底纹与原有左缩进
 			fitted := fitCodeBoxTableWidthOnly(tableXML, maxWidth)
 			if fitted != tableXML {
 				count++
 			}
 			out.WriteString(fitted)
 		} else {
-			next := normalizeSingleTableWithSpec(tableXML, maxWidth, threeLine, borderSpec, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
+			next := normalizeSingleTableWithSpecAndPack(tableXML, maxWidth, threeLine, borderSpec, profile.RulePack, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
 			if next != tableXML {
 				count++
 			}
@@ -230,7 +237,9 @@ func prevNonBlankTopParaIsTableCaption(prefixXML string) bool {
 
 func isProtectedFormulaOrApprovalTable(tableXML string) bool {
 	if strings.Contains(tableXML, "<m:oMath") || strings.Contains(tableXML, "<m:oMathPara") {
-		return true
+		if isPureFormulaLayoutTable(tableXML) {
+			return true
+		}
 	}
 	text := paragraphPlainText(tableXML)
 	for _, strong := range []string{"指导教师评语", "评阅教师评语", "答辩委员会", "答辩情况", "课题论证", "开题报告"} {
@@ -239,6 +248,34 @@ func isProtectedFormulaOrApprovalTable(tableXML string) bool {
 		}
 	}
 	return false
+}
+
+// isPureFormulaLayoutTable 精准区分“无边框纯公式排版表”（如 1 行 2~3 列 [公式 | (1-1)]）
+// 与“表头/单元格内夹杂数学符号（如 α、x²）的多行普通数据三线表”。
+func isPureFormulaLayoutTable(tableXML string) bool {
+	rows := tblRowPattern.FindAllString(tableXML, -1)
+	if len(rows) == 0 {
+		return true
+	}
+	// 单行且列数 <= 3 的含公式表直接视为公式布局表
+	if len(rows) == 1 {
+		cells := tblCellPattern.FindAllString(rows[0], -1)
+		return len(cells) <= 3
+	}
+	// 多行表：只有每一行都含公式（或为空）且列数 <= 3 时才视作多行公式组表；
+	// 只要存在普通文字表头行（如“符号 | 含义 | 单位”），即视为常规数据三线表正常格式化。
+	for _, row := range rows {
+		cells := tblCellPattern.FindAllString(row, -1)
+		if len(cells) > 3 {
+			return false
+		}
+		if !strings.Contains(row, "<m:oMath") && !strings.Contains(row, "<m:oMathPara") {
+			if strings.TrimSpace(paragraphPlainText(row)) != "" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isProtectedCoverOrFormulaTable(tableXML string) bool {
@@ -286,27 +323,97 @@ func isCodeBoxTable(tableXML string) bool {
 	if len(rows) == 1 {
 		return true
 	}
+	// 多行表必须每一行均只有 1 列，防止首行 gridSpan 合并的多列业务表误判为代码框
+	for _, r := range rows[1:] {
+		if len(tblCellPattern.FindAllString(r, -1)) != 1 {
+			return false
+		}
+	}
 	lower := strings.ToLower(tableXML)
 	for _, codeFont := range []string{"consolas", "courier", "menlo", "monaco", "fira code"} {
 		if strings.Contains(lower, codeFont) {
 			return true
 		}
 	}
-	plain := paragraphPlainText(tableXML)
-	return strings.Contains(plain, "{") && strings.Contains(plain, "}") || strings.Contains(plain, "function ") || strings.Contains(plain, "public class") || strings.Contains(plain, "def ")
+	plain := html.UnescapeString(paragraphPlainText(tableXML))
+	lowerPlain := strings.ToLower(plain)
+	return (strings.Contains(plain, "{") && strings.Contains(plain, "}")) ||
+		strings.Contains(plain, "function ") ||
+		strings.Contains(plain, "public class") ||
+		strings.Contains(plain, "def ") ||
+		strings.Contains(lowerPlain, "<div") ||
+		strings.Contains(lowerPlain, "<input") ||
+		strings.Contains(lowerPlain, "</") ||
+		strings.Contains(lowerPlain, "<?php") ||
+		strings.Contains(lowerPlain, `class="`)
 }
 
 func fitCodeBoxTableWidthOnly(tableXML string, maxWidth int) string {
+	next := tableXML
 	gridWidths := parseGridWidths(tableXML)
 	sum := 0
 	for _, w := range gridWidths {
 		sum += w
 	}
-	if sum <= maxWidth && sum > 0 {
-		return tableXML
+	if sum > maxWidth || sum == 0 {
+		next, _, _ = normalizeTablePropertiesAndGrid(tableXML, maxWidth)
 	}
-	next, _, _ := normalizeTablePropertiesAndGrid(tableXML, maxWidth)
+	// 代码框段落若未显式声明 w:jc，会从 styles.xml 继承正文 w:jc="both"（两端对齐），
+	// 导致折行 HTML/源码被拉出大空格沟壑；此处仅将非显式居中/右对齐的代码段落锁定为左对齐。
+	next = tblParagraphPattern.ReplaceAllStringFunc(next, ensureCodeBoxParagraphLeftAligned)
 	return next
+}
+
+var codeBoxJCAttrValPattern = regexp.MustCompile(`\bw:val="([^"]*)"`)
+
+func ensureCodeBoxParagraphLeftAligned(paraXML string) string {
+	pPrLoc := paragraphPropertiesPattern.FindStringIndex(paraXML)
+	if pPrLoc != nil {
+		pPr := paraXML[pPrLoc[0]:pPrLoc[1]]
+		if jcLoc := tblJCElementPattern.FindStringIndex(pPr); jcLoc != nil {
+			jcTag := pPr[jcLoc[0]:jcLoc[1]]
+			if m := codeBoxJCAttrValPattern.FindStringSubmatch(jcTag); len(m) == 2 {
+				val := strings.ToLower(strings.TrimSpace(m[1]))
+				// 显式左对齐已满足要求（幂等）；显式居中/右对齐予以保留
+				if val == "left" || val == "start" || val == "center" || val == "right" || val == "end" {
+					return paraXML
+				}
+			}
+			updatedPPr := pPr[:jcLoc[0]] + `<w:jc w:val="left"/>` + pPr[jcLoc[1]:]
+			return paraXML[:pPrLoc[0]] + updatedPPr + paraXML[pPrLoc[1]:]
+		}
+		trimmedPPr := strings.TrimSpace(pPr)
+		if strings.HasSuffix(trimmedPPr, "/>") {
+			updatedPPr := `<w:pPr><w:jc w:val="left"/></w:pPr>`
+			return paraXML[:pPrLoc[0]] + updatedPPr + paraXML[pPrLoc[1]:]
+		}
+		// 按 OOXML 合法顺序插在 rPr / sectPr / pPrChange 中最靠前者之前
+		insertPos := -1
+		for _, marker := range []string{"<w:rPr", "<w:sectPr", "<w:pPrChange"} {
+			if idx := strings.Index(pPr, marker); idx >= 0 && (insertPos < 0 || idx < insertPos) {
+				insertPos = idx
+			}
+		}
+		if insertPos < 0 {
+			insertPos = strings.LastIndex(pPr, "</w:pPr>")
+		}
+		if insertPos < 0 {
+			return paraXML
+		}
+		updatedPPr := pPr[:insertPos] + `<w:jc w:val="left"/>` + pPr[insertPos:]
+		return paraXML[:pPrLoc[0]] + updatedPPr + paraXML[pPrLoc[1]:]
+	}
+	if strings.HasSuffix(strings.TrimSpace(paraXML), "/>") {
+		trimEnd := strings.LastIndex(paraXML, "/>")
+		if trimEnd >= 0 {
+			return paraXML[:trimEnd] + `><w:pPr><w:jc w:val="left"/></w:pPr></w:p>`
+		}
+	}
+	openEnd := strings.Index(paraXML, ">")
+	if openEnd < 0 {
+		return paraXML
+	}
+	return paraXML[:openEnd+1] + `<w:pPr><w:jc w:val="left"/></w:pPr>` + paraXML[openEnd+1:]
 }
 
 func resolveTableCellParagraphStyle(profile *templateprofile.Profile) (paragraphStyle, bool) {
@@ -385,11 +492,25 @@ func normalizeSingleTableWithSpec(
 	headerStyle paragraphStyle,
 	hasHeaderStyle bool,
 ) string {
+	return normalizeSingleTableWithSpecAndPack(tableXML, maxWidth, threeLine, borderSpec, templateprofile.RulePack{}, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
+}
+
+func normalizeSingleTableWithSpecAndPack(
+	tableXML string,
+	maxWidth int,
+	threeLine bool,
+	borderSpec ooxmlpatch.TableBordersSpec,
+	rulePack templateprofile.RulePack,
+	cellStyle paragraphStyle,
+	hasCellStyle bool,
+	headerStyle paragraphStyle,
+	hasHeaderStyle bool,
+) string {
 	next := tableXML
 	if threeLine {
 		next = applyCrossPageSafeThreeLineTableBorders(next, borderSpec)
 	}
-	next, targetWidth, colWidths := normalizeTablePropertiesAndGrid(next, maxWidth)
+	next, targetWidth, colWidths := normalizeTablePropertiesAndGridWithRulePackAndStyle(next, maxWidth, rulePack, threeLine)
 	next = normalizeTableRowsAndCellsWithSpec(next, targetWidth, colWidths, threeLine, borderSpec, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
 	return next
 }
@@ -402,6 +523,9 @@ func applyCrossPageSafeThreeLineTableBorders(tableXML string, spec ooxmlpatch.Ta
 		tblPr = `<w:tblPr/>`
 	}
 	body := tblBordersBlockPattern.ReplaceAllString(elementInnerBody(tblPr, "w:tblPr"), "")
+	body = tblShdPattern.ReplaceAllString(body, "")
+	body = tblStylePattern.ReplaceAllString(body, "")
+	body = tblLookPattern.ReplaceAllString(body, "")
 	borders := fmt.Sprintf(
 		`<w:tblBorders>`+
 			`<w:top w:val="single" w:sz="%d" w:space="0" w:color="000000"/>`+
@@ -424,6 +548,14 @@ func applyCrossPageSafeThreeLineTableBorders(tableXML string, spec ooxmlpatch.Ta
 }
 
 func normalizeTablePropertiesAndGrid(tableXML string, maxWidth int) (string, int, []int) {
+	return normalizeTablePropertiesAndGridWithRulePack(tableXML, maxWidth, templateprofile.RulePack{})
+}
+
+func normalizeTablePropertiesAndGridWithRulePack(tableXML string, maxWidth int, rulePack templateprofile.RulePack) (string, int, []int) {
+	return normalizeTablePropertiesAndGridWithRulePackAndStyle(tableXML, maxWidth, rulePack, false)
+}
+
+func normalizeTablePropertiesAndGridWithRulePackAndStyle(tableXML string, maxWidth int, rulePack templateprofile.RulePack, threeLine bool) (string, int, []int) {
 	gridWidths := parseGridWidths(tableXML)
 	currentTotal := 0
 	for _, w := range gridWidths {
@@ -442,9 +574,17 @@ func normalizeTablePropertiesAndGrid(tableXML string, maxWidth int) (string, int
 	targetWidth := currentTotal
 	if targetWidth <= 0 || targetWidth > maxWidth {
 		targetWidth = maxWidth
+	} else if threeLine && len(gridWidths) >= 3 && targetWidth < maxWidth*78/100 {
+		// 过窄的多列数据三线表按比例齐平版心，消除同篇表格宽窄参差不齐
+		if len(gridWidths) >= 4 {
+			targetWidth = maxWidth
+		} else {
+			targetWidth = maxWidth * 92 / 100
+		}
 	}
 	if len(gridWidths) > 0 {
 		gridWidths = scaleWidthsProportionally(gridWidths, targetWidth)
+		gridWidths = rebalanceColumnWidthsByContent(tableXML, gridWidths, targetWidth)
 		gridWidths = enforceMinColumnWidths(gridWidths, targetWidth, 860)
 	}
 
@@ -457,7 +597,14 @@ func normalizeTablePropertiesAndGrid(tableXML string, maxWidth int) (string, int
 	body = tblJCElementPattern.ReplaceAllString(body, "")
 	body = tblWidthPattern.ReplaceAllString(body, "")
 	body = regexp.MustCompile(`(?s)<w:tblCellMar\b[^>]*>.*?</w:tblCellMar>`).ReplaceAllString(body, "")
-	cellMargin := `<w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:start w:w="60" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:end w:w="60" w:type="dxa"/></w:tblCellMar>`
+	marTop, marBottom, marLeft, marRight := 40, 40, 80, 80
+	if rulePack.TableCellMarginSet {
+		marTop = rulePack.TableCellMarginTopTwips
+		marBottom = rulePack.TableCellMarginBottomTwips
+		marLeft = rulePack.TableCellMarginLeftTwips
+		marRight = rulePack.TableCellMarginRightTwips
+	}
+	cellMargin := fmt.Sprintf(`<w:tblCellMar><w:top w:w="%d" w:type="dxa"/><w:start w:w="%d" w:type="dxa"/><w:bottom w:w="%d" w:type="dxa"/><w:end w:w="%d" w:type="dxa"/></w:tblCellMar>`, marTop, marLeft, marBottom, marRight)
 	headerInsert := fmt.Sprintf(`<w:tblW w:w="%d" w:type="dxa"/><w:jc w:val="center"/>`, targetWidth)
 	updatedTblPr := `<w:tblPr>` + headerInsert + body + cellMargin + `</w:tblPr>`
 	if tblPropertiesPattern.MatchString(tableXML) {
@@ -476,6 +623,92 @@ func normalizeTablePropertiesAndGrid(tableXML string, maxWidth int) (string, int
 		tableXML = replaceFirstMatch(tableXML, tblGridPattern, gridBuilder.String())
 	}
 	return tableXML, targetWidth, gridWidths
+}
+
+// rebalanceColumnWidthsByContent 仅对无跨列合并冲突且列数 >= 2 的常规数据表执行内容感知列宽微调：
+// 当某短列占用空间远超内容所需而另一长列被挤压时，按 50% 原宽 + 50% 内容加权宽平滑再平衡，
+// 防止窄列单字竖排折行或短列留白过大，同时保持表格总宽恒等于 targetWidth。
+func rebalanceColumnWidthsByContent(tableXML string, colWidths []int, targetWidth int) []int {
+	numCols := len(colWidths)
+	if numCols < 2 || targetWidth <= 0 || strings.Contains(tableXML, "<w:gridSpan") {
+		return colWidths
+	}
+	rows := tblRowPattern.FindAllString(tableXML, -1)
+	if len(rows) < 2 {
+		return colWidths
+	}
+	maxVisual := make([]int, numCols)
+	for _, row := range rows {
+		cells := tblCellPattern.FindAllString(row, -1)
+		if len(cells) != numCols {
+			return colWidths
+		}
+		for c, cell := range cells {
+			w := visualCellTextUnits(strings.TrimSpace(paragraphPlainText(cell)))
+			if w > maxVisual[c] {
+				maxVisual[c] = w
+			}
+		}
+	}
+	weights := make([]float64, numCols)
+	totalWeight := 0.0
+	for c, w := range maxVisual {
+		if w < 4 {
+			w = 4
+		}
+		// 上限封顶防止单个极端长句把其余列压死
+		if w > 56 {
+			w = 56
+		}
+		weights[c] = float64(w)
+		totalWeight += float64(w)
+	}
+	if totalWeight <= 0 {
+		return colWidths
+	}
+	ideal := make([]float64, numCols)
+	imbalanced := false
+	for c := 0; c < numCols; c++ {
+		ideal[c] = float64(targetWidth) * weights[c] / totalWeight
+		cur := float64(colWidths[c])
+		if cur > 0 && (cur < ideal[c]*0.68 || cur > ideal[c]*1.9) {
+			imbalanced = true
+		}
+	}
+	if !imbalanced {
+		return colWidths
+	}
+	blended := make([]int, numCols)
+	allocated := 0
+	for c := 0; c < numCols; c++ {
+		if c == numCols-1 {
+			rem := targetWidth - allocated
+			if rem < 480 {
+				rem = 480
+			}
+			blended[c] = rem
+			break
+		}
+		val := int(float64(colWidths[c])*0.5 + ideal[c]*0.5)
+		if val < 480 {
+			val = 480
+		}
+		blended[c] = val
+		allocated += val
+	}
+	return scaleWidthsProportionally(blended, targetWidth)
+}
+
+func visualCellTextUnits(s string) int {
+	units := 0
+	for _, r := range s {
+		if r > 0x7f {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	return units
 }
 
 func parseGridWidths(tableXML string) []int {
@@ -683,7 +916,7 @@ func normalizeTableRowsAndCellsWithSpec(
 		repeating := isHeader
 		cantSplit := !rowExceedsSafeCantSplitHeight(rowXML)
 		nextRow := ensureRowProperties(rowXML, repeating, cantSplit)
-		keepRowWithNext := keepSinglePage && rowIdx < len(rows)-1
+		keepRowWithNext := (keepSinglePage || isHeader) && rowIdx < len(rows)-1
 		colCursor := 0
 		nextRow = tblCellPattern.ReplaceAllStringFunc(nextRow, func(cellXML string) string {
 			span := 1
@@ -765,9 +998,10 @@ func normalizeSingleCellWithSpec(
 			body += `<w:vAlign w:val="center"/>`
 		}
 		if threeLine {
-			// 核心跨页设计：清除旧单元格边框覆盖，仅在表头行显式设置顶线与栏目细底线；
+			// 核心跨页设计：清除旧单元格边框覆盖与底纹，仅在表头行显式设置顶线与栏目细底线；
 			// 数据行绝不写 <w:bottom w:val="nil"/>，从而使表级 <w:tblBorders><w:bottom/> 在跨页拆分页底自动画封底线！
 			body = tblCellBordersPattern.ReplaceAllString(body, "")
+			body = tblShdPattern.ReplaceAllString(body, "")
 			if isHeaderRow {
 				if headerRows <= 1 {
 					body += fmt.Sprintf(
@@ -855,8 +1089,14 @@ func normalizeSingleCellWithSpec(
 				pStyle.alignment = "left"
 			}
 			updated := applyParagraphProperties(pXML, pStyle)
+			if threeLine {
+				updated, _ = applyLegacyParagraphSpec(updated, ooxmlpatch.ParagraphPropertiesSpec{SnapToGridOff: true})
+			}
 			updated = syncTableParagraphMarkRPr(updated, pStyle)
 			updated = runPattern.ReplaceAllStringFunc(updated, func(run string) string {
+				if strings.Contains(run, "<m:oMath") {
+					return run
+				}
 				rStyle := pStyle
 				txt := paragraphPlainText(run)
 				if !templateprofile.FontSlotApplies("FontASCII", txt) {
@@ -868,12 +1108,56 @@ func normalizeSingleCellWithSpec(
 				if !templateprofile.FontSlotApplies("FontEastAsia", txt) {
 					rStyle.eastAsiaFont = ""
 				}
-				return applyRunProperties(run, rStyle)
+				styledRun := applyRunProperties(run, rStyle)
+				if threeLine {
+					styledRun = cleanTableRunVisualArtifacts(styledRun)
+				}
+				return styledRun
 			})
 			return updated
 		})
+	} else {
+		next = tblParagraphPattern.ReplaceAllStringFunc(next, func(pXML string) string {
+			patched, _ := clearTableCellParagraphIndentXML(pXML)
+			if keepRowWithNext {
+				patched, _ = ensureParagraphKeepNextXML(patched)
+			}
+			return patched
+		})
 	}
 	return next
+}
+
+func cleanTableRunVisualArtifacts(run string) string {
+	loc := dirtyRPrBlockPattern.FindStringIndex(run)
+	if loc == nil {
+		return run
+	}
+	rPr := run[loc[0]:loc[1]]
+	updated := stripRunCharSpacingAndStrike(rPr)
+	updated = dirtyHighlightPattern.ReplaceAllString(updated, "")
+	updated = tblShdPattern.ReplaceAllString(updated, "")
+	updated = tblRunHyperlinkRStyle.ReplaceAllString(updated, "")
+	updated = tblRunUnderlinePattern.ReplaceAllStringFunc(updated, func(tag string) string {
+		if strings.Contains(tag, `w:val="none"`) {
+			return tag
+		}
+		return `<w:u w:val="none"/>`
+	})
+	updated = dirtyColorPattern.ReplaceAllStringFunc(updated, func(tag string) string {
+		m := dirtyColorValAttrPattern.FindStringSubmatch(tag)
+		if len(m) == 2 {
+			hex := strings.ToUpper(strings.TrimSpace(m[1]))
+			if dirtyPasteDarkGrayColors[hex] || dirtyReferenceWebBlueColors[hex] {
+				return `<w:color w:val="000000"/>`
+			}
+		}
+		return tag
+	})
+	if updated == rPr {
+		return run
+	}
+	return run[:loc[0]] + updated + run[loc[1]:]
 }
 
 var tblPPrRPrPattern = regexp.MustCompile(`(?s)<w:rPr\b[^>]*>.*?</w:rPr>|<w:rPr\b[^>]*/>`)
@@ -900,6 +1184,8 @@ func syncTableParagraphMarkRPr(paraXML string, style paragraphStyle) string {
 // bindCaptionAndFigureKeepNext 自动为紧邻表格上方的表题段注入 <w:keepNext/>（仅应用模板显式声明的 table_caption 属性，
 // 不硬编码未声明的字体、字号、对齐或段前段后间距）、为紧邻图题上方的单图段补齐 <w:keepNext/>、
 // 并为紧随业务表之后的首个正文段补齐段前 1 行空距，确保图表与前后正文空 1 行。
+var shortSubitemGuidePattern = regexp.MustCompile(`^(?:[①②③④⑤⑥⑦⑧⑨⑩]|[（(][1-9][）)]|[1-9][）)])`)
+
 func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.Profile) (string, int) {
 	elemPattern := regexp.MustCompile(`(?s)<w:p\b[^>]*/>|<w:p(?:\s[^>]*)?>.*?</w:p>|<w:tbl(?:\s[^>]*)?>.*?</w:tbl>`)
 	locs := elemPattern.FindAllStringIndex(documentXML, -1)
@@ -937,10 +1223,20 @@ func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.P
 			editsByIdx[idx] = patched
 		}
 	}
+	hasEmbeddedGraphicObject := func(elem string) bool {
+		if !strings.Contains(elem, "<w:object") {
+			return false
+		}
+		lower := strings.ToLower(elem)
+		if strings.Contains(lower, "equation") || strings.Contains(lower, "mathtype") || strings.Contains(lower, "dsmt") {
+			return false
+		}
+		return strings.Contains(lower, "<v:imagedata") || strings.Contains(lower, "visio.drawing")
+	}
 	isStandaloneImagePara := func(elem, plainText string) bool {
 		return strings.HasPrefix(elem, "<w:p") &&
 			!strings.Contains(elem, "<w:sectPr") &&
-			(strings.Contains(elem, "<w:drawing") || strings.Contains(elem, "<w:pict")) &&
+			(strings.Contains(elem, "<w:drawing") || strings.Contains(elem, "<w:pict") || hasEmbeddedGraphicObject(elem)) &&
 			len([]rune(plainText)) <= 4
 	}
 	nextContentElemIndex := func(start, maxBlankGap int) (int, string, bool) {
@@ -964,7 +1260,38 @@ func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.P
 		nxt := documentXML[locs[i+1][0]:locs[i+1][1]]
 		if strings.HasPrefix(cur, "<w:tbl") && !isProtectedCoverOrFormulaTableAt(cur, firstBodyOffset >= 0 && locs[i][0] >= firstBodyOffset) && strings.HasPrefix(nxt, "<w:p") && !strings.Contains(nxt, "<w:sectPr") {
 			nxtTxt := strings.TrimSpace(paragraphPlainText(nxt))
-			if nxtTxt != "" && !tblCaptionCheckPattern.MatchString(nxtTxt) && !strings.Contains(nxt, "w:beforeLines=") && !strings.Contains(nxt, `w:before="`) {
+			if isTableNoteParagraph(nxtTxt) {
+				// 表注紧贴表格底线：不加段前空 1 行，统一为表体字号/左对齐/单倍行距/零缩进，并把表格末行绑定 keepNext 防表注孤立
+				baseTbl := cur
+				if edited, ok := editsByIdx[i]; ok {
+					baseTbl = edited
+				}
+				if pinnedTbl, changed := keepTableLastRowWithNext(baseTbl); changed {
+					editsByIdx[i] = pinnedTbl
+				}
+				noteStyle := buildTableNoteStyle(profile)
+				styledNote := applyParagraphProperties(nxt, noteStyle)
+				styledNote = runPattern.ReplaceAllStringFunc(styledNote, func(run string) string {
+					if strings.Contains(run, "<m:oMath") || strings.Contains(run, "<w:fldChar") {
+						return run
+					}
+					rStyle := noteStyle
+					txt := paragraphPlainText(run)
+					if !templateprofile.FontSlotApplies("FontASCII", txt) {
+						rStyle.asciiFont = ""
+					}
+					if !templateprofile.FontSlotApplies("FontHAnsi", txt) {
+						rStyle.hAnsiFont = ""
+					}
+					if !templateprofile.FontSlotApplies("FontEastAsia", txt) {
+						rStyle.eastAsiaFont = ""
+					}
+					return applyRunProperties(run, rStyle)
+				})
+				if styledNote != nxt {
+					editsByIdx[i+1] = styledNote
+				}
+			} else if nxtTxt != "" && !tblCaptionCheckPattern.MatchString(nxtTxt) && !strings.Contains(nxt, "w:beforeLines=") && !strings.Contains(nxt, `w:before="`) {
 				patchedAfterTbl, _ := applyLegacyParagraphSpec(nxt, ooxmlpatch.ParagraphPropertiesSpec{BeforeLines: 100, BeforeLinesSet: true})
 				if patchedAfterTbl != nxt {
 					editsByIdx[i+1] = patchedAfterTbl
@@ -976,28 +1303,103 @@ func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.P
 			continue
 		}
 		curTxt := strings.TrimSpace(paragraphPlainText(cur))
-		// 情况 A：当前段为表题（表X.X ...），紧邻下一个块为表格 <w:tbl>
-		if strings.HasPrefix(nxt, "<w:tbl") && tblCaptionCheckPattern.MatchString(curTxt) && len([]rune(curTxt)) <= 60 {
-			var patched string
-			if hasCapStyle {
-				patched = applyParagraphStyle(cur, capStyle)
-			} else if allowKeepNext {
-				patched, _ = ensureParagraphKeepNextXML(cur)
-			} else {
-				patched = cur
+		// 情况 A：当前段为表题（表X.X ...），紧邻下方（可跨纯空段及紧随的英文副表题）为表格 <w:tbl> 或截图形式表格
+		if tblCaptionCheckPattern.MatchString(curTxt) && len([]rune(curTxt)) <= 120 {
+			targetIdx := -1
+			for j := i + 1; j < len(locs) && j <= i+4; j++ {
+				cand := documentXML[locs[j][0]:locs[j][1]]
+				if strings.HasPrefix(cand, "<w:tbl") {
+					targetIdx = j
+					break
+				}
+				if !strings.HasPrefix(cand, "<w:p") || strings.Contains(cand, "<w:sectPr") {
+					break
+				}
+				candTxt := strings.TrimSpace(paragraphPlainText(cand))
+				if isStandaloneImagePara(cand, candTxt) {
+					targetIdx = j
+					break
+				}
+				if candTxt == "" || (!englishTblCaptionPattern.MatchString(curTxt) && englishTblCaptionPattern.MatchString(candTxt) && len([]rune(candTxt)) <= 120) {
+					continue
+				}
+				break
 			}
-			if patched != cur {
-				editsByIdx[i] = patched
+			if targetIdx > i {
+				var patched string
+				if hasCapStyle && !englishTblCaptionPattern.MatchString(curTxt) {
+					patched = applyParagraphStyle(cur, capStyle)
+				} else {
+					patched = cur
+				}
+				if allowKeepNext {
+					patched, _ = ensureParagraphKeepNextXML(patched)
+				}
+				if patched != cur {
+					editsByIdx[i] = patched
+				}
+				if allowKeepNext {
+					for k := i + 1; k < targetIdx; k++ {
+						markKeepNext(k)
+					}
+				}
+				continue
 			}
-			continue
 		}
 		// 情况 B：当前段为单图段落（含 drawing/pict 且几乎无正文文字），向前扫描最多 12 个元素（可跨连续纯空段、
-		// 兄弟子图与短子图标签）直至命中下方中/英文总图题时，将整条防断页链（图片及中间子图标签/空段）均注入 keepNext
+		// 兄弟子图与短子图标签）直至命中下方中/英文总图题时，将整条防断页链（图片及中间子图标签/空段）均注入 keepNext；
+		// 同时检查紧邻上方短子项导引行（如「① 实现界面」或紧跟 keepNext 标题的短行），绑定 keepNext 防标题与大图分离。
 		if isStandaloneImagePara(cur, curTxt) {
+			if i > 0 {
+				prevIdx := i - 1
+				if prevIdx >= 0 && isPureBlankImageGapPara(documentXML[locs[prevIdx][0]:locs[prevIdx][1]]) && prevIdx > 0 {
+					prevIdx--
+				}
+				prevElem := documentXML[locs[prevIdx][0]:locs[prevIdx][1]]
+				if strings.HasPrefix(prevElem, "<w:p") && !strings.Contains(prevElem, "<w:sectPr") && !isStandaloneImagePara(prevElem, strings.TrimSpace(paragraphPlainText(prevElem))) {
+					prevTxt := strings.TrimSpace(paragraphPlainText(prevElem))
+					prevLen := len([]rune(prevTxt))
+					if prevLen >= 2 && prevLen <= 20 &&
+						!strings.ContainsAny(prevTxt, "。！？；") &&
+						!figCaptionCheckPattern.MatchString(prevTxt) &&
+						!tblCaptionCheckPattern.MatchString(prevTxt) {
+						isSubitemGuide := shortSubitemGuidePattern.MatchString(prevTxt) || strings.HasSuffix(prevTxt, "：")
+						followsKeepNextHeading := false
+						if !isSubitemGuide && prevIdx > 0 {
+							gpIdx := prevIdx - 1
+							gpElem := documentXML[locs[gpIdx][0]:locs[gpIdx][1]]
+							if edited, ok := editsByIdx[gpIdx]; ok {
+								gpElem = edited
+							}
+							if strings.Contains(gpElem, "<w:keepNext/>") || strings.Contains(gpElem, `<w:keepNext w:val="true"/>`) || strings.Contains(gpElem, `<w:keepNext w:val="1"/>`) {
+								followsKeepNextHeading = true
+							}
+						}
+						if isSubitemGuide || followsKeepNextHeading {
+							for k := prevIdx; k < i; k++ {
+								markKeepNext(k)
+							}
+						}
+					}
+				}
+			}
 			blankStreak := 0
 			for j := i + 1; j < len(locs) && j <= i+12; j++ {
 				cand := documentXML[locs[j][0]:locs[j][1]]
-				if strings.HasPrefix(cand, "<w:tbl") || strings.Contains(cand, "<w:sectPr") || !strings.HasPrefix(cand, "<w:p") {
+				if strings.HasPrefix(cand, "<w:tbl") || !strings.HasPrefix(cand, "<w:p") {
+					break
+				}
+				if strings.Contains(cand, "<w:sectPr") {
+					// 连续分节符段落若本身即为下方图题（如双栏英文综述 Figure 10），仍需将上方图片与子图标签绑定 keepNext；
+					// 绝不给携带 sectPr 的图题自身写入 keepNext，避免破坏分节。
+					if strings.Contains(cand, `w:val="continuous"`) {
+						jTxt := strings.TrimSpace(paragraphPlainText(cand))
+						if figCaptionCheckPattern.MatchString(jTxt) && len([]rune(jTxt)) <= 180 {
+							for k := i; k < j; k++ {
+								markKeepNext(k)
+							}
+						}
+					}
 					break
 				}
 				if isPureBlankImageGapPara(cand) {
@@ -1010,7 +1412,35 @@ func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.P
 				blankStreak = 0
 				jTxt := strings.TrimSpace(paragraphPlainText(cand))
 				if figCaptionCheckPattern.MatchString(jTxt) && len([]rune(jTxt)) <= 120 {
-					for k := i; k < j; k++ {
+					captionEnd := j
+					baseKey := extractFigureCaptionNumberKey(jTxt)
+					// 双语图题保护：命中图题后仅当紧随其后的是同图号互补双语图题（如 图2-9 + Figure 2-9）时，才并入防断页链
+					if baseKey != "" {
+						nextNonEmpty := 0
+						blankAfterCap := 0
+						for m := j + 1; m < len(locs) && nextNonEmpty < 2; m++ {
+							mc := documentXML[locs[m][0]:locs[m][1]]
+							if strings.HasPrefix(mc, "<w:tbl") || strings.Contains(mc, "<w:sectPr") || !strings.HasPrefix(mc, "<w:p") {
+								break
+							}
+							if isPureBlankImageGapPara(mc) {
+								blankAfterCap++
+								if blankAfterCap > 2 {
+									break
+								}
+								continue
+							}
+							blankAfterCap = 0
+							nextNonEmpty++
+							mTxt := strings.TrimSpace(paragraphPlainText(mc))
+							if figCaptionCheckPattern.MatchString(mTxt) && len([]rune(mTxt)) <= 160 && extractFigureCaptionNumberKey(mTxt) == baseKey {
+								captionEnd = m
+								continue
+							}
+							break
+						}
+					}
+					for k := i; k < captionEnd; k++ {
 						markKeepNext(k)
 					}
 					break
@@ -1019,6 +1449,35 @@ func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.P
 					continue
 				}
 				break
+			}
+			continue
+		}
+		// 情况 C1：同段图文防拆（如 Visio <w:object> 与 <w:br/> 图题在同一段落内）：注入 <w:keepLines/>，
+		// 若紧随其后存在同图号英文副图题（如 Figure 3-19 ...），同步注入 <w:keepNext/> 确保图+中英双题同页。
+		if !strings.Contains(cur, "<w:sectPr") &&
+			(strings.Contains(cur, "<w:drawing") || strings.Contains(cur, "<w:pict") || hasEmbeddedGraphicObject(cur)) &&
+			figCaptionCheckPattern.MatchString(curTxt) && len([]rune(curTxt)) <= 160 {
+			baseCur := cur
+			if edited, ok := editsByIdx[i]; ok {
+				baseCur = edited
+			}
+			patched, changed := ensureParagraphKeepLinesXML(baseCur)
+			if baseKey := extractFigureCaptionNumberKey(curTxt); baseKey != "" {
+				if j, cand, ok := nextContentElemIndex(i+1, 2); ok && strings.HasPrefix(cand, "<w:p") && !strings.Contains(cand, "<w:sectPr") {
+					jTxt := strings.TrimSpace(paragraphPlainText(cand))
+					if figCaptionCheckPattern.MatchString(jTxt) && len([]rune(jTxt)) <= 160 && extractFigureCaptionNumberKey(jTxt) == baseKey {
+						if knPatched, knChanged := ensureParagraphKeepNextXML(patched); knChanged {
+							patched = knPatched
+							changed = true
+						}
+						for k := i + 1; k < j; k++ {
+							markKeepNext(k)
+						}
+					}
+				}
+			}
+			if changed && patched != cur {
+				editsByIdx[i] = patched
 			}
 			continue
 		}
@@ -1067,7 +1526,90 @@ func bindCaptionAndFigureKeepNext(documentXML string, profile *templateprofile.P
 var (
 	subfigPrefixLabelPattern  = regexp.MustCompile(`(?i)^[\(（]?[a-z][\)）\.]`)
 	chapterPrefixGuardPattern = regexp.MustCompile(`^(?:第\s*[0-9一二三四五六七八九十百]+\s*章|\d+(?:\.\d+)*\s*\S+)`)
+	tableNotePrefixPattern    = regexp.MustCompile(`(?i)^(?:注|表注|资料来源|数据来源|来源|note|source)\s*[:：]`)
 )
+
+func isTableNoteParagraph(txt string) bool {
+	trimmed := strings.TrimSpace(txt)
+	if trimmed == "" || len([]rune(trimmed)) > 160 {
+		return false
+	}
+	return tableNotePrefixPattern.MatchString(trimmed)
+}
+
+func keepTableLastRowWithNext(tableXML string) (string, bool) {
+	rowLocs := tblRowPattern.FindAllStringIndex(tableXML, -1)
+	if len(rowLocs) == 0 {
+		return tableXML, false
+	}
+	last := rowLocs[len(rowLocs)-1]
+	lastRow := tableXML[last[0]:last[1]]
+	changed := false
+	updatedRow := tblParagraphPattern.ReplaceAllStringFunc(lastRow, func(pXML string) string {
+		if patched, ok := ensureParagraphKeepNextXML(pXML); ok {
+			changed = true
+			return patched
+		}
+		return pXML
+	})
+	if !changed {
+		return tableXML, false
+	}
+	return tableXML[:last[0]] + updatedRow + tableXML[last[1]:], true
+}
+
+func buildTableNoteStyle(profile *templateprofile.Profile) paragraphStyle {
+	zero := 0
+	style := paragraphStyle{
+		eastAsiaFont:   "宋体",
+		asciiFont:      "Times New Roman",
+		hAnsiFont:      "Times New Roman",
+		fontSize:       "18", // 小五号兜底
+		complexSize:    "18",
+		alignment:      "left",
+		line:           "240",
+		lineRule:       "auto",
+		firstLineChars: &zero,
+		firstLineTwips: &zero,
+		leftChars:      &zero,
+		leftTwips:      &zero,
+		beforeTwips:    &zero,
+		afterTwips:     &zero,
+		beforeLines:    &zero,
+		afterLines:     &zero,
+		boldSet:        false,
+		italicSet:      false,
+	}
+	if cellStyle, ok := resolveTableCellParagraphStyle(profile); ok {
+		if cellStyle.eastAsiaFont != "" {
+			style.eastAsiaFont = cellStyle.eastAsiaFont
+		}
+		if cellStyle.asciiFont != "" {
+			style.asciiFont = cellStyle.asciiFont
+			style.hAnsiFont = cellStyle.hAnsiFont
+		}
+		if cellStyle.fontSize != "" {
+			style.fontSize = cellStyle.fontSize
+			style.complexSize = cellStyle.fontSize
+		}
+	}
+	return style
+}
+
+var (
+	shortEnglishSubfigWordPat = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9\-/]*$`)
+	figureCaptionNumKeyPat    = regexp.MustCompile(`(?i)^(?:(?:附)?图\s*|(?:figure|fig\.?)\s*)([A-Za-z]?\s*\d+(?:[-.．]\d+)*)`)
+)
+
+func extractFigureCaptionNumberKey(txt string) string {
+	m := figureCaptionNumKeyPat.FindStringSubmatch(strings.TrimSpace(txt))
+	if len(m) != 2 {
+		return ""
+	}
+	norm := strings.Join(strings.Fields(m[1]), "")
+	norm = strings.NewReplacer(".", "-", "．", "-").Replace(norm)
+	return strings.ToLower(norm)
+}
 
 func isSubfigureLabelText(txt string) bool {
 	trimmed := strings.TrimSpace(txt)
@@ -1077,7 +1619,27 @@ func isSubfigureLabelText(txt string) bool {
 	if subfigPrefixLabelPattern.MatchString(trimmed) {
 		return true
 	}
-	return len([]rune(trimmed)) <= 16 && !chapterPrefixGuardPattern.MatchString(trimmed) && !figCaptionCheckPattern.MatchString(trimmed) && !tblCaptionCheckPattern.MatchString(trimmed)
+	if len([]rune(trimmed)) <= 16 && !chapterPrefixGuardPattern.MatchString(trimmed) && !figCaptionCheckPattern.MatchString(trimmed) && !tblCaptionCheckPattern.MatchString(trimmed) {
+		return true
+	}
+	// 短英文子图注（如 "Negative  order component"、"Dc voltage controller"）：<= 48 字符且 <= 6 个词
+	if len([]rune(trimmed)) <= 48 && !strings.HasSuffix(trimmed, ".") &&
+		!chapterPrefixGuardPattern.MatchString(trimmed) && !figCaptionCheckPattern.MatchString(trimmed) && !tblCaptionCheckPattern.MatchString(trimmed) {
+		fields := strings.Fields(trimmed)
+		if len(fields) >= 2 && len(fields) <= 6 {
+			allASCIIWord := true
+			for _, f := range fields {
+				if !shortEnglishSubfigWordPat.MatchString(f) {
+					allASCIIWord = false
+					break
+				}
+			}
+			if allASCIIWord {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isPureBlankImageGapPara(elem string) bool {
@@ -1088,10 +1650,85 @@ func isPureBlankImageGapPara(elem string) bool {
 		strings.TrimSpace(paragraphPlainText(elem)) == ""
 }
 
+func clearTableCellParagraphIndentXML(paraXML string) (string, bool) {
+	zeroInd := `<w:ind w:firstLine="0" w:firstLineChars="0" w:hanging="0" w:hangingChars="0"/>`
+	pPrLoc := paragraphPropertiesPattern.FindStringIndex(paraXML)
+	if pPrLoc != nil {
+		pPr := paraXML[pPrLoc[0]:pPrLoc[1]]
+		if indLoc := physTOCIndTagPattern.FindStringIndex(pPr); indLoc != nil {
+			indTag := pPr[indLoc[0]:indLoc[1]]
+			nextInd := indTag
+			for _, attr := range []string{"w:firstLine", "w:firstLineChars", "w:hanging", "w:hangingChars"} {
+				if strings.Contains(nextInd, attr+`=`) {
+					nextInd = setOrInsertXMLAttr(nextInd, attr, "0")
+				}
+			}
+			if !strings.Contains(nextInd, `w:firstLine=`) {
+				nextInd = setOrInsertXMLAttr(nextInd, "w:firstLine", "0")
+			}
+			if !strings.Contains(nextInd, `w:firstLineChars=`) {
+				nextInd = setOrInsertXMLAttr(nextInd, "w:firstLineChars", "0")
+			}
+			if nextInd == indTag {
+				return paraXML, false
+			}
+			updatedPPr := pPr[:indLoc[0]] + nextInd + pPr[indLoc[1]:]
+			return paraXML[:pPrLoc[0]] + updatedPPr + paraXML[pPrLoc[1]:], true
+		}
+		inner := elementInnerBody(pPr, "w:pPr")
+		updatedPPr := `<w:pPr>` + inner + zeroInd + `</w:pPr>`
+		return paraXML[:pPrLoc[0]] + updatedPPr + paraXML[pPrLoc[1]:], true
+	}
+	if strings.HasSuffix(strings.TrimSpace(paraXML), "/>") {
+		trimEnd := strings.LastIndex(paraXML, "/>")
+		if trimEnd >= 0 {
+			return paraXML[:trimEnd] + `><w:pPr>` + zeroInd + `</w:pPr></w:p>`, true
+		}
+	}
+	openEnd := strings.Index(paraXML, ">")
+	if openEnd < 0 {
+		return paraXML, false
+	}
+	return paraXML[:openEnd+1] + `<w:pPr>` + zeroInd + `</w:pPr>` + paraXML[openEnd+1:], true
+}
+
+func ensureParagraphKeepLinesXML(paraXML string) (string, bool) {
+	pPrLoc := paragraphPropertiesPattern.FindStringIndex(paraXML)
+	if pPrLoc != nil {
+		pPr := paraXML[pPrLoc[0]:pPrLoc[1]]
+		if strings.Contains(pPr, `<w:keepLines w:val="0"/>`) || strings.Contains(pPr, `<w:keepLines w:val="false"/>`) {
+			re := regexp.MustCompile(`<w:keepLines\b[^>]*/>`)
+			updatedPPr := re.ReplaceAllString(pPr, `<w:keepLines/>`)
+			return paraXML[:pPrLoc[0]] + updatedPPr + paraXML[pPrLoc[1]:], true
+		}
+		if strings.Contains(pPr, "<w:keepLines") {
+			return paraXML, false
+		}
+		inner := elementInnerBody(pPr, "w:pPr")
+		updatedPPr := `<w:pPr>` + inner + `<w:keepLines/></w:pPr>`
+		return paraXML[:pPrLoc[0]] + updatedPPr + paraXML[pPrLoc[1]:], true
+	}
+	if strings.HasSuffix(strings.TrimSpace(paraXML), "/>") {
+		trimEnd := strings.LastIndex(paraXML, "/>")
+		if trimEnd >= 0 {
+			return paraXML[:trimEnd] + `><w:pPr><w:keepLines/></w:pPr></w:p>`, true
+		}
+	}
+	openEnd := strings.Index(paraXML, ">")
+	if openEnd < 0 {
+		return paraXML, false
+	}
+	return paraXML[:openEnd+1] + `<w:pPr><w:keepLines/></w:pPr>` + paraXML[openEnd+1:], true
+}
+
 func ensureParagraphKeepNextXML(paraXML string) (string, bool) {
 	pPrLoc := paragraphPropertiesPattern.FindStringIndex(paraXML)
 	if pPrLoc != nil {
 		pPr := paraXML[pPrLoc[0]:pPrLoc[1]]
+		if keepNextDisabledPattern.MatchString(pPr) {
+			updatedPPr := keepNextDisabledPattern.ReplaceAllString(pPr, `<w:keepNext/>`)
+			return paraXML[:pPrLoc[0]] + updatedPPr + paraXML[pPrLoc[1]:], true
+		}
 		if strings.Contains(pPr, "<w:keepNext") {
 			return paraXML, false
 		}

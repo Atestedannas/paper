@@ -12,6 +12,7 @@ import (
 	"github.com/paper-format-checker/backend/internal/core/renderverify"
 	"github.com/paper-format-checker/backend/internal/core/repaircontract"
 	"github.com/paper-format-checker/backend/internal/core/templateprofile"
+	"github.com/paper-format-checker/backend/internal/core/verify"
 	"github.com/paper-format-checker/backend/internal/core/workflow"
 )
 
@@ -158,4 +159,73 @@ func writeMinimalValidDocxForGateTest(path string) error {
 		return err
 	}
 	return f.Close()
+}
+
+func TestUpdateFooterSectionPagesCacheNoDuplicateDirtyAndBounds(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "footer_cache.docx")
+	if err := writeMinimalValidDocxForGateTest(tmp); err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := ooxmlpkg.Open(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	footerXML := `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p>` +
+		`<w:r><w:fldChar w:dirty="true" w:fldCharType="begin"/></w:r>` +
+		`<w:r><w:instrText xml:space="preserve"> SECTIONPAGES \* MERGEFORMAT </w:instrText></w:r>` +
+		`<w:r><w:fldChar w:fldCharType="separate"/></w:r>` +
+		`<w:r><w:t>1</w:t></w:r>` +
+		`<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>`
+	if err := pkg.Set("word/footer1.xml", []byte(footerXML)); err != nil {
+		t.Fatal(err)
+	}
+	if err := pkg.Write(tmp); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, err := updateFooterSectionPagesCache(tmp, 15)
+	if err != nil || !updated {
+		t.Fatalf("updateFooterSectionPagesCache() = (%v, %v), want (true, nil)", updated, err)
+	}
+	reopened, err := ooxmlpkg.Open(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBytes, ok := reopened.Get("word/footer1.xml")
+	if !ok {
+		t.Fatal("word/footer1.xml missing")
+	}
+	got := string(gotBytes)
+	if !strings.Contains(got, `<w:t>15</w:t>`) {
+		t.Fatalf("expected SECTIONPAGES cache updated to 15, got: %s", got)
+	}
+	if strings.Count(got, "w:dirty=") != 1 {
+		t.Fatalf("expected exactly one w:dirty attribute, got: %s", got)
+	}
+
+	pages := []string{
+		"封面",
+		"第 1 页 共 1 页 正文示例：见第999页共1000页",
+		"正文续 第 2 页 共 1 页",
+	}
+	if gotTotal := renderedBodyPageTotal(pages); gotTotal != 2 {
+		t.Fatalf("renderedBodyPageTotal() = %d, want 2", gotTotal)
+	}
+}
+
+func TestLayoutRenderGateIssueMappingRetainsLocation(t *testing.T) {
+	d := renderverify.LayoutDefect{
+		Kind:        "rendered_bottom_orphan_heading",
+		Severity:    renderverify.SeverityError,
+		Page:        17,
+		Pages:       []int{17, 18},
+		Message:     "第 17 页页底出现孤立标题",
+		AutoFixable: true,
+		Target:      "word/document.xml",
+		AnchorText:  "2.1 研究方法",
+	}
+	iss := verify.IssueFromLayoutDefect(d)
+	if iss.Page != 17 || iss.RuleSource != "render_layout_audit" || iss.Excerpt != "2.1 研究方法" || iss.Suggestion == "" || !iss.AutoFixable {
+		t.Fatalf("unexpected mapped issue: %+v", iss)
+	}
 }

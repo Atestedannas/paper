@@ -245,3 +245,84 @@ func TestNormalizeKeywordsTemplateLabelsAndVariants(t *testing.T) {
 		t.Fatalf("expected spaced CN keywords unchanged:\n%s", gotNoLabel)
 	}
 }
+
+func TestNormalizeReferenceFullwidthDotBracketsAndEnglishPunctSpacing(t *testing.T) {
+	doc := `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    <w:p w14:paraId="RF1"><w:r><w:t>[14] Liao X ,Zhang Y ,Xu J , et al.A Narrative Review［J］.Sedimentology, 1975, 2(3): 311-386．</w:t></w:r></w:p>
+    <w:p w14:paraId="RF2"><w:r><w:t>[15] 王明. 论文写作［M］. 北京：清华大学出版社，2020． http://example.com/a,b?x=1</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+	assigns := []roleclassify.Assignment{
+		{NodeID: "p:RF1", Role: "references", Index: 0, Trusted: true},
+		{NodeID: "p:RF2", Role: "references", Index: 1, Trusted: true},
+	}
+	got, rewrites := NormalizeAcademicTextInDocumentXML(doc, &templateprofile.Profile{}, assigns)
+	if len(rewrites) != 2 {
+		t.Fatalf("expected 2 rewrites, got %d: %+v", len(rewrites), rewrites)
+	}
+	want1 := `[14] Liao X, Zhang Y, Xu J, et al. A Narrative Review[J]. Sedimentology, 1975, 2(3): 311-386.`
+	want2 := `[15] 王明. 论文写作[M]. 北京：清华大学出版社,2020. http://example.com/a,b?x=1`
+	if !strings.Contains(got, want1) {
+		t.Errorf("missing %q in:\n%s", want1, got)
+	}
+	if !strings.Contains(got, want2) {
+		t.Errorf("missing %q in:\n%s", want2, got)
+	}
+	if _, again := NormalizeAcademicTextInDocumentXML(got, &templateprofile.Profile{}, assigns); len(again) != 0 {
+		t.Fatalf("expected 0 rewrites on second pass, got %+v", again)
+	}
+}
+
+func TestNormalizeReferenceENYearIssueSpacingAndDOIProtection(t *testing.T) {
+	doc := `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    <w:p w14:paraId="E1"><w:r><w:t>[14] Liao X ,Zhang Y ,Xu J , et al.A Narrative Review[J].Biomedicines,2025,13(2):473-473.</w:t></w:r></w:p>
+    <w:p w14:paraId="C1"><w:r><w:t>[9] 张丛笑，章华米. 糖尿病知识研究[J]. 中国慢性病预防与控制,2016,24(01):35-37.DOI:10.16386/j.cjpccd.issn.1004-6194.2016.01.010.</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+	assigns := []roleclassify.Assignment{
+		{NodeID: "p:E1", Role: "references", Index: 0, Trusted: true},
+		{NodeID: "p:C1", Role: "references", Index: 1, Trusted: true},
+	}
+	got, rewrites := NormalizeAcademicTextInDocumentXML(doc, &templateprofile.Profile{}, assigns)
+	if len(rewrites) != 2 {
+		t.Fatalf("expected 2 rewrites, got %d: %+v", len(rewrites), rewrites)
+	}
+	wantEN := `[14] Liao X, Zhang Y, Xu J, et al. A Narrative Review[J]. Biomedicines, 2025, 13(2):473-473.`
+	wantCN := `DOI:10.16386/j.cjpccd.issn.1004-6194.2016.01.010.`
+	if !strings.Contains(got, wantEN) {
+		t.Errorf("missing %q in:\n%s", wantEN, got)
+	}
+	if !strings.Contains(got, wantCN) {
+		t.Errorf("DOI was altered, missing %q in:\n%s", wantCN, got)
+	}
+}
+
+func TestNormalizeReferenceCollapsesDuplicateSemicolonAndComma(t *testing.T) {
+	doc := `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    <w:p w14:paraId="D1"><w:r><w:t>[6] 廖艳. 探究老年2型糖尿病的自我管理水平提升的研究进展[C]//重庆市健康促进与健康教育学会. 临床医学健康与传播学术研讨会论文集(第四册). 广西壮族自治区南溪山医院;;2025:285-288.</w:t></w:r></w:p>
+    <w:p w14:paraId="D2"><w:r><w:t>[7] 张三,,李四. 标题[J]. 期刊,2024. http://example.com/a;;b</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+	assigns := []roleclassify.Assignment{
+		{NodeID: "p:D1", Role: "references", Index: 0, Trusted: true},
+		{NodeID: "p:D2", Role: "references", Index: 1, Trusted: true},
+	}
+	got, rewrites := NormalizeAcademicTextInDocumentXML(doc, &templateprofile.Profile{}, assigns)
+	if len(rewrites) != 2 {
+		t.Fatalf("expected 2 rewrites, got %d: %+v", len(rewrites), rewrites)
+	}
+	for _, want := range []string{`[C]//重庆市健康促进与健康教育学会`, `广西壮族自治区南溪山医院;2025:285-288.`, `张三,李四.`, `http://example.com/a;;b`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	if _, again := NormalizeAcademicTextInDocumentXML(got, &templateprofile.Profile{}, assigns); len(again) != 0 {
+		t.Fatalf("expected 0 rewrites on second pass, got %+v", again)
+	}
+}

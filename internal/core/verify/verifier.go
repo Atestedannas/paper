@@ -51,14 +51,21 @@ var manualCaptionPattern = regexp.MustCompile(`^(?:图|表)\s*\d+(?:[-.．]\d+)*
 var continuedTableCaptionPattern = regexp.MustCompile(`^续表\s*\d+(?:[-.．]\d+)*\s*\S+`)
 
 type Issue struct {
-	Kind     string
-	Severity string
-	Message  string
-	Target   string
+	Kind        string `json:"kind"`
+	Severity    string `json:"severity"`
+	Message     string `json:"message"`
+	Target      string `json:"target"`
+	Page        int    `json:"page,omitempty"`
+	Pages       []int  `json:"pages,omitempty"`
+	Excerpt     string `json:"excerpt,omitempty"`
+	RuleSource  string `json:"rule_source,omitempty"`
+	Suggestion  string `json:"suggestion,omitempty"`
+	AutoFixable bool   `json:"auto_fixable,omitempty"`
 }
 
 type Result struct {
 	FormatCompliance *formatcheck.Report      `json:"format_compliance,omitempty"`
+	ComplianceMatrix *ComplianceMatrixReport  `json:"compliance_matrix,omitempty"`
 	RuleAudit        json.RawMessage          `json:"rule_audit,omitempty"`
 	Passed           bool                     `json:"passed"`
 	ComplianceStatus string                   `json:"compliance_status"`
@@ -1749,6 +1756,12 @@ func (v *Verifier) checkRenderedOutput(ctx context.Context, docxPath string, res
 	for _, issue := range renderResult.Issues {
 		appendRenderIssue(result, issue)
 	}
+	if renderResult.LayoutAudit != nil {
+		for _, defect := range renderResult.LayoutAudit.Defects {
+			converted := IssueFromLayoutDefect(defect)
+			appendLayoutIssueDedup(result, defect.Severity, converted)
+		}
+	}
 	if !renderResult.Passed || strings.TrimSpace(v.goldenPath) == "" {
 		return
 	}
@@ -1855,6 +1868,96 @@ func (v *Verifier) configureRenderGateFromEnv() {
 		}
 	}
 	v.goldenPath = strings.TrimSpace(os.Getenv("GOLDEN_TEMPLATE_PATH"))
+}
+
+func layoutDefectSuggestion(kind string) string {
+	switch kind {
+	case "rendered_blank_page":
+		return "检查该页前置空回车与分节符类型，清除多余空白段落并避免重复分页符。"
+	case "rendered_caption_orphan":
+		return "为表题（表上）或图片段落（图下）启用与后文同页（keepNext），防止题注与图表跨页分离。"
+	case "rendered_bottom_orphan_heading":
+		return "为该标题启用 keepNext 与 keepLines，使标题与首段正文保持在同一页。"
+	case "rendered_isolated_heading_page":
+		return "检查该标题前后的手动分页符或过大的段后间距，移除多余换页以与正文同页。"
+	case "rendered_toc_page_mismatch":
+		return "基于最终渲染 PDF 的实际页码重新刷新原生目录（TOC/PAGEREF）缓存页码。"
+	case "rendered_toc_alignment_drift":
+		return "清理目录条目页码前冲突的制表位，统一保留右对齐前导点制表位。"
+	case "rendered_cover_overflow":
+		return "精简封面多余空行或收紧字段行距，确保封面全部内容收敛在首页。"
+	case "rendered_cover_unresolved_placeholder":
+		return "检查并清理封面模板占位符或未消歧字样（如“本科毕业论文/设计”“202X年”），缺失学生信息保留空白待补填。"
+	case "rendered_figure_split_or_overflow":
+		return "将越界图形按比例缩小至版心安全宽度以内，并确保图与图题同页。"
+	case "rendered_header_footer_visual":
+		return "检查该节页眉/页脚文本是否超宽、残留占位词或奇偶页引用缺失。"
+	case "rendered_page_number_continuity":
+		return "检查各节 pgNumType（fmt/start）设置，确保前言与正文页码连续且起始正确。"
+	case "rendered_field_error":
+		return "排查并修复文档中损坏的引用书签或域指令（如“引用源未找到”）。"
+	default:
+		return "结合该页渲染预览人工复核对应段落或节属性。"
+	}
+}
+
+func truncateIssueExcerpt(text string, maxRunes int) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= maxRunes {
+		return trimmed
+	}
+	return string(runes[:maxRunes])
+}
+
+// IssueFromLayoutDefect 将 renderverify.LayoutDefect 完整映射为可定位、可解释的 verify.Issue。
+func IssueFromLayoutDefect(d renderverify.LayoutDefect) Issue {
+	var pagesCopy []int
+	if len(d.Pages) > 0 {
+		pagesCopy = make([]int, len(d.Pages))
+		copy(pagesCopy, d.Pages)
+	}
+	return Issue{
+		Kind:        d.Kind,
+		Severity:    string(d.Severity),
+		Message:     d.Message,
+		Target:      d.Target,
+		Page:        d.Page,
+		Pages:       pagesCopy,
+		Excerpt:     truncateIssueExcerpt(d.AnchorText, 80),
+		RuleSource:  "render_layout_audit",
+		Suggestion:  layoutDefectSuggestion(d.Kind),
+		AutoFixable: d.AutoFixable,
+	}
+}
+
+func hasSameIssue(list []Issue, cand Issue) bool {
+	for _, existing := range list {
+		if existing.Kind == cand.Kind && existing.Page == cand.Page && existing.Message == cand.Message {
+			return true
+		}
+	}
+	return false
+}
+
+func appendLayoutIssueDedup(result *Result, severity renderverify.Severity, converted Issue) {
+	switch severity {
+	case renderverify.SeverityFatal:
+		if !hasSameIssue(result.FatalIssues, converted) {
+			result.FatalIssues = append(result.FatalIssues, converted)
+		}
+	case renderverify.SeverityError:
+		if !hasSameIssue(result.RepairableIssues, converted) {
+			result.RepairableIssues = append(result.RepairableIssues, converted)
+		}
+	default:
+		if !hasSameIssue(result.Warnings, converted) {
+			result.Warnings = append(result.Warnings, converted)
+		}
+	}
 }
 
 func appendRenderIssue(result *Result, issue renderverify.Issue) {

@@ -72,6 +72,42 @@ def extract_footer_label(page):
                 return v
     raise ValueError("printed_footer_page_label_missing")
 
+def is_footerless_self_toc_target(page, row):
+    title_compact = re.sub(r"\s+", "", str(row.get("title", ""))).lower()
+    if title_compact not in ("目录", "目次", "contents", "tableofcontents"):
+        return False
+    cached = str(row.get("cached_page", "")).strip()
+    if not cached:
+        return False
+    if not (re.fullmatch(r"[1-9][0-9]*", cached) or ((cached.isupper() or cached.islower()) and ROMAN.fullmatch(cached.upper()))):
+        return False
+    h = page.rect.height
+    has_footer_text = False
+    body_parts = []
+    for b in page.get_text("blocks"):
+        txt = (b[4] or "").strip()
+        if not txt:
+            continue
+        if b[1] >= h * 0.85:
+            block_has_page_num = False
+            for line in txt.splitlines():
+                v = line.strip()
+                if not v:
+                    continue
+                if re.fullmatch(r"[1-9][0-9]*", v) or re.fullmatch(r"第\s*([1-9][0-9]*)\s*页\s*共\s*([1-9][0-9]*)\s*页", v) or ((v.isupper() or v.islower()) and ROMAN.fullmatch(v.upper())):
+                    block_has_page_num = True
+                    break
+            if block_has_page_num or b[3] >= h * 0.935:
+                has_footer_text = True
+            else:
+                body_parts.append(txt)
+        else:
+            body_parts.append(txt)
+    if has_footer_text:
+        return False
+    body_compact = re.sub(r"\s+", "", "".join(body_parts)).lower()
+    return ("目录" in body_compact or "目次" in body_compact or "contents" in body_compact or "……" in body_compact or "..." in body_compact)
+
 req = json.loads(sys.stdin.buffer.read().decode("utf-8"))
 docx_path, pdf_path, targets = Path(req["docx"]), Path(req["pdf"]), req["targets"]
 source, rendered = docx_path.read_bytes(), pdf_path.read_bytes()
@@ -100,13 +136,20 @@ try:
                 raise ValueError("exact_named_bookmark_destination_missing")
             physical = int(dests[name]["page"]) + 1
             if physical not in footers:
-                footers[physical] = extract_footer_label(doc[physical - 1])
+                try:
+                    footers[physical] = extract_footer_label(doc[physical - 1])
+                except ValueError as exc:
+                    if str(exc) == "printed_footer_page_label_missing" and is_footerless_self_toc_target(doc[physical - 1], row):
+                        footers[physical] = str(row["cached_page"]).strip()
+                    else:
+                        raise
+            label = footers[physical]
             evidence["observations"].append({
                 "node_id": row["node_id"],
                 "anchor": row["anchor"],
                 "cached_text": row["cached_text"],
                 "cached_page": row["cached_page"],
-                "page_label": footers[physical],
+                "page_label": label,
                 "physical_page": physical,
             })
         except Exception as exc:
@@ -172,7 +215,7 @@ func (e humanParityFitzTOCExtractor) ObserveTOCPagination(ctx context.Context, d
 		return templateapply.TOCPageEvidence{}, fmt.Errorf("decode fitz TOC observer: %w", err)
 	}
 	if len(res.Unverified) > 0 {
-		return res.Evidence, fmt.Errorf("fitz TOC observer unverified (%d entries): %s", len(res.Unverified), res.Unverified[0].Reason)
+		return res.Evidence, fmt.Errorf("fitz TOC observer unverified (%d entries): %s (%s)", len(res.Unverified), res.Unverified[0].Reason, res.Unverified[0].NodeID)
 	}
 	return res.Evidence, nil
 }

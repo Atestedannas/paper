@@ -3,6 +3,8 @@ package workflow
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/paper-format-checker/backend/internal/core/verify"
@@ -176,4 +178,124 @@ func stringContains(got, want string) bool {
 		}
 	}
 	return false
+}
+
+type mutatingPatchWriter struct {
+	content []byte
+	err     error
+}
+
+func (w *mutatingPatchWriter) Apply(_ context.Context, path string) error {
+	if err := os.WriteFile(path, w.content, 0644); err != nil {
+		return err
+	}
+	return w.err
+}
+
+func TestLoopControllerRollsBackWhenPatchIntroducesFatalIssue(t *testing.T) {
+	tmp := t.TempDir()
+	outPath := filepath.Join(tmp, "doc.docx")
+	orig := []byte("original-clean-bytes")
+	if err := os.WriteFile(outPath, orig, 0644); err != nil {
+		t.Fatalf("write orig: %v", err)
+	}
+	verifier := &sequenceVerifier{results: []verify.Result{
+		{Passed: false, RepairableIssues: []verify.Issue{{Kind: "table_three_line_format", Severity: "error", Target: "word/document.xml"}}},
+		{Passed: false, FatalIssues: []verify.Issue{{Kind: "docx_open", Severity: "fatal", Target: outPath}}},
+	}}
+	writer := &mutatingPatchWriter{content: []byte("corrupted-by-patch")}
+
+	res, err := NewLoopController(nil, writer, verifier).Run(context.Background(), RunInput{OutputPath: outPath})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if !res.RolledBack || res.RollbackReason != "patch_introduced_fatal_issues" {
+		t.Fatalf("expected rollback for fatal issue, got %+v", res)
+	}
+	if res.Status != StatusManualReview {
+		t.Fatalf("Status = %s, want %s", res.Status, StatusManualReview)
+	}
+	if len(res.VerifyResult.FatalIssues) != 0 {
+		t.Fatalf("expected restored VerifyResult without fatal issues, got %+v", res.VerifyResult.FatalIssues)
+	}
+	after, err := os.ReadFile(outPath)
+	if err != nil || string(after) != string(orig) {
+		t.Fatalf("file not rolled back: got=%q err=%v", string(after), err)
+	}
+}
+
+func TestLoopControllerRollsBackWhenPatchIncreasesRepairableIssues(t *testing.T) {
+	tmp := t.TempDir()
+	outPath := filepath.Join(tmp, "doc.docx")
+	orig := []byte("original-bytes-v1")
+	if err := os.WriteFile(outPath, orig, 0644); err != nil {
+		t.Fatalf("write orig: %v", err)
+	}
+	verifier := &sequenceVerifier{results: []verify.Result{
+		{Passed: false, RepairableIssues: []verify.Issue{{Kind: "font", Severity: "error", Target: "word/document.xml"}}},
+		{Passed: false, RepairableIssues: []verify.Issue{
+			{Kind: "font", Severity: "error", Target: "word/document.xml"},
+			{Kind: "spacing", Severity: "error", Target: "word/document.xml"},
+		}},
+	}}
+	writer := &mutatingPatchWriter{content: []byte("worse-bytes-v2")}
+
+	res, err := NewLoopController(nil, writer, verifier).Run(context.Background(), RunInput{OutputPath: outPath})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if !res.RolledBack || res.RollbackReason != "patch_increased_repairable_issues" {
+		t.Fatalf("expected rollback for increased repairable issues, got %+v", res)
+	}
+	if res.Status != StatusManualReview {
+		t.Fatalf("Status = %s, want %s", res.Status, StatusManualReview)
+	}
+	after, err := os.ReadFile(outPath)
+	if err != nil || string(after) != string(orig) {
+		t.Fatalf("file not rolled back: got=%q err=%v", string(after), err)
+	}
+}
+
+func TestLoopControllerRollsBackOnPatchErrorAndKeepsProgressOnPass(t *testing.T) {
+	tmp := t.TempDir()
+	// 1. 补丁报错时自动回滚脏字节
+	errPath := filepath.Join(tmp, "err.docx")
+	orig := []byte("orig-before-error")
+	if err := os.WriteFile(errPath, orig, 0644); err != nil {
+		t.Fatalf("write orig: %v", err)
+	}
+	patchErr := errors.New("boom")
+	verifierErr := &sequenceVerifier{results: []verify.Result{
+		{Passed: false, RepairableIssues: []verify.Issue{{Kind: "table_three_line_format", Target: "word/document.xml"}}},
+	}}
+	resErr, err := NewLoopController(nil, &mutatingPatchWriter{content: []byte("dirty"), err: patchErr}, verifierErr).Run(context.Background(), RunInput{OutputPath: errPath})
+	if !errors.Is(err, patchErr) {
+		t.Fatalf("expected patch error, got %v", err)
+	}
+	if !resErr.RolledBack || resErr.RollbackReason != "patch_apply_error" {
+		t.Fatalf("expected rollback on patch error, got %+v", resErr)
+	}
+	if after, rerr := os.ReadFile(errPath); rerr != nil || string(after) != string(orig) {
+		t.Fatalf("expected file restored on error: got=%q err=%v", string(after), rerr)
+	}
+
+	// 2. 补丁通过时保留新字节且不触发回滚
+	okPath := filepath.Join(tmp, "ok.docx")
+	if err := os.WriteFile(okPath, []byte("before"), 0644); err != nil {
+		t.Fatalf("write before: %v", err)
+	}
+	verifierOK := &sequenceVerifier{results: []verify.Result{
+		{Passed: false, RepairableIssues: []verify.Issue{{Kind: "even_headers_not_enabled", Target: "word/settings.xml"}}},
+		{Passed: true},
+	}}
+	resOK, err := NewLoopController(nil, &mutatingPatchWriter{content: []byte("after-fixed")}, verifierOK).Run(context.Background(), RunInput{OutputPath: okPath})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if resOK.RolledBack || resOK.Status != StatusVerifiedPass {
+		t.Fatalf("expected pass without rollback, got %+v", resOK)
+	}
+	if after, rerr := os.ReadFile(okPath); rerr != nil || string(after) != "after-fixed" {
+		t.Fatalf("expected fixed bytes preserved: got=%q err=%v", string(after), rerr)
+	}
 }

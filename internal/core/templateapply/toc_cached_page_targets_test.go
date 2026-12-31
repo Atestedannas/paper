@@ -73,3 +73,27 @@ func TestInspectActualTOCPageCacheDenominator(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInspectTOCPageCachesAllowsWhitespaceRunBeforePageRef(t *testing.T) {
+	makeDoc := func(gapText string) string {
+		return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+			`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>` +
+			`<w:p w14:paraId="7BE0AA18"><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>` +
+			`<w:hyperlink w:anchor="_Toc1"><w:r><w:t>摘要</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t xml:space="preserve">` + gapText + `</w:t></w:r>` +
+			`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _Toc1 \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>VIII</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink>` +
+			`<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>` +
+			`<w:p w14:paraId="11111111"><w:bookmarkStart w:id="1" w:name="_Toc1"/><w:r><w:t>摘要</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>` +
+			`</w:body></w:document>`
+	}
+	okTargets, err := InspectTOCPageCaches(makeDoc(" "))
+	if err != nil || len(okTargets) != 1 || okTargets[0].ReviewReason != "" {
+		t.Fatalf("whitespace spacer before PAGEREF should be accepted, got targets=%+v err=%v", okTargets, err)
+	}
+	if okTargets[0].CachedPage != "VIII" {
+		t.Fatalf("expected CachedPage=VIII, got %q", okTargets[0].CachedPage)
+	}
+	badTargets, err := InspectTOCPageCaches(makeDoc("12"))
+	if err != nil || len(badTargets) != 1 || !strings.Contains(badTargets[0].ReviewReason, "ambiguous") {
+		t.Fatalf("non-empty literal before PAGEREF must still be rejected as ambiguous, got targets=%+v err=%v", badTargets, err)
+	}
+}

@@ -109,3 +109,72 @@ func TestRepairIsolatedHeadingPagesStrictAnchorMatching(t *testing.T) {
 		t.Fatalf("short anchor must not hit T2 or T3: %s", got)
 	}
 }
+
+func TestBilingualFigureCaptionAndEnglishSubfigKeepNextChain(t *testing.T) {
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:drawing><wp:inline><wp:extent cx="4000000" cy="2500000"/></wp:inline></w:drawing></w:r></w:p>` +
+		`<w:p><w:r><w:t>Negative  order component</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>图2-9 内环电流控制器结构图</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>Figure 2-9 Inner loop current controller structure diagram</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>后续正文段落。</w:t></w:r></w:p>` +
+		`<w:sectPr/></w:body></w:document>`
+
+	got, changed := bindCaptionAndFigureKeepNext(doc, nil)
+	if changed < 3 {
+		t.Fatalf("expected keepNext on image, English subfig label, and CN caption; changed=%d", changed)
+	}
+	elems := templateProfileDocElementPattern.FindAllString(got, -1)
+	for i := 0; i <= 2; i++ {
+		if !strings.Contains(elems[i], `<w:keepNext/>`) {
+			t.Fatalf("elem[%d] missing keepNext after table_format: %s", i, elems[i])
+		}
+	}
+	if strings.Contains(elems[3], `<w:keepNext/>`) {
+		t.Fatalf("last English caption must not force keepNext to following body: %s", elems[3])
+	}
+
+	// 验证 RepairOrphanCaptions 能跨中文图题与英文子图注回溯到图片并全部补齐 keepNext
+	repaired, rChanges := repairOrphanCaptionsInXML(doc, []string{"Figure 2-9 Inner loop current controller"})
+	if rChanges < 3 {
+		t.Fatalf("expected RepairOrphanCaptions to scale/pin across bilingual caption chain, changes=%d", rChanges)
+	}
+	rElems := templateProfileDocElementPattern.FindAllString(repaired, -1)
+	for i := 0; i <= 2; i++ {
+		if !strings.Contains(rElems[i], `<w:keepNext/>`) {
+			t.Fatalf("repaired elem[%d] missing keepNext: %s", i, rElems[i])
+		}
+	}
+}
+
+func TestRepairHeaderFooterIndentationAndSpacingAndCoverOverflow(t *testing.T) {
+	// 1. 封面溢出压缩：保留首个空段并压缩行距至 160，删除多余连续空段，保留 sectPr
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>本科毕业论文</w:t></w:r></w:p>` +
+		`<w:p><w:pPr><w:spacing w:line="360"/></w:pPr></w:p>` +
+		`<w:p/>` +
+		`<w:p/>` +
+		`<w:p><w:r><w:t>2026年5月</w:t></w:r><w:pPr><w:sectPr/></w:pPr></w:p>` +
+		`<w:p><w:r><w:t>正文</w:t></w:r></w:p><w:p/><w:p/><w:sectPr/></w:body></w:document>`
+	repaired, changes := repairCoverOverflowInXML(doc)
+	if changes != 3 {
+		t.Fatalf("repairCoverOverflowInXML() changes = %d, want 3 (1 compressed + 2 deleted); got=%s", changes, repaired)
+	}
+	if !strings.Contains(repaired, `w:line="160"`) || !strings.Contains(repaired, `<w:sectPr/>`) {
+		t.Fatalf("expected compressed single blank and preserved sectPr: %s", repaired)
+	}
+	if !strings.Contains(repaired, `<w:p><w:r><w:t>正文</w:t></w:r></w:p><w:p/><w:p/>`) {
+		t.Fatalf("body blanks must NOT be touched: %s", repaired)
+	}
+
+	// 2. 居中页眉/页脚显式归零缩进
+	hdr := `<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>测试页眉</w:t></w:r></w:p></w:hdr>`
+	fixedHdr := normalizeCenteredRunningParagraphsXML(hdr)
+	for _, want := range []string{`w:firstLine="0"`, `w:firstLineChars="0"`, `w:left="0"`, `w:right="0"`, `w:line="240"`} {
+		if !strings.Contains(fixedHdr, want) {
+			t.Errorf("centered header missing %s: %s", want, fixedHdr)
+		}
+	}
+	if again := normalizeCenteredRunningParagraphsXML(fixedHdr); again != fixedHdr {
+		t.Errorf("expected idempotent centered header normalization, got diff:\n%s\nvs\n%s", fixedHdr, again)
+	}
+}

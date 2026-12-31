@@ -193,7 +193,11 @@ func NormalizeDocumentStructureToTemplate(
 			continue
 
 		case "wild_blank":
-			// 丢弃正文内多余野生空回车；若原段携带 sectPr 且紧接有正文则保留空分节载体以免丢节（后续阶段会再重构章节分节）
+			// 丢弃正文内多余野生空回车；若原段携带媒体/对象/公式/分节载体则原样保留，严禁吞掉 Visio/OLE 等无文本节点
+			if strings.Contains(raw, "<w:object") || strings.Contains(raw, "<w:drawing") || strings.Contains(raw, "<w:pict") || strings.Contains(raw, "<m:oMath") || strings.Contains(raw, "<w:sectPr") {
+				outElems = append(outElems, raw)
+				continue
+			}
 			report.RemovedWildBlanks++
 			continue
 
@@ -968,6 +972,8 @@ func ensureDocXMLStandardNamespaces(docXML string) string {
 		{"xmlns:v=", ` xmlns:v="urn:schemas-microsoft-com:vml"`},
 		{"xmlns:r=", ` xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"`},
 		{"xmlns:w14=", ` xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"`},
+		{"xmlns:o=", ` xmlns:o="urn:schemas-microsoft-com:office:office"`},
+		{"xmlns:w10=", ` xmlns:w10="urn:schemas-microsoft-com:office:word"`},
 	} {
 		if !strings.Contains(tag, ns.key) {
 			extra.WriteString(ns.decl)
@@ -987,6 +993,33 @@ func skelTextQuick(fragment string) string {
 		}
 	}
 	return b.String()
+}
+
+var coverBannerDisambiguateVariants = []string{
+	"本科毕业论文/设计",
+	"本科毕业论文 / 设计",
+	"本科毕业论文（设计）",
+	"本科毕业论文(设计)",
+}
+
+// disambiguateCoverBannerParagraph 将封面短标题中的“本科毕业论文/设计”等歧义字样就地收口为“本科毕业论文”，
+// 与 resolveStaticTemplateHeaderText 页眉判定保持一致，并完整保留原段落及各 run 的格式属性。
+func disambiguateCoverBannerParagraph(paraXML string) (string, string, string, bool) {
+	return rewriteSimpleParagraphPreservingBookmarks(paraXML, func(vis string) (string, bool) {
+		trimmed := strings.TrimSpace(vis)
+		if trimmed == "" || len([]rune(trimmed)) > 36 {
+			return vis, false
+		}
+		for _, v := range coverBannerDisambiguateVariants {
+			if strings.Contains(trimmed, v) {
+				next := strings.ReplaceAll(trimmed, v, "本科毕业论文")
+				if next != trimmed {
+					return next, true
+				}
+			}
+		}
+		return vis, false
+	})
 }
 
 // PolishInPlaceParagraphsPreservingCount 在不增减任何顶层段落数量的前提下，就地完成：
@@ -1055,6 +1088,14 @@ func PolishInPlaceParagraphsPreservingCount(
 		case "cover_region", "declaration_region":
 			if n.NodeType == "paragraph" && n.HasMedia {
 				cur = centerFigureCanvasParagraphOnly(cur, true)
+			}
+			if n.NodeType == "paragraph" && strings.TrimSpace(n.Text) != "" {
+				if nextXML, before, after, changed := disambiguateCoverBannerParagraph(cur); changed {
+					cur = nextXML
+					rewrites = append(rewrites, NumberingRewrite{
+						Before: before, After: after, Reason: "cover_banner_disambiguate",
+					})
+				}
 			}
 			if !coverHasSectPr && i == lastCoverParaIdx && n.NodeType == "paragraph" {
 				cur = attachSectPrIntoParagraph(cur, buildCleanCoverSectPr(profile))

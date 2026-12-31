@@ -79,3 +79,32 @@ func TestAlignNumberingAndCaptionsPreservesBookmarksAndSyncsCrossRefs(t *testing
 		}
 	}
 }
+
+func TestAlignContinuationTableCaptionSeparator(t *testing.T) {
+	docXML := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    <w:p w14:paraId="T1"><w:r><w:t>表3-1 样本分布</w:t></w:r></w:p>
+    <w:p w14:paraId="TC1"><w:r><w:t>续表3-1 样本分布</w:t></w:r></w:p>
+    <w:p w14:paraId="B1"><w:r><w:t>详细数据见表3-1。</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+	prof := &templateprofile.Profile{RulePack: templateprofile.RulePack{CaptionSeparator: "."}}
+	assigns := []roleclassify.Assignment{
+		{NodeID: "p:T1", Index: 0, Role: "table_caption"},
+		{NodeID: "p:TC1", Index: 1, Role: "table_caption"},
+		{NodeID: "p:B1", Index: 2, Role: "body"},
+	}
+	aligned, rewrites := AlignNumberingAndCaptionsInDocumentXML(docXML, prof, assigns)
+	if len(rewrites) != 3 {
+		t.Fatalf("expected 3 rewrites, got %d: %+v", len(rewrites), rewrites)
+	}
+	for _, want := range []string{`>表3.1 样本分布</w:t>`, `>续表3.1 样本分布</w:t>`, `详细数据见表3.1。`} {
+		if !strings.Contains(aligned, want) {
+			t.Errorf("missing %q in:\n%s", want, aligned)
+		}
+	}
+	if _, again := AlignNumberingAndCaptionsInDocumentXML(aligned, prof, assigns); len(again) != 0 {
+		t.Fatalf("expected idempotent 0 rewrites, got %+v", again)
+	}
+}

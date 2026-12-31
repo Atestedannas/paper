@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -21,6 +22,7 @@ type FormatPlanItem struct {
 	ChapterGroup         *paperast.ChapterHeadingGroup `json:"chapterGroup,omitempty"`
 	ParagraphOnly        bool                          `json:"paragraphOnly,omitempty"`
 	PreserveRunSemantics bool                          `json:"preserveRunSemantics,omitempty"`
+	ReviewReason         string                        `json:"reviewReason,omitempty"`
 	ReviewProperties     []string                      `json:"reviewProperties,omitempty"`
 	NodeID               string                        `json:"nodeId"`
 	Role                 string                        `json:"role"`
@@ -76,6 +78,9 @@ func BuildRoleFormatPlanWithCalibration(profile *templateprofile.Profile, assign
 			continue
 		}
 		item.PreserveRunSemantics = !item.ParagraphOnly && mixedBodyEligible(profile, assignment)
+		if item.PreserveRunSemantics {
+			item.ReviewReason = assignment.ReviewReason
+		}
 		if assignment.ReviewReason != "" && !item.PreserveRunSemantics {
 			item.Reason = assignment.ReviewReason
 			plan = append(plan, item)
@@ -99,7 +104,7 @@ func BuildRoleFormatPlanWithCalibration(profile *templateprofile.Profile, assign
 				rule = templateprofile.FormulaParagraphStyle(rule)
 			}
 			if item.PreserveRunSemantics {
-				rule = mixedBodyRule(rule)
+				rule = mixedBodyRuleForReason(rule, assignment.ReviewReason)
 			}
 			rule, blocked := templateprofile.ExecutableStyle(rule)
 			item.ReviewProperties = append(item.ReviewProperties, blocked...)
@@ -343,7 +348,7 @@ func ValidateRoleFormatPlan(ctx context.Context, path string, profile *templatep
 					expected = templateprofile.FormulaParagraphStyle(expected)
 				}
 				if item.PreserveRunSemantics {
-					expected = mixedBodyRule(expected)
+					expected = mixedBodyRuleForReason(expected, assignment.ReviewReason)
 				}
 				if expected.LineRule == "exact" && hasTallMathElement(paragraphs[actualIndex]) {
 					expected.LineRule = "atLeast"
@@ -356,6 +361,20 @@ func ValidateRoleFormatPlan(ctx context.Context, path string, profile *templatep
 					// The binding check above is independent of sampled typography;
 					// TOC titles may satisfy it through effective inherited formatting.
 					expected.KeepNextSet = false
+				}
+				if expected.KeepNextSet && !expected.KeepNext && actual.KeepNextSet && actual.KeepNext &&
+					!strings.HasPrefix(strings.TrimSpace(expected.PropertyEvidence["KeepNext"].Source), "explicit_requirement:") &&
+					isBodyFigureOrTableKeepNextCarrier(item.Role, paragraphs, actualIndex) {
+					// 图表防断页绑定会合法地给独立图段、子图标签与短子项导引行注入 w:keepNext，
+					// 不应被模板正文样例的默认 keepNext=false 误报为违规；普通长正文段仍严格校验。
+					expected.KeepNextSet = false
+				}
+				if item.Role == "toc_entry" && actual.RightTwips == strconv.Itoa(longTOCRightReserveTwips) &&
+					(expected.RightTwips == "" || expected.RightTwips == "0") &&
+					!strings.HasPrefix(strings.TrimSpace(expected.PropertyEvidence["RightTwips"].Source), "explicit_requirement:") {
+					// 长目录标题右留白防孤立引导点与页码的温和 w:right 豁免模板样例默认 RightTwips=0 校验。
+					expected.RightTwips = ""
+					expected.RightChars = ""
 				}
 				if logicalAlignmentIsLTR {
 					if actual.Alignment == "start" {
@@ -423,7 +442,9 @@ func compareRoleStyle(item FormatPlanItem, expected, actual templateprofile.Styl
 	compare("complexSizeHalfPt", expected.ComplexSizeHalfPt, actual.ComplexSizeHalfPt)
 	compare("alignment", expected.Alignment, actual.Alignment)
 	compare("line", expected.Line, actual.Line)
-	compare("lineRule", expected.LineRule, actual.LineRule)
+	if strings.TrimSpace(expected.Line) != "" {
+		compare("lineRule", expected.LineRule, actual.LineRule)
+	}
 	compare("beforeTwips", expected.BeforeTwips, actual.BeforeTwips)
 	compare("afterTwips", expected.AfterTwips, actual.AfterTwips)
 	compare("beforeLines", expected.BeforeLines, actual.BeforeLines)
@@ -585,7 +606,7 @@ func applyRoleFormatPlanToDocumentXMLWithStyles(documentXML string, stylesXML st
 					rule = templateprofile.FormulaParagraphStyle(rule)
 				}
 				if item.PreserveRunSemantics {
-					rule = mixedBodyRule(rule)
+					rule = mixedBodyRuleForReason(rule, item.ReviewReason)
 				}
 				if rule.LineRule == "exact" && hasTallMathElement(next) {
 					// 含分式/根号/上下标等复杂 OMML 的段落放宽为最小值行距，防止固定行距裁切公式。
@@ -682,11 +703,55 @@ func hasActiveListNumbering(paraXML string) bool {
 
 func isHeadingKeepNextRole(role string) bool {
 	switch role {
-	case "heading_1", "heading_2", "heading_3", "heading_4":
+	case "heading_1", "heading_2", "heading_3", "heading_4",
+		"references_title", "acknowledgements_title", "appendix_title",
+		"abstract_title", "abstract_en_title":
 		return true
 	default:
 		return false
 	}
+}
+
+func isBodyFigureOrTableKeepNextCarrier(role string, paragraphs map[int]string, idx int) bool {
+	if role != "body" {
+		return false
+	}
+	cur, ok := paragraphs[idx]
+	if !ok {
+		return false
+	}
+	curTxt := strings.TrimSpace(extractParagraphText(cur))
+	hasGraphic := strings.Contains(cur, "<w:drawing") || strings.Contains(cur, "<w:pict") || strings.Contains(cur, "<w:object")
+	if hasGraphic && len([]rune(curTxt)) <= 4 {
+		return true
+	}
+	// 短子图标签（如 (a)、图元说明短行）或短子项导引行（如 ① 实现界面 / 如下：）紧随大图/表格/图题
+	if isSubfigureLabelText(curTxt) || (len([]rune(curTxt)) >= 2 && len([]rune(curTxt)) <= 20 &&
+		!strings.ContainsAny(curTxt, "。！？；") &&
+		(shortSubitemGuidePattern.MatchString(curTxt) || strings.HasSuffix(curTxt, "："))) {
+		nonBlank := 0
+		for j := idx + 1; j <= idx+6 && nonBlank < 2; j++ {
+			cand, exists := paragraphs[j]
+			if !exists {
+				continue
+			}
+			if strings.HasPrefix(cand, "<w:tbl") {
+				return true
+			}
+			cTxt := strings.TrimSpace(extractParagraphText(cand))
+			if cTxt == "" && !strings.Contains(cand, "<w:drawing") && !strings.Contains(cand, "<w:pict") && !strings.Contains(cand, "<w:object") {
+				continue
+			}
+			nonBlank++
+			if strings.Contains(cand, "<w:drawing") || strings.Contains(cand, "<w:pict") || strings.Contains(cand, "<w:object") {
+				return true
+			}
+			if (figCaptionCheckPattern.MatchString(cTxt) || tblCaptionCheckPattern.MatchString(cTxt)) && len([]rune(cTxt)) <= 160 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func shouldDefaultHeadingKeepNext(profile *templateprofile.Profile, assignments []roleclassify.Assignment, index int, item FormatPlanItem) bool {

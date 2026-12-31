@@ -141,6 +141,40 @@ func TestNormalizeDisplayFormulaTabStopsAndIdempotence(t *testing.T) {
 	}
 }
 
+func TestNormalizeDisplayFormulaFakeSpacesConvertedToTabsAndIdempotent(t *testing.T) {
+	profile := &templateprofile.Profile{
+		PageSetup: templateprofile.PageSetupRule{
+			PageWidthTwips:   "11906",
+			MarginLeftTwips:  "1701",
+			MarginRightTwips: "1701",
+		},
+	}
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>` +
+		`<w:p w14:paraId="FS1"><w:pPr><w:jc w:val="center"/></w:pPr><m:oMathPara><m:oMath><m:r><m:t>y=ax+b</m:t></m:r></m:oMath></m:oMathPara><w:r><w:t xml:space="preserve">          (3-1)</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+
+	got, changed, rewrites := NormalizeDisplayFormulaTabStopsInDocumentXMLWithRewrites(docXML, profile, nil)
+	if changed != 1 {
+		t.Fatalf("changed = %d, want 1", changed)
+	}
+	if strings.Count(got, "<w:tab/>") != 2 {
+		t.Fatalf("expected 2 <w:tab/> (center + right), got: %s", got)
+	}
+	if !strings.Contains(got, `<w:jc w:val="left"/>`) || !strings.Contains(got, `<w:t>(3-1)</w:t>`) {
+		t.Fatalf("expected left alignment for tab stops and clean (3-1), got: %s", got)
+	}
+	if len(rewrites) != 0 {
+		t.Fatalf("expected no rewrite ledger when trimmed plain text is unchanged, got %+v", rewrites)
+	}
+	if paragraphPlainText(got) != "(3-1)" {
+		t.Fatalf("expected visible formula number preserved as (3-1), got %q", paragraphPlainText(got))
+	}
+	// 幂等复检
+	if got2, again, rewrites2 := NormalizeDisplayFormulaTabStopsInDocumentXMLWithRewrites(got, profile, nil); again != 0 || got2 != got || len(rewrites2) != 0 {
+		t.Fatalf("expected idempotent 0 changes on second pass, got %d / %v", again, rewrites2)
+	}
+}
+
 func TestMathTypeOLEFormulaTabStopsAndExactLineRelaxation(t *testing.T) {
 	profile := &templateprofile.Profile{
 		PageSetup: templateprofile.PageSetupRule{

@@ -349,6 +349,7 @@ func EnforceDocumentTree(nodes []paperast.Node) []paperast.Node {
 	result := append([]paperast.Node(nil), nodes...)
 	section, sectionRank := "cover", 0
 	var headings []paperast.Node
+	var lastAcceptedHeading *paperast.Node
 	for i := range result {
 		node := &result[i]
 		if node.NodeType != "paragraph" || (node.SourcePart != "" && node.SourcePart != "word/document.xml") {
@@ -362,6 +363,7 @@ func EnforceDocumentTree(nodes []paperast.Node) []paperast.Node {
 		}
 		if nextSection != section {
 			headings = nil
+			lastAcceptedHeading = nil
 		}
 		section, sectionRank = nextSection, nextRank
 		if node.SemanticRole == "heading" {
@@ -376,13 +378,32 @@ func EnforceDocumentTree(nodes []paperast.Node) []paperast.Node {
 			for parentCount > 0 && headings[parentCount-1].LogicalLevel >= level {
 				parentCount--
 			}
-			if level < 1 || level > 4 || level > 1 && (parentCount == 0 || headings[parentCount-1].LogicalLevel != level-1) {
+			if level < 1 || level > 4 {
 				invalidateTreeNode(node, "tree:missing_heading_parent")
 				continue
 			}
+			skippedOK := false
+			if level > 1 && (parentCount == 0 || headings[parentCount-1].LogicalLevel != level-1) {
+				// 放行两类真实高频合规场景：
+				// 1. 已有合法上层父标题且编号合法起始/连续递增的跳级（如 1 绪论 -> 1.1.1 -> 1.1.2）；
+				// 2. 附录区内的规范附录子标题（如 A.1 实验补充数据）。
+				if parentCount > 0 && isValidSkippedHeading(*node, headings[parentCount-1], lastAcceptedHeading) {
+					node.Evidence = append(node.Evidence, "tree:skipped_level_preserved")
+					skippedOK = true
+				} else if section == "appendix" && level == 2 && isAppendixSubheadingText(node.Text) {
+					node.Evidence = append(node.Evidence, "tree:appendix_subheading_preserved")
+				} else {
+					invalidateTreeNode(node, "tree:missing_heading_parent")
+					continue
+				}
+			}
 			if parentCount > 0 && !matchingHeadingParent(headings[parentCount-1], *node) {
-				invalidateTreeNode(node, "tree:number_parent_conflict")
-				continue
+				if skippedOK || isValidSkippedHeading(*node, headings[parentCount-1], lastAcceptedHeading) {
+					// 已由跳级分支校验过父章号前缀一致且编号起始/连续合法
+				} else {
+					invalidateTreeNode(node, "tree:number_parent_conflict")
+					continue
+				}
 			}
 			headings = headings[:parentCount]
 			if parentCount > 0 {
@@ -390,6 +411,8 @@ func EnforceDocumentTree(nodes []paperast.Node) []paperast.Node {
 			}
 			node.SectionID = section
 			headings = append(headings, *node)
+			acceptedCopy := *node
+			lastAcceptedHeading = &acceptedCopy
 		} else if len(headings) > 0 && section == "body" && (node.SemanticRole == "body_paragraph" || node.SemanticRole == "table_caption" || node.SemanticRole == "figure_caption") {
 			node.ParentNodeID = headings[len(headings)-1].NodeID
 		}
@@ -435,6 +458,77 @@ func invalidateTreeNode(node *paperast.Node, evidence string) {
 		node.Confidence = 0.5
 	}
 	node.Evidence = append(node.Evidence, evidence)
+}
+
+func isValidSkippedHeading(node, parent paperast.Node, prevAccepted *paperast.Node) bool {
+	if parent.LogicalLevel < 1 || node.LogicalLevel <= parent.LogicalLevel {
+		return false
+	}
+	// 仅对具备原生 Word 标题样式/大纲级别/目录锚点强证据的跳级标题放行，避免把无样式孤立跳级误判为合法标题
+	hasStrongHeadingEvidence := false
+	for _, ev := range node.Evidence {
+		if ev == "ooxml:effective_outline_level" || ev == "ooxml:heading_style" || ev == "ooxml:toc_target" || strings.HasPrefix(ev, "toc_target:") {
+			hasStrongHeadingEvidence = true
+			break
+		}
+	}
+	if !hasStrongHeadingEvidence {
+		return false
+	}
+	pNum := headingNumber(parent)
+	cNum := headingNumber(node)
+	if len(pNum) == 0 || len(cNum) != node.LogicalLevel || len(cNum) <= len(pNum) {
+		return false
+	}
+	for i := range pNum {
+		if pNum[i] != cNum[i] {
+			return false
+		}
+	}
+	// 条件 1：合法跳级起点（跳级新增的各级编号全部为 1，例如 1 -> 1.1.1、2 -> 2.1.1）
+	allOnes := true
+	for i := len(pNum); i < len(cNum); i++ {
+		if strings.TrimSpace(cNum[i]) != "1" {
+			allOnes = false
+			break
+		}
+	}
+	if allOnes {
+		return true
+	}
+	// 条件 2：合法跳级连续兄弟（如 1.1.1 -> 1.1.2）
+	if prevAccepted != nil && prevAccepted.LogicalLevel == node.LogicalLevel {
+		prevNum := headingNumber(*prevAccepted)
+		if len(prevNum) == len(cNum) {
+			samePrefix := true
+			for i := 0; i < len(cNum)-1; i++ {
+				if prevNum[i] != cNum[i] {
+					samePrefix = false
+					break
+				}
+			}
+			if samePrefix {
+				prevLast, err1 := strconv.Atoi(strings.TrimSpace(prevNum[len(prevNum)-1]))
+				curLast, err2 := strconv.Atoi(strings.TrimSpace(cNum[len(cNum)-1]))
+				if err1 == nil && err2 == nil && curLast == prevLast+1 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isAppendixSubheadingText(text string) bool {
+	t := strings.TrimSpace(text)
+	if len(t) < 4 {
+		return false
+	}
+	// 匹配 A.1 ... 或 B.2 ... 或 附录A.1 ...
+	if t[0] >= 'A' && t[0] <= 'Z' && t[1] == '.' && t[2] >= '0' && t[2] <= '9' {
+		return true
+	}
+	return strings.HasPrefix(t, "附表") || strings.HasPrefix(t, "附图") || strings.HasPrefix(t, "附录")
 }
 
 // EffectiveAssignments reflects sequence arbitration, so the formatter never

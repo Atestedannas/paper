@@ -205,7 +205,7 @@ func normalizeInheritedIndentUnitsInPackage(
 					rule = templateprofile.FormulaParagraphStyle(rule)
 				}
 				if item.PreserveRunSemantics {
-					rule = mixedBodyRule(rule)
+					rule = mixedBodyRuleForReason(rule, item.ReviewReason)
 				}
 				if isListIndentProtectedRole(item.Role) && styleNumIdx.hasActiveListNumbering(elem) {
 					rule = stripIndentFieldsForListParagraph(rule)

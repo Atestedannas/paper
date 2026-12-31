@@ -27,10 +27,12 @@ type RunInput struct {
 }
 
 type RunResult struct {
-	Status       Status
-	VerifyResult verify.Result
-	Attempts     int
-	PatchSummary []string
+	Status         Status
+	VerifyResult   verify.Result
+	Attempts       int
+	PatchSummary   []string
+	RolledBack     bool
+	RollbackReason string
 }
 
 type PatchWriter interface {
@@ -39,6 +41,10 @@ type PatchWriter interface {
 
 type StagedPatchWriter interface {
 	ApplyStages(context.Context, string) ([]string, error)
+}
+
+type IssueAwarePatchWriter interface {
+	ApplyForIssues(context.Context, string, []verify.Issue) ([]string, error)
 }
 
 type Verifier interface {

@@ -172,3 +172,21 @@ func TestRealTemplateTableHeaderBoldExtraction(t *testing.T) {
 		}
 	}
 }
+
+func TestRealCQRWSTBuildExtractsTOCEntry2And3(t *testing.T) {
+	tplPath := filepath.Join("..", "..", "..", "uploads", "template.docx")
+	if _, err := os.Stat(tplPath); err != nil {
+		t.Skipf("uploads/template.docx unavailable: %v", err)
+	}
+	profile, err := Build(context.Background(), tplPath, Options{})
+	if err != nil {
+		t.Fatalf("Build(%s) failed: %v", tplPath, err)
+	}
+	t2, ok := profile.Styles["toc_entry_2"]
+	if !ok {
+		t.Fatalf("expected toc_entry_2 extracted from CQRWST template, got styles keys without toc_entry_2")
+	}
+	if t2.FontEastAsia != "宋体" || t2.FontSizeHalfPt != "21" || t2.Line != "360" || t2.LineRule != "auto" {
+		t.Fatalf("CQRWST toc_entry_2 = %+v, want 宋体/21/360(auto)", t2)
+	}
+}

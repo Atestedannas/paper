@@ -50,6 +50,21 @@ func RebuildManualTOCToNativeField(
 	settingsUpdated := ensurePackageUpdateFieldsOnOpen(pkg)
 
 	if nativeTOCFieldDetectPattern.MatchString(docXML) && !hasBrokenOrStaleTOCSDT(docXML) {
+		syncedXML, synced := syncNativeTOCOutlineLevels(docXML, profile, assignments)
+		dirtyXML, dirtyChanged := ensureNativeTOCFieldBeginDirty(syncedXML)
+		if dirtyChanged {
+			syncedXML = dirtyXML
+			synced++
+		}
+		if synced > 0 && syncedXML != docXML {
+			if err := pkg.Set(documentTarget, []byte(syncedXML)); err != nil {
+				return 0, assignments, err
+			}
+			if err := pkg.Write(path); err != nil {
+				return 0, assignments, err
+			}
+			return synced, assignments, nil
+		}
 		if settingsUpdated {
 			if err := pkg.Write(path); err != nil {
 				return 0, assignments, err
@@ -131,6 +146,9 @@ func RebuildManualTOCToNativeFieldInXML(
 	}
 	if nativeTOCFieldDetectPattern.MatchString(docXML) {
 		if !hasBrokenOrStaleTOCSDT(docXML) {
+			if updatedTOC, tocChanges := applyLongTOCRightReserveIndentInDocumentXML(docXML, profile); tocChanges > 0 {
+				return updatedTOC, tocChanges, assignments, true
+			}
 			return docXML, 0, assignments, false
 		}
 		docXML = unwrapBrokenTOCSDT(docXML)
@@ -285,7 +303,7 @@ func RebuildManualTOCToNativeFieldInXML(
 	// 构造原生 Word TOC 域段落组 + 保留原手敲目录区间内的任何分节符段落
 	tabPos := defaultTOCRightTabTwips(profile)
 	var tocBlock strings.Builder
-	tocBlock.WriteString(`<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p>`)
+	tocBlock.WriteString(`<w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p>`)
 
 	nextHexSeed := 0x0A100001
 	allocParaID := func() string {
@@ -299,9 +317,13 @@ func RebuildManualTOCToNativeFieldInXML(
 		}
 	}
 
+	allowLongTOCReserve := !tocProfileDeclaresRightIndent(profile)
 	for _, h := range headings {
 		pid := allocParaID()
 		pPrXML, rPrXML := buildTOCEntryStyleXML(profile, h.level, tabPos)
+		if allowLongTOCReserve && shouldApplyLongTOCRightReserve(h.title, pPrXML, rPrXML, tabPos) {
+			pPrXML = setTOCPPrRightReserve(pPrXML, longTOCRightReserveTwips)
+		}
 		tTag := `<w:t>` + html.EscapeString(h.title) + `</w:t>`
 		if strings.Contains(h.title, "  ") || strings.HasPrefix(h.title, " ") || strings.HasSuffix(h.title, " ") {
 			tTag = `<w:t xml:space="preserve">` + html.EscapeString(h.title) + `</w:t>`
@@ -332,16 +354,19 @@ func RebuildManualTOCToNativeFieldInXML(
 		patchedElements[tocTitleElemIdx] = inlineSectPrExtractPattern.ReplaceAllString(patchedElements[tocTitleElemIdx], "")
 	}
 
-	// 保留被替换区间内携带的 sectPr 分节符（启用按章动态页眉时由后续按章分节器统一管理）
-	if detachedTitleSect != "" && (profile == nil || !profile.RulePack.DynamicChapterHeader) {
-		tocBlock.WriteString(`<w:p><w:pPr>` + detachedTitleSect + `</w:pPr></w:p>`)
+	// 保留被替换区间内携带的 sectPr 分节符（即便后续启用按章动态页眉，也必须保留目录→正文闭合分节符，
+	// 防止未走按章分节器或 layout_render_gate 单独重建目录时丢失目录→正文分页边界导致第一章紧贴目录）。
+	lastPreservedSect := ""
+	if detachedTitleSect != "" {
+		lastPreservedSect = detachedTitleSect
 	}
-	if profile == nil || !profile.RulePack.DynamicChapterHeader {
-		for j := tocTitleElemIdx + 1; j < tocEndElemIdx; j++ {
-			if sect := extractInlineSectPrFromPara(patchedElements[j]); sect != "" {
-				tocBlock.WriteString(`<w:p><w:pPr>` + sect + `</w:pPr></w:p>`)
-			}
+	for j := tocTitleElemIdx + 1; j < tocEndElemIdx; j++ {
+		if sect := extractInlineSectPrFromPara(patchedElements[j]); sect != "" {
+			lastPreservedSect = sect
 		}
+	}
+	if lastPreservedSect != "" {
+		tocBlock.WriteString(`<w:p><w:pPr>` + lastPreservedSect + `</w:pPr></w:p>`)
 	}
 
 	// 重组完整 document.xml
@@ -485,17 +510,34 @@ func buildTOCEntryStyleXML(profile *templateprofile.Profile, level int, tabPos i
 	ascii := "Times New Roman"
 	csFont := "Times New Roman"
 	sz := "24" // 小四 12pt
+	szCs := ""
+	hasExplicitSzCs := false
 	line := "400"
 	lineRule := "exact"
 	jc := "both"
 	bold := false
-	leftChars := 0
-	explicitZeroIndent := false
-	if level == 2 {
-		leftChars = 200
-	} else if level >= 3 {
-		leftChars = 400
-	}
+	var (
+		leftChars         int
+		hasLeftChars      bool
+		leftTwips         string
+		hasLeftTwips      bool
+		rightChars        string
+		hasRightChars     bool
+		rightTwips        string
+		hasRightTwips     bool
+		firstLineChars    string
+		hasFirstLineChars bool
+		firstLineTwips    string
+		hasFirstLineTwips bool
+		widowControlSet   bool
+		widowControl      bool
+		keepLinesSet      bool
+		keepLines         bool
+		beforeTwips       string
+		afterTwips        string
+		beforeLines       string
+		afterLines        string
+	)
 
 	if profile != nil {
 		hasExplicitCS := false
@@ -517,6 +559,10 @@ func buildTOCEntryStyleXML(profile *templateprofile.Profile, level int, tabPos i
 			if rule.FontSizeHalfPt != "" {
 				sz = rule.FontSizeHalfPt
 			}
+			if rule.ComplexSizeHalfPt != "" {
+				szCs = rule.ComplexSizeHalfPt
+				hasExplicitSzCs = true
+			}
 			if rule.Line != "" {
 				line = rule.Line
 				if rule.LineRule != "" {
@@ -531,19 +577,85 @@ func buildTOCEntryStyleXML(profile *templateprofile.Profile, level int, tabPos i
 			if rule.BoldSet {
 				bold = rule.Bold
 			}
+			if rule.WidowControlSet {
+				widowControlSet = true
+				widowControl = rule.WidowControl
+			}
+			if rule.KeepLinesSet {
+				keepLinesSet = true
+				keepLines = rule.KeepLines
+			}
+			if rule.BeforeTwips != "" {
+				beforeTwips = rule.BeforeTwips
+			}
+			if rule.AfterTwips != "" {
+				afterTwips = rule.AfterTwips
+			}
+			if rule.BeforeLines != "" {
+				beforeLines = rule.BeforeLines
+			}
+			if rule.AfterLines != "" {
+				afterLines = rule.AfterLines
+			}
 			if allowIndent {
-				if v, err := strconv.Atoi(rule.LeftChars); err == nil && v >= 0 {
-					leftChars = v
-					explicitZeroIndent = v == 0
+				if rule.LeftChars != "" {
+					if v, err := strconv.Atoi(rule.LeftChars); err == nil && v >= 0 {
+						leftChars = v
+						hasLeftChars = true
+						if rule.LeftTwips != "" {
+							leftTwips = rule.LeftTwips
+							hasLeftTwips = true
+						} else {
+							leftTwips = ""
+							hasLeftTwips = false
+						}
+					}
+				} else if rule.LeftTwips != "" {
+					leftTwips = rule.LeftTwips
+					hasLeftTwips = true
+					leftChars = 0
+					hasLeftChars = false
+				}
+				if rule.RightChars != "" {
+					rightChars = rule.RightChars
+					hasRightChars = true
+					if rule.RightTwips != "" {
+						rightTwips = rule.RightTwips
+						hasRightTwips = true
+					} else {
+						rightTwips = ""
+						hasRightTwips = false
+					}
+				} else if rule.RightTwips != "" {
+					rightTwips = rule.RightTwips
+					hasRightTwips = true
+					rightChars = ""
+					hasRightChars = false
+				}
+				if rule.FirstLineChars != "" {
+					firstLineChars = rule.FirstLineChars
+					hasFirstLineChars = true
+					if rule.FirstLineTwips != "" {
+						firstLineTwips = rule.FirstLineTwips
+						hasFirstLineTwips = true
+					} else {
+						firstLineTwips = ""
+						hasFirstLineTwips = false
+					}
+				} else if rule.FirstLineTwips != "" {
+					firstLineTwips = rule.FirstLineTwips
+					hasFirstLineTwips = true
+					firstLineChars = ""
+					hasFirstLineChars = false
 				}
 			}
 		}
 
-		// 基础层（字体/字号/行距/对齐/加粗）：高阶条目缺少 toc_{level} 时绝不能被 toc_1 的 LeftChars="0" 覆盖掉缩进。
-		for _, baseKey := range []string{"toc_1", "toc_entry", "body"} {
+		// 基础层（字体/字号/行距/对齐/加粗）：从低到高叠加，避免单键只定义字体时落回硬编码默认值 24/400。
+		// 注意：来自 body 兜底时绝不允许带入正文的 FirstLineChars="200"。
+		for _, baseKey := range []string{"body", "toc_entry", "toc_entry_1", "toc_1"} {
 			if rule, ok := profile.Styles[baseKey]; ok {
-				applyTOCStyleRule(rule, level == 1)
-				break
+				applyTOCStyleRule(rule, level == 1 && baseKey != "body")
 			}
 		}
 
@@ -560,23 +672,184 @@ func buildTOCEntryStyleXML(profile *templateprofile.Profile, level int, tabPos i
 	}
 
 	indXML := ""
-	if leftChars > 0 {
-		indXML = fmt.Sprintf(`<w:ind w:leftChars="%d" w:left="%d"/>`, leftChars, leftChars*12/5)
-	} else if explicitZeroIndent {
-		indXML = `<w:ind w:leftChars="0" w:left="0"/>`
+	if hasLeftChars || hasLeftTwips || hasRightChars || hasRightTwips || hasFirstLineChars || hasFirstLineTwips {
+		var attrs strings.Builder
+		if hasLeftChars {
+			if leftChars > 0 {
+				tw := fmt.Sprintf("%d", leftChars*12/5)
+				if hasLeftTwips {
+					tw = leftTwips
+				}
+				fmt.Fprintf(&attrs, ` w:leftChars="%d" w:left="%s"`, leftChars, html.EscapeString(tw))
+			} else {
+				tw := "0"
+				if hasLeftTwips {
+					tw = leftTwips
+				}
+				fmt.Fprintf(&attrs, ` w:leftChars="0" w:left="%s"`, html.EscapeString(tw))
+			}
+		} else if hasLeftTwips {
+			fmt.Fprintf(&attrs, ` w:left="%s"`, html.EscapeString(leftTwips))
+		}
+		if hasRightChars {
+			fmt.Fprintf(&attrs, ` w:rightChars="%s"`, html.EscapeString(rightChars))
+			if hasRightTwips {
+				fmt.Fprintf(&attrs, ` w:right="%s"`, html.EscapeString(rightTwips))
+			}
+		} else if hasRightTwips {
+			fmt.Fprintf(&attrs, ` w:right="%s"`, html.EscapeString(rightTwips))
+		}
+		if hasFirstLineChars {
+			fmt.Fprintf(&attrs, ` w:firstLineChars="%s"`, html.EscapeString(firstLineChars))
+			if hasFirstLineTwips {
+				fmt.Fprintf(&attrs, ` w:firstLine="%s"`, html.EscapeString(firstLineTwips))
+			}
+		} else if hasFirstLineTwips {
+			fmt.Fprintf(&attrs, ` w:firstLine="%s"`, html.EscapeString(firstLineTwips))
+		}
+		indXML = `<w:ind` + attrs.String() + `/>`
+	} else if level == 2 {
+		indXML = `<w:ind w:leftChars="200" w:left="480"/>`
+	} else if level >= 3 {
+		indXML = `<w:ind w:leftChars="400" w:left="960"/>`
 	}
-	pPrXML := fmt.Sprintf(
-		`<w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="%d"/></w:tabs><w:spacing w:line="%s" w:lineRule="%s"/>%s<w:jc w:val="%s"/></w:pPr>`,
-		tabPos, html.EscapeString(line), html.EscapeString(lineRule), indXML, html.EscapeString(jc),
-	)
+	var pPrBody strings.Builder
+	if keepLinesSet {
+		if keepLines {
+			pPrBody.WriteString(`<w:keepLines/>`)
+		} else {
+			pPrBody.WriteString(`<w:keepLines w:val="0"/>`)
+		}
+	}
+	if widowControlSet {
+		if widowControl {
+			pPrBody.WriteString(`<w:widowControl/>`)
+		} else {
+			pPrBody.WriteString(`<w:widowControl w:val="0"/>`)
+		}
+	}
+	fmt.Fprintf(&pPrBody, `<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="%d"/></w:tabs>`, tabPos)
+	pPrBody.WriteString(`<w:spacing`)
+	if beforeTwips != "" {
+		fmt.Fprintf(&pPrBody, ` w:before="%s"`, html.EscapeString(beforeTwips))
+	}
+	if beforeLines != "" {
+		fmt.Fprintf(&pPrBody, ` w:beforeLines="%s"`, html.EscapeString(beforeLines))
+	}
+	if afterTwips != "" {
+		fmt.Fprintf(&pPrBody, ` w:after="%s"`, html.EscapeString(afterTwips))
+	}
+	if afterLines != "" {
+		fmt.Fprintf(&pPrBody, ` w:afterLines="%s"`, html.EscapeString(afterLines))
+	}
+	fmt.Fprintf(&pPrBody, ` w:line="%s" w:lineRule="%s"/>`, html.EscapeString(line), html.EscapeString(lineRule))
+	pPrBody.WriteString(indXML)
+	fmt.Fprintf(&pPrBody, `<w:jc w:val="%s"/>`, html.EscapeString(jc))
+	pPrXML := `<w:pPr>` + pPrBody.String() + `</w:pPr>`
 
+	finalSzCs := sz
+	if hasExplicitSzCs {
+		finalSzCs = szCs
+	}
 	bXML := ""
 	if bold {
 		bXML = `<w:b/>`
 	}
 	rPrXML := fmt.Sprintf(
 		`<w:rPr><w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s" w:cs="%s"/>%s<w:sz w:val="%s"/><w:szCs w:val="%s"/></w:rPr>`,
-		html.EscapeString(ascii), html.EscapeString(ascii), html.EscapeString(eastAsia), html.EscapeString(csFont), bXML, html.EscapeString(sz), html.EscapeString(sz),
+		html.EscapeString(ascii), html.EscapeString(ascii), html.EscapeString(eastAsia), html.EscapeString(csFont), bXML, html.EscapeString(sz), html.EscapeString(finalSzCs),
 	)
 	return pPrXML, rPrXML
+}
+
+// syncNativeTOCOutlineLevels 在文档已存在原生 TOC 域且未损坏的路径上同步校正大纲级别：
+// 1. 为 1..4 级标题及需要收录的无编号一级标题（参考文献/致谢/附录）补齐精确 <w:outlineLvl w:val="0..3"/>；
+// 2. 为正文/题注/参考文献条目等非标题段清除误标的大纲级别（写入 w:val="9"），避免 Word/LibreOffice 更新目录后吸入杂项；
+// 3. 完全幂等：二次运行变更数为 0。
+func syncNativeTOCOutlineLevels(docXML string, profile *templateprofile.Profile, assignments []roleclassify.Assignment) (string, int) {
+	if strings.TrimSpace(docXML) == "" || len(assignments) == 0 {
+		return docXML, 0
+	}
+	locs := templateProfileDocElementPattern.FindAllStringIndex(docXML, -1)
+	if len(locs) == 0 {
+		return docXML, 0
+	}
+	remapped := remapRoleAssignments(docXML, assignments)
+	roleByParaID := make(map[string]string, len(remapped))
+	roleByIndex := make(map[int]string, len(remapped))
+	for _, a := range remapped {
+		if strings.HasPrefix(strings.ToUpper(a.NodeID), "P:") {
+			roleByParaID[strings.ToUpper(a.NodeID)] = a.Role
+		}
+		if a.Index >= 0 {
+			roleByIndex[a.Index] = a.Role
+		}
+	}
+	maxLevel := 3
+	if profile != nil && len(profile.RulePack.HeadingLevels) >= 4 {
+		maxLevel = 4
+	}
+	changed := 0
+	var out strings.Builder
+	out.Grow(len(docXML) + 64)
+	cursor := 0
+	for idx, loc := range locs {
+		elem := docXML[loc[0]:loc[1]]
+		if !strings.HasPrefix(elem, "<w:p") || strings.Contains(elem, "<w:fldChar") || strings.Contains(elem, "<w:instrText") {
+			continue
+		}
+		role := ""
+		if id := ooxmlpkg.ParagraphParaID(elem); id != "" {
+			role = roleByParaID["P:"+strings.ToUpper(id)]
+		}
+		if role == "" {
+			role = roleByIndex[idx]
+		}
+		if role == "" {
+			continue
+		}
+		next := elem
+		if lvl, ok := desiredOutlineLevelForRole(role); ok && lvl < maxLevel {
+			wantTag := fmt.Sprintf(`<w:outlineLvl w:val="%d"/>`, lvl)
+			if !strings.Contains(elem, wantTag) {
+				next, _ = applyLegacyParagraphSpec(elem, ooxmlpatch.ParagraphPropertiesSpec{OutlineLevel: lvl, OutlineLevelSet: true})
+			}
+		} else if isNonHeadingBodyLikeRole(role) && paragraphHasHeadingOutlineLeak(elem) {
+			next, _ = applyLegacyParagraphSpec(elem, ooxmlpatch.ParagraphPropertiesSpec{OutlineLevel: 9, OutlineLevelSet: true})
+		}
+		if next != elem {
+			out.WriteString(docXML[cursor:loc[0]])
+			out.WriteString(next)
+			cursor = loc[1]
+			changed++
+		}
+	}
+	if changed == 0 {
+		return docXML, 0
+	}
+	out.WriteString(docXML[cursor:])
+	return out.String(), changed
+}
+
+var nativeTOCDirtyBeginPattern = regexp.MustCompile(`(?is)(<w:fldChar\b[^>]*w:fldCharType="begin")([^>]*/>)(\s*</w:r>\s*<w:r\b[^>]*>(?:<w:rPr>.*?</w:rPr>)?<w:instrText\b[^>]*>[^<]*\bTOC\b)`)
+
+// ensureNativeTOCFieldBeginDirty 确保文档中既有原生 TOC 域的 begin 节点带有 w:dirty="true"，
+// 保障 Word / WPS 打开时自动更新目录页码而非停留于原稿陈旧缓存。
+func ensureNativeTOCFieldBeginDirty(docXML string) (string, bool) {
+	if !nativeTOCFieldDetectPattern.MatchString(docXML) {
+		return docXML, false
+	}
+	changed := false
+	updated := nativeTOCDirtyBeginPattern.ReplaceAllStringFunc(docXML, func(match string) string {
+		sub := nativeTOCDirtyBeginPattern.FindStringSubmatch(match)
+		if len(sub) != 4 {
+			return match
+		}
+		if strings.Contains(sub[1], "w:dirty=") || strings.Contains(sub[2], "w:dirty=") {
+			return match
+		}
+		changed = true
+		return sub[1] + ` w:dirty="true"` + sub[2] + sub[3]
+	})
+	return updated, changed
 }

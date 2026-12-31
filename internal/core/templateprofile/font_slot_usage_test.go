@@ -22,6 +22,9 @@ func TestFontSlotDefinitelyUnusedRequiresCertainScriptAbsence(t *testing.T) {
 		{name: "TNR can route Chinese to ASCII", slot: "FontASCII", runs: []ResolvedRun{{Text: "中文。", Style: StyleRule{FontEastAsia: "Times New Roman", FontASCII: "Calibri", FontHAnsi: "Calibri"}}}},
 		{name: "TNR cannot erase Chinese requirement", slot: "FontEastAsia", runs: []ResolvedRun{{Text: "中文。", Style: StyleRule{FontEastAsia: "Times New Roman", FontASCII: "Calibri", FontHAnsi: "Calibri"}}}},
 		{name: "complex slot unsupported", slot: "FontCS", runs: []ResolvedRun{{Text: "English"}}},
+		{name: "hint-free Latin ligatures exclude EastAsia", slot: "FontEastAsia", runs: []ResolvedRun{{Text: "control ﬂexibility and eﬃciency"}}, want: true},
+		{name: "EastAsia hint on Latin ligatures stays relevant", slot: "FontEastAsia", runs: []ResolvedRun{{Text: "eﬃciency", Style: StyleRule{FontHint: "eastAsia"}}}, want: false},
+		{name: "hint-free smart quotes stay uncertain for EastAsia", slot: "FontEastAsia", runs: []ResolvedRun{{Text: "“quote”"}}, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := FontSlotDefinitelyUnused(tc.slot, tc.runs); got != tc.want {

@@ -188,7 +188,7 @@ func AnalyzeDocumentSkeleton(docxPath string, profile *templateprofile.Profile) 
 		hostXML := skelTxbxPattern.ReplaceAllString(sp.RawXML, "")
 		text := skelExtractPlainText(hostXML)
 		hasCanvas := sp.LocalName == "p" && (strings.Contains(sp.RawXML, "<mc:AlternateContent") || strings.Contains(sp.RawXML, "<wps:wsp") || strings.Contains(sp.RawXML, "<w:drawing") || strings.Contains(sp.RawXML, "<w:pict"))
-		hasMedia := strings.Contains(sp.RawXML, "<w:drawing") || strings.Contains(sp.RawXML, "<w:pict")
+		hasMedia := strings.Contains(sp.RawXML, "<w:drawing") || strings.Contains(sp.RawXML, "<w:pict") || strings.Contains(sp.RawXML, "<w:object")
 		hasMath := strings.Contains(sp.RawXML, "<m:oMath")
 		hasSectPr := strings.Contains(sp.RawXML, "<w:sectPr")
 		skeleton.Nodes = append(skeleton.Nodes, SkeletonNode{

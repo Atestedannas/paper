@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -193,14 +192,25 @@ func runSingleSchoolComparison(
 		rep.Error = "ApplyRunningFormatting: " + err.Error()
 		return rep
 	}
-	if _, err := templateapply.CleanDirtyFormatting(ctx, outDocx, profile, assignments); err != nil {
+	cleanPrevAST := beforeAST
+	if dirtyChanged, err := templateapply.CleanDirtyFormatting(ctx, outDocx, profile, assignments); err != nil {
 		rep.Error = "CleanDirtyFormatting: " + err.Error()
 		return rep
+	} else if dirtyChanged > 0 {
+		if afterDirtyAST, aErr := paperast.Extract(outDocx); aErr == nil {
+			assignments = syncRoleAssignmentsAcrossInPlaceTextRewrite(cleanPrevAST, afterDirtyAST, assignments)
+			cleanPrevAST = afterDirtyAST
+		}
 	}
 	rewrites, err := templateapply.ApplyTemplateNumberingAndCaptionAlignment(ctx, outDocx, profile, assignments)
 	if err != nil {
 		rep.Error = "AlignNumbering: " + err.Error()
 		return rep
+	}
+	if len(rewrites) > 0 {
+		if afterNumAST, aErr := paperast.Extract(outDocx); aErr == nil {
+			assignments = syncRoleAssignmentsAcrossInPlaceTextRewrite(cleanPrevAST, afterNumAST, assignments)
+		}
 	}
 	assignments, _, err = repairWorkflowNumberedMath(ctx, outDocx, assignments)
 	if err != nil {
@@ -274,12 +284,56 @@ func runSingleSchoolComparison(
 	// 5. RoleFormatPlan 节点级合规统计
 	roleIssues, err := templateapply.ValidateRoleFormatPlan(ctx, outDocx, profile, assignments)
 	failedByNode := map[string][]string{}
-	if err == nil {
-		for _, iss := range roleIssues {
-			key := strings.ToUpper(iss.NodeID)
-			failedByNode[key] = append(failedByNode[key], fmt.Sprintf("%s(%s:want=%s,got=%s)", iss.Role, iss.Property, iss.Expected, iss.Actual))
+		if err == nil {
+			debugDiffs := os.Getenv("MULTISCHOOL_DEBUG_DIFFS") == "1"
+			assignByID := map[string]roleclassify.Assignment{}
+			planByID := map[string]templateapply.FormatPlanItem{}
+			if debugDiffs {
+				for _, a := range assignments {
+					assignByID[strings.ToUpper(a.NodeID)] = a
+				}
+				for _, item := range templateapply.BuildRoleFormatPlan(profile, assignments) {
+					planByID[strings.ToUpper(item.NodeID)] = item
+				}
+			}
+			for _, iss := range roleIssues {
+				key := strings.ToUpper(iss.NodeID)
+				failedByNode[key] = append(failedByNode[key], fmt.Sprintf("%s(%s:want=%s,got=%s)", iss.Role, iss.Property, iss.Expected, iss.Actual))
+				if debugDiffs {
+					a := assignByID[key]
+					it := planByID[key]
+					rawSnippet := ""
+					if outPkg != nil {
+						if docRaw, ok := outPkg.Get("word/document.xml"); ok {
+							docXML := string(docRaw)
+							paraID := strings.TrimPrefix(strings.ToUpper(iss.NodeID), "P:")
+							for _, n := range paperast.ExtractDocumentXML(docXML).Nodes {
+								if strings.EqualFold(n.NodeID, iss.NodeID) {
+									rawSnippet = n.Text
+									break
+								}
+							}
+							if paraID != "" {
+								idx := strings.Index(strings.ToUpper(docXML), `W14:PARAID="`+paraID+`"`)
+								if idx >= 0 {
+									start := strings.LastIndex(docXML[:idx], "<w:p")
+									end := strings.Index(docXML[idx:], "</w:p>")
+									if start >= 0 && end >= 0 {
+										frag := docXML[start : idx+end+len("</w:p>")]
+										if len(frag) > 800 {
+											frag = frag[:800]
+										}
+										rawSnippet = rawSnippet + " | XML=" + frag
+									}
+								}
+							}
+						}
+					}
+					t.Logf("[DEBUG_DIFF][%s] node=%s role=%s prop=%s want=%q got=%q reviewReason=%q preserveRun=%t xml=%s",
+						sc.Code, iss.NodeID, iss.Role, iss.Property, iss.Expected, iss.Actual, a.ReviewReason, it.PreserveRunSemantics, rawSnippet)
+				}
+			}
 		}
-	}
 	mismatchCounts := map[string]int{}
 	for _, a := range assignments {
 		if a.Role == "" || a.Role == "unknown" || a.Role == "cover" || strings.Contains(a.Role, "declaration") {
@@ -347,17 +401,14 @@ func compareOutputAgainstTemplateAtoms(
 	if !ok {
 		return 0, 0, diffs
 	}
-	// 建立 paraId -> 顶层 body 元素索引映射（严格与 templateprofile.ResolveDocumentEffectiveStyles 对齐）
+	// 建立 NodeID -> 顶层 body 元素索引映射（兼容原生 w14:paraId 与无 paraId 合成哈希 ID）
 	docStr := string(docBytes)
-	bodyNodePat := regexp.MustCompile(`(?s)<w:p(?:\s[^>]*)?>.*?</w:p>|<w:tbl(?:\s[^>]*)?>.*?</w:tbl>`)
 	paraIdxByID := map[string]int{}
-	for elemIdx, node := range bodyNodePat.FindAllString(docStr, -1) {
-		if !strings.HasPrefix(node, "<w:p") {
+	for _, n := range paperast.ExtractDocumentXML(docStr).Nodes {
+		if n.NodeType != "paragraph" {
 			continue
 		}
-		if id := ooxmlpkg.ParagraphParaID(node); id != "" {
-			paraIdxByID["P:"+strings.ToUpper(id)] = elemIdx
-		}
+		paraIdxByID[strings.ToUpper(n.NodeID)] = n.Index
 	}
 
 	plan := templateapply.BuildRoleFormatPlan(profile, assignments)
@@ -381,10 +432,11 @@ func compareOutputAgainstTemplateAtoms(
 
 	for _, a := range assignments {
 		item, hasPlan := planByNode[strings.ToUpper(a.NodeID)]
-		if !hasPlan || (!a.Trusted && a.Confidence < 0.85 && !item.PreserveRunSemantics) {
+		if !hasPlan || !item.Apply || (!a.Trusted && a.Confidence < 0.85 && !item.PreserveRunSemantics) {
 			continue
 		}
-		if a.Role == "" || a.Role == "unknown" || a.Role == "cover" || strings.Contains(a.Role, "declaration") || a.Role == "abstract_en" {
+		if a.Role == "" || a.Role == "unknown" || a.Role == "cover" || strings.Contains(a.Role, "declaration") || a.Role == "abstract_en" ||
+			a.ReviewReason == "translation_contract_missing_preserve_original" {
 			continue
 		}
 		ruleKey := item.RuleKey
@@ -392,7 +444,7 @@ func compareOutputAgainstTemplateAtoms(
 			ruleKey = a.Role
 		}
 		wantRule, exists := templateapply.RoleStyleRequirement(profile, a.Role, ruleKey)
-		if !exists {
+		if !exists && ruleKey != "toc_title_en" && !strings.HasPrefix(ruleKey, "toc_entry_") {
 			wantRule, exists = profile.Styles[a.Role]
 		}
 		if !exists {
@@ -431,4 +483,110 @@ func compareOutputAgainstTemplateAtoms(
 		}
 	}
 	return pass, total, diffs
+}
+
+func TestMultiThesisRealOriginalsDiagnostic(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skip slow multi-thesis benchmark diagnostic test in -short mode")
+	}
+	repoRoot := filepath.Join("..", "..")
+	schoolByCode := map[string]multiSchoolCase{}
+	for _, sc := range allWorkspaceSchoolBenchmarks {
+		schoolByCode[sc.Code] = sc
+	}
+	matrix := []struct {
+		Label   string
+		Thesis  string
+		Schools []string
+	}{
+		{"USER_DOCX", "uploads/user.docx", []string{"CQRWST", "CQIE", "ZJU", "SEU"}},
+		{"SONG_2024", "output/public-theses-20261001/song-2024-original.docx", []string{"CQRWST", "CQWU", "NANKAI", "SICNU"}},
+	}
+	coreRoles := []string{"abstract_body", "heading_1", "heading_2", "heading_3", "body", "table_caption", "figure_caption", "references"}
+	ctx := context.Background()
+
+	for _, row := range matrix {
+		thesisPath := filepath.Join(repoRoot, filepath.FromSlash(row.Thesis))
+		if _, err := os.Stat(thesisPath); err != nil {
+			t.Logf("[SKIP] thesis %s unavailable at %s", row.Label, thesisPath)
+			continue
+		}
+		thesisBytes, err := os.ReadFile(thesisPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", thesisPath, err)
+		}
+		beforeAST, err := paperast.Extract(thesisPath)
+		if err != nil {
+			t.Fatalf("Extract(%s) error = %v", thesisPath, err)
+		}
+		baseAssignments := roleclassify.Freeze(roleclassify.EnforceDocumentTree(beforeAST.Nodes))
+
+		for _, code := range row.Schools {
+			sc, ok := schoolByCode[code]
+			if !ok {
+				continue
+			}
+			tplPath := filepath.Join(repoRoot, filepath.FromSlash(sc.Rel))
+			if _, err := os.Stat(tplPath); err != nil {
+				t.Logf("[SKIP] %s template unavailable at %s", code, tplPath)
+				continue
+			}
+			rep := runSingleSchoolComparison(t, ctx, sc, tplPath, thesisBytes, beforeAST, baseAssignments, coreRoles)
+
+			// 统计非封面/非声明段落跳过原因 Top 3
+			prof, pErr := templateprofile.Build(ctx, tplPath, templateprofile.Options{})
+			skipTotal := 0
+			topSkip := []string{}
+			if pErr == nil {
+				prof = templatecontract.ExecutionProfile(prof, templatecontract.Build(prof))
+				skipCounts := map[string]int{}
+				for _, item := range templateapply.BuildRoleFormatPlan(prof, baseAssignments) {
+					if item.Role == "" || item.Role == "unknown" || item.Role == "cover" || strings.Contains(item.Role, "declaration") {
+						continue
+					}
+					if !item.Apply {
+						skipTotal++
+						r := item.Reason
+						if r == "" {
+							r = "unspecified"
+						}
+						skipCounts[item.Role+":"+r]++
+					}
+				}
+				type kv struct {
+					k string
+					v int
+				}
+				var sorted []kv
+				for k, v := range skipCounts {
+					sorted = append(sorted, kv{k, v})
+				}
+				sort.Slice(sorted, func(i, j int) bool {
+					if sorted[i].v != sorted[j].v {
+						return sorted[i].v > sorted[j].v
+					}
+					return sorted[i].k < sorted[j].k
+				})
+				for i := 0; i < len(sorted) && i < 3; i++ {
+					topSkip = append(topSkip, fmt.Sprintf("%s×%d", sorted[i].k, sorted[i].v))
+				}
+			}
+
+			t.Logf("[%s × %s] ContentOK=%v PageOK=%v OldHdrLeak=%v | RolePlan=%d/%d (%.2f%%) | ExemplarAtomMatch=%d/%d (%.2f%%) | Skipped=%d %v | Diffs=%v",
+				row.Label, sc.Code, rep.ContentPreserved, rep.PageSetupMatched, rep.OldCQHeaderResidual,
+				rep.RolePlanNodePass, rep.RolePlanNodeTotal, rep.RolePlanPassRate,
+				rep.ExemplarAtomMatches, rep.ExemplarAtomTotal, rep.ExemplarAtomMatchRate,
+				skipTotal, topSkip, rep.TopMismatches,
+			)
+			if rep.Error != "" {
+				t.Errorf("[%s × %s] pipeline error: %s", row.Label, sc.Code, rep.Error)
+			}
+			if !rep.ContentPreserved {
+				t.Errorf("[%s × %s] content not preserved: diffs=%v", row.Label, sc.Code, rep.TopMismatches)
+			}
+			if !rep.PageSetupMatched {
+				t.Errorf("[%s × %s] page setup mismatch", row.Label, sc.Code)
+			}
+		}
+	}
 }

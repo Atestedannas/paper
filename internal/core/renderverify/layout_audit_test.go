@@ -244,3 +244,465 @@ sys.stdout.buffer.write(json.dumps(["page 1 ok"], ensure_ascii=False).encode("ut
 		t.Fatalf("parsePythonPDFTextOutput(stdout) = %+v, %v, want [page 1 ok]", parsed, err)
 	}
 }
+
+func TestAuditEnhancedLayoutRulesParsesFooterPageWhenBodyLineNearBottom(t *testing.T) {
+	pages := []PageLayout{
+		{
+			Page: 104, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "正文段落", X0: 80, Y0: 120, X1: 500, Y1: 140},
+				{Text: "第 88 页 共 93 页", X0: 250, Y0: 785, X1: 350, Y1: 802},
+			},
+			RawText: "正文段落\n第 88 页 共 93 页\n",
+		},
+		{
+			Page: 105, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "正文底行挤进页脚阈值区", X0: 80, Y0: 765, X1: 500, Y1: 782},
+				{Text: "第 89 页 共 93 页", X0: 250, Y0: 785, X1: 350, Y1: 802},
+			},
+			RawText: "正文底行挤进页脚阈值区\n第 89 页 共 93 页\n",
+		},
+		{
+			Page: 106, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "后续正文", X0: 80, Y0: 120, X1: 500, Y1: 140},
+				{Text: "第 90 页 共 93 页", X0: 250, Y0: 785, X1: 350, Y1: 802},
+			},
+			RawText: "后续正文\n第 90 页 共 93 页\n",
+		},
+	}
+	report := AuditPDFPages(pages, LayoutAuditOptions{CheckPageNumberContinuity: true, ExpectBodyPageStart: 88})
+	for _, d := range report.Defects {
+		if d.Kind == "rendered_page_number_discontinuity" {
+			t.Fatalf("unexpected page discontinuity false positive: %+v", d)
+		}
+	}
+}
+
+func TestAuditEnhancedVisualRulesDetectAndAvoidFalsePositives(t *testing.T) {
+	pages := []PageLayout{
+		// p1: 封面（底部溢出到 p2）
+		{
+			Page: 1, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "本科毕业论文\n某学院 计算机专业", X0: 140, Y0: 200, X1: 440, Y1: 680},
+			},
+		},
+		// p2: 封面溢出残尾页
+		{
+			Page: 2, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "2026年5月", X0: 260, Y0: 95, X1: 340, Y1: 112},
+			},
+		},
+		// p3: 目录页右端页码列错位 + 居中页眉偏移 + 居中页脚偏心
+		{
+			Page: 3, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "某某大学本科毕业论文", X0: 250, Y0: 32, X1: 430, Y1: 48}, // center=340 vs 297.5 -> 偏移 42.5pt
+				{Text: "目 录", X0: 260, Y0: 95, X1: 335, Y1: 115},
+				{Text: "1 绪论……1", X0: 85, Y0: 140, X1: 500, Y1: 158},
+				{Text: "2 方法……3", X0: 85, Y0: 162, X1: 440, Y1: 180},
+				{Text: "3 结果……6", X0: 85, Y0: 184, X1: 435, Y1: 202},
+				{Text: "4 总结……9", X0: 85, Y0: 206, X1: 500, Y1: 224},
+				{Text: "第 1 页 共 10 页", X0: 280, Y0: 785, X1: 390, Y1: 800}, // center=335 vs 297.5 -> 偏移 37.5pt
+			},
+		},
+		// p4: 页底孤立标题 + 左右分栏页眉（不应误报居中偏移）
+		{
+			Page: 4, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "左页眉", X0: 70, Y0: 32, X1: 140, Y1: 48},
+				{Text: "右页眉", X0: 460, Y0: 32, X1: 525, Y1: 48},
+				{Text: "正常正文段落。", X0: 80, Y0: 120, X1: 510, Y1: 140},
+				{Text: "3.2 系统核心架构设计", X0: 80, Y0: 665, X1: 260, Y1: 685},
+				{Text: "第 2 页 共 10 页", X0: 255, Y0: 785, X1: 340, Y1: 800},
+			},
+		},
+		// p5: 下一页正文
+		{
+			Page: 5, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "某某大学本科毕业论文", X0: 220, Y0: 32, X1: 375, Y1: 48},
+				{Text: "本节详细介绍核心架构。", X0: 80, Y0: 100, X1: 510, Y1: 120},
+				{Text: "第 3 页 共 10 页", X0: 255, Y0: 785, X1: 340, Y1: 800},
+			},
+		},
+	}
+
+	report := AuditPDFPages(pages, LayoutAuditOptions{
+		CheckTOCPageConsistency:  true,
+		CheckBottomOrphanHeading: true,
+		CheckHeaderFooterVisual:  true,
+		CheckCoverOverflow:       true,
+	})
+	counts := map[string]int{}
+	for _, d := range report.Defects {
+		counts[d.Kind]++
+		if !d.AutoFixable {
+			t.Errorf("expected visual defect %s to be auto-fixable: %+v", d.Kind, d)
+		}
+	}
+	for _, want := range []string{
+		"rendered_cover_overflow",
+		"rendered_toc_alignment_drift",
+		"rendered_header_visual_defect",
+		"rendered_footer_off_center",
+		"rendered_bottom_orphan_heading",
+	} {
+		if counts[want] != 1 {
+			t.Errorf("defect %s count = %d, want 1; all=%+v", want, counts[want], report.Defects)
+		}
+	}
+}
+
+func TestAuditBottomOrphanHeadingSkipsTableDataRows(t *testing.T) {
+	pages := []PageLayout{
+		{
+			Page: 1, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{{Text: "封面", X0: 200, Y0: 200, X1: 350, Y1: 230}},
+		},
+		{
+			Page: 23, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "4 created_time datetime 32 否 否 点赞时间", X0: 80, Y0: 710, X1: 500, Y1: 726},
+			},
+		},
+		{
+			Page: 24, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "4 系统总体设计", X0: 80, Y0: 710, X1: 260, Y1: 730},
+			},
+		},
+		{
+			Page: 25, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "系统总体架构分为三层。", X0: 80, Y0: 100, X1: 420, Y1: 120},
+			},
+		},
+	}
+	report := AuditPDFPages(pages, LayoutAuditOptions{CheckBottomOrphanHeading: true})
+	var hits []int
+	for _, d := range report.Defects {
+		if d.Kind == "rendered_bottom_orphan_heading" {
+			hits = append(hits, d.Page)
+		}
+	}
+	if len(hits) != 1 || hits[0] != 24 {
+		t.Fatalf("expected only real heading on page 24 flagged (not table row on page 23), got hits=%v all=%+v", hits, report.Defects)
+	}
+}
+
+func TestAuditCoverUnresolvedPlaceholder(t *testing.T) {
+	badPages := []PageLayout{
+		{
+			Page: 1, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "本科毕业论文/设计", X0: 180, Y0: 200, X1: 420, Y1: 240},
+				{Text: "学院 护理学院", X0: 180, Y0: 400, X1: 420, Y1: 420},
+			},
+		},
+	}
+	badReport := AuditPDFPages(badPages, LayoutAuditOptions{})
+	found := false
+	for _, d := range badReport.Defects {
+		if d.Kind == "rendered_cover_unresolved_placeholder" && strings.Contains(d.AnchorText, "本科毕业论文/设计") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected rendered_cover_unresolved_placeholder defect, got %+v", badReport.Defects)
+	}
+
+	goodPages := []PageLayout{
+		{
+			Page: 1, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "本科毕业论文", X0: 180, Y0: 200, X1: 420, Y1: 240},
+				{Text: "学院 护理学院", X0: 180, Y0: 400, X1: 420, Y1: 420},
+				{Text: "2026年 3 月", X0: 220, Y0: 650, X1: 380, Y1: 680},
+			},
+		},
+	}
+	goodReport := AuditPDFPages(goodPages, LayoutAuditOptions{})
+	if !goodReport.Passed || len(goodReport.Defects) != 0 {
+		t.Fatalf("expected clean cover to pass with 0 defects, got %+v", goodReport.Defects)
+	}
+}
+
+func TestAuditBottomOrphanHeadingSkipsProseChapterSummary(t *testing.T) {
+	// 假阳性反例：第4 章综述长句在页底，不得误报
+	prosePages := []PageLayout{
+		{
+			Page: 10, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "1.5 论文的结构", X0: 72, Y0: 200, X1: 200, Y1: 220},
+				{Text: "第4 章：校园SNS 系统的实现，展示了校园SNS 系统的系统，包括后台登录、后台公", X0: 72, Y0: 720, X1: 520, Y1: 740},
+			},
+		},
+		{
+			Page: 11, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{{Text: "告管理等功能。", X0: 72, Y0: 80, X1: 220, Y1: 100}},
+		},
+	}
+	rep1 := AuditPDFPages(prosePages, LayoutAuditOptions{CheckBottomOrphanHeading: true})
+	for _, d := range rep1.Defects {
+		if d.Kind == "rendered_bottom_orphan_heading" {
+			t.Fatalf("unexpected false positive bottom orphan heading on prose summary: %+v", d)
+		}
+	}
+
+	// 真阳性正例：真正的孤立小节标题在页底，仍须检出
+	realPages := []PageLayout{
+		{
+			Page: 35, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{Text: "正文结束。", X0: 72, Y0: 660, X1: 200, Y1: 680},
+				{Text: "4.1.4 会员发布消息", X0: 72, Y0: 720, X1: 250, Y1: 740},
+			},
+		},
+		{
+			Page: 36, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{{Text: "实现界面如图所示。", X0: 72, Y0: 80, X1: 220, Y1: 100}},
+		},
+	}
+	rep2 := AuditPDFPages(realPages, LayoutAuditOptions{CheckBottomOrphanHeading: true})
+	found := false
+	for _, d := range rep2.Defects {
+		if d.Kind == "rendered_bottom_orphan_heading" && d.Page == 35 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected real bottom orphan heading on page 35, got %+v", rep2.Defects)
+	}
+}
+
+func TestAuditPDFPagesAllowsCenteredFooterWithinAsymmetricGutterContentArea(t *testing.T) {
+	// 模拟山东大学非对称装订线页面：纸宽 592.4pt（中点 296.2），正文版心 [118, 534]（中点 326.0），页脚 "I" 在 320.1
+	pagesOK := []PageLayout{
+		{
+			Page:      2,
+			Width:     592.4,
+			Height:    841.9,
+			Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 118, Y0: 120, X1: 534, Y1: 200, Text: "摘要正文内容占满装订线偏移后的标准宽版心区域。"},
+				{X0: 317.6, Y0: 780, X1: 322.6, Y1: 792, Text: "I"},
+			},
+		},
+	}
+	repOK := AuditPDFPages(pagesOK, LayoutAuditOptions{CheckHeaderFooterVisual: true})
+	for _, d := range repOK.Defects {
+		if d.Kind == "rendered_footer_off_center" {
+			t.Fatalf("unexpected rendered_footer_off_center for gutter-centered footer: %+v", d)
+		}
+	}
+
+	// 同一版心下真正严重右偏的页脚（中心 360.0）必须检出 rendered_footer_off_center
+	pagesBad := []PageLayout{
+		{
+			Page:      2,
+			Width:     592.4,
+			Height:    841.9,
+			Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 118, Y0: 120, X1: 534, Y1: 200, Text: "摘要正文内容占满装订线偏移后的标准宽版心区域。"},
+				{X0: 357.5, Y0: 780, X1: 362.5, Y1: 792, Text: "I"},
+			},
+		},
+	}
+	repBad := AuditPDFPages(pagesBad, LayoutAuditOptions{CheckHeaderFooterVisual: true})
+	found := false
+	for _, d := range repBad.Defects {
+		if d.Kind == "rendered_footer_off_center" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected rendered_footer_off_center for genuinely skewed footer, got %+v", repBad.Defects)
+	}
+}
+
+func TestAuditPDFPagesCatchesDirtyTemplateHeaderHintsAndAllowsGutterCenteredHeader(t *testing.T) {
+	dirtyHeaders := []string{
+		"楷体小5河北师范大学本科生毕业论文（设计）",
+		"常州大学本科生毕业论文（设计）（居中 宋体 小四号）",
+		"符号和缩略语说明",
+		"宋体 五号 某某大学论文",
+	}
+	for _, hdr := range dirtyHeaders {
+		pages := []PageLayout{
+			{
+				Page:      3,
+				Width:     595.0,
+				Height:    842.0,
+				Extractor: "pymupdf",
+				Blocks: []PageBlock{
+					{X0: 150, Y0: 36, X1: 445, Y1: 48, Text: hdr},
+					{X0: 85, Y0: 100, X1: 510, Y1: 220, Text: "正文段落内容用于形成常规页面结构。"},
+				},
+			},
+		}
+		rep := AuditPDFPages(pages, LayoutAuditOptions{CheckHeaderFooterVisual: true})
+		caught := false
+		for _, d := range rep.Defects {
+			if d.Kind == "rendered_header_visual_defect" {
+				caught = true
+				break
+			}
+		}
+		if !caught {
+			t.Errorf("expected rendered_header_visual_defect for dirty header %q, got %+v", hdr, rep.Defects)
+		}
+	}
+
+	// 非对称装订线宽版心（版心中点=(118+534)/2=326.0，纸张中点=296.2，差值29.8pt）：页眉对齐版心中点应放行
+	pagesGutter := []PageLayout{
+		{
+			Page:      4,
+			Width:     592.4,
+			Height:    841.9,
+			Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 210, Y0: 36, X1: 442, Y1: 48, Text: "山东大学本科毕业论文"},
+				{X0: 118, Y0: 120, X1: 534, Y1: 240, Text: "正文内容占满装订线偏移后的标准宽版心区域。"},
+			},
+		},
+	}
+	repGutter := AuditPDFPages(pagesGutter, LayoutAuditOptions{CheckHeaderFooterVisual: true})
+	for _, d := range repGutter.Defects {
+		if d.Kind == "rendered_header_visual_defect" {
+			t.Fatalf("unexpected header defect for gutter-centered header: %+v", d)
+		}
+	}
+}
+
+func TestAuditPDFPagesCatchesColonFieldErrorInHeaderAndAvoidsTableRowOrMergedFooterFalsePositives(t *testing.T) {
+	// 1. 页眉中的英文冒号版 LibreOffice 域报错必须被检出 rendered_field_error
+	pagesErr := []PageLayout{
+		{
+			Page:      24,
+			Width:     595.0,
+			Height:    842.0,
+			Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 180, Y0: 36, X1: 415, Y1: 48, Text: "Error: Reference source not found"},
+				{X0: 85, Y0: 110, X1: 510, Y1: 240, Text: "正文内容区域正常排版。"},
+			},
+		},
+	}
+	repErr := AuditPDFPages(pagesErr, LayoutAuditOptions{CheckHeaderFooterVisual: true})
+	foundFieldErr := false
+	for _, d := range repErr.Defects {
+		if d.Kind == "rendered_field_error" {
+			foundFieldErr = true
+			break
+		}
+	}
+	if !foundFieldErr {
+		t.Fatalf("expected rendered_field_error for colon-style header STYLEREF error, got %+v", repErr.Defects)
+	}
+
+	// 2. 多行合并页脚（"1）前端代码：\n26"）应正常识别页码 26，不报 rendered_page_number_discontinuity
+	pagesFooter := []PageLayout{
+		{
+			Page: 31, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 85, Y0: 100, X1: 510, Y1: 300, Text: "第 25 页正文内容。"},
+				{X0: 290, Y0: 780, X1: 305, Y1: 792, Text: "25"},
+			},
+		},
+		{
+			Page: 32, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 85, Y0: 100, X1: 510, Y1: 300, Text: "第 26 页正文内容。"},
+				{X0: 90, Y0: 765, X1: 305, Y1: 792, Text: "1）前端代码：\n26"},
+			},
+		},
+		{
+			Page: 33, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 85, Y0: 100, X1: 510, Y1: 300, Text: "第 27 页正文内容。"},
+				{X0: 290, Y0: 780, X1: 305, Y1: 792, Text: "27"},
+			},
+		},
+	}
+	repFooter := AuditPDFPages(pagesFooter, LayoutAuditOptions{CheckPageNumberContinuity: true, ExpectBodyPageStart: 25})
+	for _, d := range repFooter.Defects {
+		if d.Kind == "rendered_page_number_discontinuity" {
+			t.Fatalf("unexpected page discontinuity for merged footer block: %+v", d)
+		}
+	}
+
+	// 3. 表格末行（紧贴底部水平封底线）不得误报 rendered_bottom_orphan_heading
+	pagesTbl := []PageLayout{
+		{
+			Page: 17, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 220, Y0: 660, X1: 360, Y1: 675, Text: "表 3.1 功能列表"},
+				{X0: 240, Y0: 720, X1: 480, Y1: 734, Text: "1.2 个人中心 修改个人的相关信息"},
+			},
+			Drawings: []PageRect{
+				{X0: 85, Y0: 738, X1: 510, Y1: 739.5},
+			},
+		},
+		{
+			Page: 18, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 85, Y0: 100, X1: 510, Y1: 200, Text: "下一页正文。"},
+			},
+		},
+	}
+	repTbl := AuditPDFPages(pagesTbl, LayoutAuditOptions{CheckBottomOrphanHeading: true})
+	for _, d := range repTbl.Defects {
+		if d.Kind == "rendered_bottom_orphan_heading" {
+			t.Fatalf("unexpected orphan heading for table bottom row: %+v", d)
+		}
+	}
+}
+
+func TestAuditPDFPagesCatchesTOCOrphanLeaderLine(t *testing.T) {
+	pagesBad := []PageLayout{
+		{
+			Page: 16, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 250, Y0: 90, X1: 345, Y1: 110, Text: "目  录"},
+				{X0: 85, Y0: 140, X1: 510, Y1: 155, Text: "1 绪论..................................................................................1"},
+				{X0: 105, Y0: 165, X1: 510, Y1: 180, Text: "1.1 课题背景及研究意义（Background and Research Significance of the Subject）"},
+				{X0: 105, Y0: 185, X1: 510, Y1: 200, Text: ".................................................................................................... 1"},
+			},
+		},
+	}
+	repBad := AuditPDFPages(pagesBad, LayoutAuditOptions{CheckTOCPageConsistency: true})
+	found := false
+	for _, d := range repBad.Defects {
+		if d.Kind == "rendered_toc_orphan_leader_line" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected rendered_toc_orphan_leader_line for orphan dot-leader line, got %+v", repBad.Defects)
+	}
+
+	pagesGood := []PageLayout{
+		{
+			Page: 16, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 250, Y0: 90, X1: 345, Y1: 110, Text: "目  录"},
+				{X0: 85, Y0: 140, X1: 510, Y1: 155, Text: "1 绪论..................................................................................1"},
+				{X0: 105, Y0: 165, X1: 510, Y1: 180, Text: "1.1 课题背景及研究意义（Background and Research Significance of the"},
+				{X0: 105, Y0: 185, X1: 510, Y1: 200, Text: "Subject）........................................................................................... 1"},
+			},
+		},
+	}
+	repGood := AuditPDFPages(pagesGood, LayoutAuditOptions{CheckTOCPageConsistency: true})
+	for _, d := range repGood.Defects {
+		if d.Kind == "rendered_toc_orphan_leader_line" {
+			t.Fatalf("unexpected rendered_toc_orphan_leader_line on clean wrapped TOC line: %+v", d)
+		}
+	}
+}

@@ -162,3 +162,112 @@ func hasBlockedActionForTest(contract Contract, action string) bool {
 	}
 	return false
 }
+
+func TestValidateVisibleContentPreservedKeywordNormalization(t *testing.T) {
+	cases := []struct {
+		name      string
+		before    string
+		after     string
+		wantAllow bool
+	}{
+		{
+			name:      "cn_trim_trailing_semicolon",
+			before:    "关键词：PHP；ThinkPHP；PHPWeb；",
+			after:     "关键词：PHP；ThinkPHP；PHPWeb",
+			wantAllow: true,
+		},
+		{
+			name:      "cn_sep_semicolon_to_comma",
+			before:    "关键词：柔性直流输电；模块化多电平换流器；主从控制；下垂控制",
+			after:     "关键词：柔性直流输电，模块化多电平换流器，主从控制，下垂控制",
+			wantAllow: true,
+		},
+		{
+			name:      "cn_sep_semicolon_to_fullwidth_and_double_space",
+			before:    "关键词：柔性直流输电；模块化多电平换流器；主从控制",
+			after:     "关键词：柔性直流输电\u3000模块化多电平换流器  主从控制",
+			wantAllow: true,
+		},
+		{
+			name:      "en_sep_semicolon_to_comma_space",
+			before:    "Key words: Community type 2 diabetes; Cognitive level; Influencing factors",
+			after:     "Key words: Community type 2 diabetes, Cognitive level, Influencing factors",
+			wantAllow: true,
+		},
+		{
+			name:      "cn_deleted_keyword_must_reject",
+			before:    "关键词：PHP；ThinkPHP；PHPWeb",
+			after:     "关键词：PHP；ThinkPHP",
+			wantAllow: false,
+		},
+		{
+			name:      "cn_modified_keyword_must_reject",
+			before:    "关键词：PHP；ThinkPHP；PHPWeb",
+			after:     "关键词：PHP；Laravel；PHPWeb",
+			wantAllow: false,
+		},
+		{
+			name:      "plain_body_rewrite_must_reject",
+			before:    "本文研究了系统架构设计；性能测试；安全评估。",
+			after:     "本文研究了系统架构设计；性能测试。",
+			wantAllow: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := paperast.Snapshot{Version: paperast.Version, Nodes: []paperast.Node{{NodeType: "paragraph", Text: tc.before}}}
+			after := paperast.Snapshot{Version: paperast.Version, Nodes: []paperast.Node{{NodeType: "paragraph", Text: tc.after}}}
+			issues := ValidateVisibleContentPreservedWithAuthorizedRewrites(before, after, []AuthorizedTextRewrite{
+				{Before: tc.before, After: tc.after, Reason: "academic_keywords_norm"},
+			})
+			gotAllow := len(issues) == 0
+			if gotAllow != tc.wantAllow {
+				t.Errorf("allow=%v want=%v issues=%+v", gotAllow, tc.wantAllow, issues)
+			}
+		})
+	}
+}
+
+func TestValidateVisibleContentPreservedReferenceFullwidthDotAndBrackets(t *testing.T) {
+	beforeStr := "[14] Liao X ,Zhang Y ,Xu J , et al.A Narrative Review［J］.Sedimentology, 1975, 2(3): 311-386．"
+	afterStr := "[14] Liao X, Zhang Y, Xu J, et al.A Narrative Review[J].Sedimentology, 1975, 2(3): 311-386."
+	before := paperast.Snapshot{Version: paperast.Version, Nodes: []paperast.Node{{NodeType: "paragraph", Text: beforeStr}}}
+	after := paperast.Snapshot{Version: paperast.Version, Nodes: []paperast.Node{{NodeType: "paragraph", Text: afterStr}}}
+	issues := ValidateVisibleContentPreservedWithAuthorizedRewrites(before, after, []AuthorizedTextRewrite{
+		{Before: beforeStr, After: afterStr, Reason: "academic_reference_gb7714_punct"},
+	})
+	if len(issues) != 0 {
+		t.Fatalf("expected fullwidth dot/brackets and EN comma spacing rewrite allowed, got %+v", issues)
+	}
+}
+
+func TestValidateVisibleContentPreservedCoverBannerDisambiguate(t *testing.T) {
+	before := paperast.Snapshot{Version: paperast.Version, Nodes: []paperast.Node{{NodeType: "paragraph", Text: "本科毕业论文/设计"}}}
+	after := paperast.Snapshot{Version: paperast.Version, Nodes: []paperast.Node{{NodeType: "paragraph", Text: "本科毕业论文"}}}
+	if issues := ValidateVisibleContentPreservedWithAuthorizedRewrites(before, after, []AuthorizedTextRewrite{
+		{Before: "本科毕业论文/设计", After: "本科毕业论文", Reason: "cover_banner_disambiguate"},
+	}); len(issues) != 0 {
+		t.Fatalf("expected cover_banner_disambiguate allowed, got %+v", issues)
+	}
+	// 伪造 Reason 企图删除其他正文文字仍必须拦截
+	badBefore := paperast.Snapshot{Version: paperast.Version, Nodes: []paperast.Node{{NodeType: "paragraph", Text: "这是正文重要结论与实验数据"}}}
+	badAfter := paperast.Snapshot{Version: paperast.Version, Nodes: []paperast.Node{{NodeType: "paragraph", Text: "这是正文"}}}
+	if issues := ValidateVisibleContentPreservedWithAuthorizedRewrites(badBefore, badAfter, []AuthorizedTextRewrite{
+		{Before: "这是正文重要结论与实验数据", After: "这是正文", Reason: "cover_banner_disambiguate"},
+	}); len(issues) == 0 {
+		t.Fatalf("expected arbitrary rewrite with spoofed cover_banner_disambiguate reason rejected")
+	}
+}
+
+func TestValidateVisibleContentPreservedDuplicateSemicolonCollapse(t *testing.T) {
+	beforeStr := "[6] 廖艳. 自我管理[C]//学会. 论文集(第四册). 广西壮族自治区南溪山医院;;2025:285-288."
+	afterStr := "[6] 廖艳. 自我管理[C]//学会. 论文集(第四册). 广西壮族自治区南溪山医院;2025:285-288."
+	before := paperast.Snapshot{Version: paperast.Version, Nodes: []paperast.Node{{NodeType: "paragraph", Text: beforeStr}}}
+	after := paperast.Snapshot{Version: paperast.Version, Nodes: []paperast.Node{{NodeType: "paragraph", Text: afterStr}}}
+	if issues := ValidateVisibleContentPreservedWithAuthorizedRewrites(before, after, []AuthorizedTextRewrite{
+		{Before: beforeStr, After: afterStr, Reason: "academic_reference_gb7714_punct"},
+	}); len(issues) != 0 {
+		t.Fatalf("expected duplicate semicolon collapse allowed, got %+v", issues)
+	}
+}

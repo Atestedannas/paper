@@ -3,8 +3,12 @@ package templateapply
 import (
 	"context"
 	"fmt"
+	"html"
+	"math"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpatch"
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
@@ -54,6 +58,7 @@ func NormalizeDocumentPhysicalLayer(
 	}
 	changes := 0
 
+	currentDocXML := ""
 	if docBytes, ok := pkg.Get(documentTarget); ok {
 		docXML := string(docBytes)
 		updated := docXML
@@ -65,16 +70,44 @@ func NormalizeDocumentPhysicalLayer(
 			updated = snapped
 			changes += c
 		}
+		if normFonts, c := normalizeCompoundFontNamesInXML(updated); c > 0 {
+			updated = normFonts
+			changes += c
+		}
+		if normFlow, c := normalizeFlowchartTextboxesInDocumentXML(updated); c > 0 {
+			updated = normFlow
+			changes += c
+		}
+		var affectedTOCStyles []string
+		var affectedTOCTabPos map[string]int
+		if normTOC, c, tocStyles, tocTabPos := applyLongTOCRightReserveIndentWithStyles(updated, profile); c > 0 {
+			updated = normTOC
+			affectedTOCStyles = tocStyles
+			affectedTOCTabPos = tocTabPos
+			changes += c
+		}
+		currentDocXML = updated
 		if updated != docXML {
 			if err := pkg.Set(documentTarget, []byte(updated)); err != nil {
 				return 0, err
+			}
+		}
+		if len(affectedTOCStyles) > 0 && !tocProfileDeclaresRightIndent(profile) {
+			if stylesBytes, hasStyles := pkg.Get("word/styles.xml"); hasStyles {
+				stylesXML := string(stylesBytes)
+				if nextStyles, sc := syncLongTOCRightReserveToStylesXML(stylesXML, affectedTOCStyles, longTOCRightReserveTwips, defaultTOCRightTabTwips(profile), affectedTOCTabPos); sc > 0 && nextStyles != stylesXML {
+					if err := pkg.Set("word/styles.xml", []byte(nextStyles)); err != nil {
+						return 0, err
+					}
+					changes += sc
+				}
 			}
 		}
 	}
 
 	if settingsBytes, ok := pkg.Get("word/settings.xml"); ok {
 		settingsXML := string(settingsBytes)
-		if synced, changed := syncSettingsXMLForTemplate(settingsXML, profile); changed {
+		if synced, changed := syncSettingsXMLForDocumentAndTemplate(settingsXML, currentDocXML, profile); changed {
 			if err := pkg.Set("word/settings.xml", []byte(synced)); err != nil {
 				return 0, err
 			}
@@ -84,11 +117,43 @@ func NormalizeDocumentPhysicalLayer(
 
 	if stylesBytes, ok := pkg.Get("word/styles.xml"); ok {
 		stylesXML := string(stylesBytes)
-		if cleaned, changed := sanitizeDocDefaultsFontsInStylesXML(stylesXML, profile); changed {
-			if err := pkg.Set("word/styles.xml", []byte(cleaned)); err != nil {
+		nextStyles := stylesXML
+		if cleaned, changed := sanitizeDocDefaultsFontsInStylesXML(nextStyles, profile); changed {
+			nextStyles = cleaned
+			changes++
+		}
+		if normFonts, c := normalizeCompoundFontNamesInXML(nextStyles); c > 0 {
+			nextStyles = normFonts
+			changes += c
+		}
+		if nextStyles != stylesXML {
+			if err := pkg.Set("word/styles.xml", []byte(nextStyles)); err != nil {
 				return 0, err
 			}
-			changes++
+		}
+	}
+
+	// 清洗其余全部 word/*.xml 部件（comments/header/footer/footnotes 等）中的 WPS 复合分号字体名
+	for _, name := range pkg.Names() {
+		if name == documentTarget || name == "word/styles.xml" {
+			continue
+		}
+		if !strings.HasPrefix(name, "word/") || !strings.HasSuffix(name, ".xml") {
+			continue
+		}
+		partBytes, ok := pkg.Get(name)
+		if !ok || len(partBytes) == 0 {
+			continue
+		}
+		partStr := string(partBytes)
+		if !strings.Contains(partStr, ";") && !strings.Contains(strings.ToLower(partStr), `"time"`) {
+			continue
+		}
+		if normFonts, c := normalizeCompoundFontNamesInXML(partStr); c > 0 && normFonts != partStr {
+			if err := pkg.Set(name, []byte(normFonts)); err != nil {
+				return 0, err
+			}
+			changes += c
 		}
 	}
 
@@ -155,12 +220,377 @@ func ensureSectionsHaveTemplatePageSetup(documentXML string, pageSetup templatep
 				}
 			}
 		}
+		if existing := physPgMarTagPattern.FindString(next); existing != "" {
+			clamped := clampUnsafeFooterMarginClearance(existing)
+			if clamped != existing {
+				next = strings.Replace(next, existing, clamped, 1)
+			}
+		}
 		if next != sectPr {
 			changes++
 		}
 		return next
 	})
 	return updated, changes
+}
+
+// clampUnsafeFooterMarginClearance 防止模板脏节将 w:footer 设得过于贴近 w:bottom（如重庆工程部分节 bottom=1418, footer=1191），
+// 仅当 bottom >= 1300 且 footer >= 1080（>1.9cm）且净空 (bottom - footer) < 360 twips (18pt) 时，将 w:footer 下调至 max(567, bottom-420)，
+// 避免误伤明确声明底距 2.0cm / 页脚 1.75cm (1134/992) 等紧凑模板。
+func clampUnsafeFooterMarginClearance(pgMarTag string) string {
+	bottomVal, hasBottom := parseXMLIntAttr(pgMarTag, "w:bottom")
+	footerVal, hasFooter := parseXMLIntAttr(pgMarTag, "w:footer")
+	if !hasBottom || !hasFooter || bottomVal < 1300 || footerVal < 1080 {
+		return pgMarTag
+	}
+	if bottomVal-footerVal >= 360 {
+		return pgMarTag
+	}
+	safeFooter := bottomVal - 420
+	if safeFooter < 567 {
+		safeFooter = 567
+	}
+	if safeFooter >= footerVal {
+		return pgMarTag
+	}
+	return setOrInsertXMLAttr(pgMarTag, "w:footer", strconv.Itoa(safeFooter))
+}
+
+func parseXMLIntAttr(tag, attrName string) (int, bool) {
+	for _, m := range physXMLAttrPattern.FindAllStringSubmatch(tag, -1) {
+		if len(m) == 3 && m[1] == attrName {
+			v, err := strconv.Atoi(strings.TrimSpace(m[2]))
+			if err == nil {
+				return v, true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+func setOrInsertXMLAttr(tag, attrName, newVal string) string {
+	re := regexp.MustCompile(`(\s+` + regexp.QuoteMeta(attrName) + `=")[^"]*(")`)
+	if re.MatchString(tag) {
+		return re.ReplaceAllString(tag, `${1}`+newVal+`${2}`)
+	}
+	if strings.HasSuffix(tag, "/>") {
+		return strings.TrimSuffix(tag, "/>") + fmt.Sprintf(` %s="%s"/>`, attrName, newVal)
+	}
+	return tag
+}
+
+var (
+	physTOCRightTabPattern   = regexp.MustCompile(`<w:tab\b[^>]*\bw:val="right"[^>]*>`)
+	physTOCTabPosAttrPattern = regexp.MustCompile(`\bw:pos="(\d+)"`)
+	physTOCIndTagPattern     = regexp.MustCompile(`<w:ind\b[^>]*/>`)
+	physTOCSzTagPattern      = regexp.MustCompile(`<w:sz\b[^>]*\bw:val="(\d+)"[^>]*/>`)
+	physTOCTrailingNumRe     = regexp.MustCompile(`\s*[IVXLC\d]+$`)
+	physTOCBookmarkStartRe   = regexp.MustCompile(`<w:bookmarkStart\b[^>]*\bw:name="([^"]+)"`)
+	physTOCPagerefAnchorRe   = regexp.MustCompile(`PAGEREF\s+([^\s\\<]+)`)
+	physTOCHyperlinkAttrRe   = regexp.MustCompile(`<w:hyperlink\b[^>]*\bw:anchor="([^"]+)"`)
+)
+
+const longTOCRightReserveTwips = 900
+
+func tocProfileDeclaresRightIndent(profile *templateprofile.Profile) bool {
+	if profile == nil {
+		return false
+	}
+	for _, key := range []string{"toc_entry", "toc_1", "toc_2", "toc_3", "toc_entry_1", "toc_entry_2", "toc_entry_3"} {
+		rule, ok := profile.Styles[key]
+		if !ok {
+			continue
+		}
+		rt := strings.TrimSpace(rule.RightTwips)
+		rc := strings.TrimSpace(rule.RightChars)
+		if v, err := strconv.Atoi(rt); err == nil && v > 0 {
+			return true
+		}
+		if v, err := strconv.Atoi(rc); err == nil && v > 0 {
+			return true
+		}
+		if rt != "" && strings.HasPrefix(strings.TrimSpace(rule.PropertyEvidence["RightTwips"].Source), "explicit_requirement:") {
+			return true
+		}
+		if rc != "" && strings.HasPrefix(strings.TrimSpace(rule.PropertyEvidence["RightChars"].Source), "explicit_requirement:") {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldApplyLongTOCRightReserve(title, pPr, rPr string, defaultTabPos int) bool {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return false
+	}
+	tabPos := defaultTabPos
+	if rightTab := physTOCRightTabPattern.FindString(pPr); rightTab != "" {
+		if m := physTOCTabPosAttrPattern.FindStringSubmatch(rightTab); len(m) == 2 {
+			if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+				tabPos = v
+			}
+		}
+	}
+	leftTwips := 0
+	if indTag := physTOCIndTagPattern.FindString(pPr); indTag != "" {
+		if rVal, hasR := parseXMLIntAttr(indTag, "w:right"); hasR && rVal >= longTOCRightReserveTwips {
+			return false
+		}
+		if lVal, hasL := parseXMLIntAttr(indTag, "w:left"); hasL && lVal > 0 {
+			leftTwips = lVal
+		}
+	}
+	available := tabPos - leftTwips
+	if available < 2400 {
+		return false
+	}
+	szHalfPt := 24
+	if sm := physTOCSzTagPattern.FindStringSubmatch(rPr); len(sm) == 2 {
+		if v, err := strconv.Atoi(sm[1]); err == nil && v >= 14 && v <= 40 {
+			szHalfPt = v
+		}
+	}
+	estTwips := estimateTOCTitleWidthTwips(trimmed, szHalfPt)
+	return estTwips >= available*78/100 && estTwips <= available*138/100
+}
+
+// applyLongTOCRightReserveIndentInDocumentXML 对宽度落入“满行孤立引导点 + 页码”危险区的长目录条目
+// 补充温和的右侧折行留白 w:right="900"（保留 right-aligned dot tab stop 在版心最右缘），
+// 使末尾词自然折到第 2 行后再接引导点与页码。短/中条目与模板已显式声明右缩进的样式一律跳过。
+func applyLongTOCRightReserveIndentInDocumentXML(documentXML string, profile *templateprofile.Profile) (string, int) {
+	updated, changes, _, _ := applyLongTOCRightReserveIndentWithStyles(documentXML, profile)
+	return updated, changes
+}
+
+// applyLongTOCRightReserveIndentWithStyles 在改写命中的 TOC 段落同时，收集这些段落引用的 pStyle ID 与实际右制表位，
+// 供 NormalizeDocumentPhysicalLayer 将 w:right 与 right dot tab stop 同步写入 word/styles.xml，
+// 防止 LibreOffice/unoconvert --update-index 刷新原生 TOC 域时丢弃直接 pPr 并按样式表重排。
+func applyLongTOCRightReserveIndentWithStyles(documentXML string, profile *templateprofile.Profile) (string, int, []string, map[string]int) {
+	if strings.TrimSpace(documentXML) == "" || !strings.Contains(documentXML, "PAGEREF") {
+		return documentXML, 0, nil, nil
+	}
+	if tocProfileDeclaresRightIndent(profile) {
+		return documentXML, 0, nil, nil
+	}
+	defaultTabPos := defaultTOCRightTabTwips(profile)
+	// 先全篇扫描建立书签→正文标题映射，避免目录缓存被截短时（如南开 1.1 仅缓存中文短题而锚点指向双语全称）漏写右侧留白。
+	bookmarkHeadingText := map[string]string{}
+	for _, pXML := range tblParagraphPattern.FindAllString(documentXML, -1) {
+		if strings.Contains(pXML, "PAGEREF") || !strings.Contains(pXML, "<w:bookmarkStart") {
+			continue
+		}
+		pt := strings.TrimSpace(html.UnescapeString(paragraphPlainText(pXML)))
+		if pt == "" {
+			continue
+		}
+		for _, m := range physTOCBookmarkStartRe.FindAllStringSubmatch(pXML, -1) {
+			if len(m) != 2 {
+				continue
+			}
+			name := strings.TrimSpace(m[1])
+			if name == "" || strings.EqualFold(name, "_GoBack") {
+				continue
+			}
+			if _, exists := bookmarkHeadingText[name]; !exists {
+				bookmarkHeadingText[name] = pt
+			}
+		}
+	}
+	changes := 0
+	var affectedStyles []string
+	seenStyles := map[string]bool{}
+	styleTabPos := map[string]int{}
+	updated := tblParagraphPattern.ReplaceAllStringFunc(documentXML, func(pXML string) string {
+		if !strings.Contains(pXML, "PAGEREF") || !strings.Contains(pXML, "<w:tab") {
+			return pXML
+		}
+		pPrLoc := paragraphPropertiesPattern.FindStringIndex(pXML)
+		if pPrLoc == nil {
+			return pXML
+		}
+		pPr := pXML[pPrLoc[0]:pPrLoc[1]]
+		if physTOCRightTabPattern.FindString(pPr) == "" {
+			return pXML
+		}
+		titleText := strings.TrimSpace(html.UnescapeString(paragraphPlainText(pXML)))
+		titleText = strings.TrimSpace(physTOCTrailingNumRe.ReplaceAllString(titleText, ""))
+		candidateTitle := titleText
+		anchor := ""
+		if m := physTOCPagerefAnchorRe.FindStringSubmatch(pXML); len(m) == 2 {
+			anchor = strings.TrimSpace(m[1])
+		} else if m := physTOCHyperlinkAttrRe.FindStringSubmatch(pXML); len(m) == 2 {
+			anchor = strings.TrimSpace(m[1])
+		}
+		if anchor != "" {
+			if targetText := bookmarkHeadingText[anchor]; targetText != "" &&
+				estimateTOCTitleWidthTwips(targetText, 24) > estimateTOCTitleWidthTwips(candidateTitle, 24) {
+				candidateTitle = targetText
+			}
+		}
+		if !shouldApplyLongTOCRightReserve(candidateTitle, pPr, pXML, defaultTabPos) {
+			return pXML
+		}
+		if sm := pPrStyleValPat.FindStringSubmatch(pPr); len(sm) == 2 {
+			sid := strings.TrimSpace(sm[1])
+			if sid != "" {
+				if !seenStyles[sid] {
+					seenStyles[sid] = true
+					affectedStyles = append(affectedStyles, sid)
+				}
+				if _, exists := styleTabPos[sid]; !exists {
+					if rightTab := physTOCRightTabPattern.FindString(pPr); rightTab != "" {
+						if tm := physTOCTabPosAttrPattern.FindStringSubmatch(rightTab); len(tm) == 2 {
+							if v, err := strconv.Atoi(tm[1]); err == nil && v > 0 {
+								styleTabPos[sid] = v
+							}
+						}
+					}
+				}
+			}
+		}
+		nextPPr := setTOCPPrRightReserve(pPr, longTOCRightReserveTwips)
+		if nextPPr == pPr {
+			return pXML
+		}
+		changes++
+		return pXML[:pPrLoc[0]] + nextPPr + pXML[pPrLoc[1]:]
+	})
+	return updated, changes, affectedStyles, styleTabPos
+}
+
+// syncLongTOCRightReserveToStylesXML 将 w:right 折行留白与右对齐点线制表位同步写入受影响的 TOC 样式定义。
+func syncLongTOCRightReserveToStylesXML(stylesXML string, styleIDs []string, reserveTwips, fallbackTabPos int, perStyleTabPos map[string]int) (string, int) {
+	if strings.TrimSpace(stylesXML) == "" || len(styleIDs) == 0 || reserveTwips <= 0 {
+		return stylesXML, 0
+	}
+	wantIDs := make(map[string]bool, len(styleIDs))
+	for _, id := range styleIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			wantIDs[id] = true
+		}
+	}
+	if len(wantIDs) == 0 {
+		return stylesXML, 0
+	}
+	if fallbackTabPos <= 0 {
+		fallbackTabPos = 8296
+	}
+	changes := 0
+	updated := styleDefBlockPat.ReplaceAllStringFunc(stylesXML, func(block string) string {
+		openEnd := strings.Index(block, ">")
+		if openEnd < 0 {
+			return block
+		}
+		attrs := block[:openEnd]
+		if !strings.Contains(attrs, `w:type="paragraph"`) {
+			return block
+		}
+		m := styleDefIDAttrPat.FindStringSubmatch(attrs)
+		if len(m) != 2 {
+			return block
+		}
+		styleID := strings.TrimSpace(m[1])
+		if !wantIDs[styleID] {
+			return block
+		}
+		rightTabPos := fallbackTabPos
+		if p, ok := perStyleTabPos[styleID]; ok && p > 0 {
+			rightTabPos = p
+		}
+		pPrLoc := paragraphPropertiesPattern.FindStringIndex(block)
+		if pPrLoc != nil {
+			pPr := block[pPrLoc[0]:pPrLoc[1]]
+			if indTag := physTOCIndTagPattern.FindString(pPr); indTag != "" {
+				if rVal, hasR := parseXMLIntAttr(indTag, "w:right"); hasR && rVal > 0 {
+					return block
+				}
+			}
+			nextPPr := pPr
+			if strings.HasSuffix(nextPPr, "/>") {
+				nextPPr = "<w:pPr></w:pPr>"
+			}
+			if physTOCRightTabPattern.FindString(nextPPr) == "" {
+				tabXML := fmt.Sprintf(`<w:tab w:val="right" w:leader="dot" w:pos="%d"/>`, rightTabPos)
+				if tabsIdx := strings.Index(nextPPr, "</w:tabs>"); tabsIdx >= 0 {
+					nextPPr = nextPPr[:tabsIdx] + tabXML + nextPPr[tabsIdx:]
+				} else {
+					tabsXML := `<w:tabs>` + tabXML + `</w:tabs>`
+					insertPos := -1
+					for _, marker := range []string{"<w:spacing", "<w:ind", "<w:jc", "<w:rPr"} {
+						if idx := strings.Index(nextPPr, marker); idx >= 0 && (insertPos < 0 || idx < insertPos) {
+							insertPos = idx
+						}
+					}
+					if insertPos < 0 {
+						insertPos = strings.LastIndex(nextPPr, "</w:pPr>")
+					}
+					if insertPos >= 0 {
+						nextPPr = nextPPr[:insertPos] + tabsXML + nextPPr[insertPos:]
+					}
+				}
+			}
+			nextPPr = setTOCPPrRightReserve(nextPPr, reserveTwips)
+			if nextPPr == pPr {
+				return block
+			}
+			changes++
+			return block[:pPrLoc[0]] + nextPPr + block[pPrLoc[1]:]
+		}
+		newPPr := fmt.Sprintf(`<w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="%d"/></w:tabs><w:ind w:right="%d"/></w:pPr>`, rightTabPos, reserveTwips)
+		insertAt := strings.Index(block, "<w:rPr")
+		if insertAt < 0 {
+			insertAt = strings.LastIndex(block, "</w:style>")
+		}
+		if insertAt < 0 {
+			return block
+		}
+		changes++
+		return block[:insertAt] + newPPr + block[insertAt:]
+	})
+	return updated, changes
+}
+
+func estimateTOCTitleWidthTwips(text string, szHalfPt int) int {
+	szPt := float64(szHalfPt) / 2.0
+	var width float64
+	for _, r := range text {
+		switch {
+		case r > 0x2E7F: // CJK 与全角字符/括号
+			width += szPt * 20.0
+		case r == ' ':
+			width += szPt * 4.8
+		case r >= 'A' && r <= 'Z':
+			width += szPt * 11.2
+		default:
+			width += szPt * 8.8
+		}
+	}
+	return int(math.Round(width))
+}
+
+func setTOCPPrRightReserve(pPr string, reserveTwips int) string {
+	valStr := strconv.Itoa(reserveTwips)
+	if indLoc := physTOCIndTagPattern.FindStringIndex(pPr); indLoc != nil {
+		indTag := pPr[indLoc[0]:indLoc[1]]
+		newInd := setOrInsertXMLAttr(indTag, "w:right", valStr)
+		return pPr[:indLoc[0]] + newInd + pPr[indLoc[1]:]
+	}
+	indXML := fmt.Sprintf(`<w:ind w:right="%s"/>`, valStr)
+	insertPos := -1
+	for _, marker := range []string{"<w:jc", "<w:rPr", "<w:sectPr", "<w:pPrChange"} {
+		if idx := strings.Index(pPr, marker); idx >= 0 && (insertPos < 0 || idx < insertPos) {
+			insertPos = idx
+		}
+	}
+	if insertPos < 0 {
+		insertPos = strings.LastIndex(pPr, "</w:pPr>")
+	}
+	if insertPos < 0 {
+		return pPr
+	}
+	return pPr[:insertPos] + indXML + pPr[insertPos:]
 }
 
 // mergeDeclaredXMLAttrs 用 wantTag 中显式声明的属性更新 existingTag，保留 existingTag 中未被声明的其它属性（如 w:gutter / w:orient）。
@@ -270,6 +700,39 @@ func templateRequiresOddEvenHeaders(profile *templateprofile.Profile) bool {
 	return policy == "odd_even" || profile.HeaderEven.Exists || strings.TrimSpace(profile.RulePack.EvenHeaderText) != ""
 }
 
+var physEvenHeaderFooterRefPattern = regexp.MustCompile(`<w:(?:header|footer)Reference\b[^>]*\bw:type="even"`)
+
+func documentHasEvenHeaderOrFooterReference(documentXML string) bool {
+	return physEvenHeaderFooterRefPattern.MatchString(documentXML)
+}
+
+// syncSettingsXMLForDocumentAndTemplate 结合当前 document.xml 实际存在的偶数页引用与模板规则同步
+// word/settings.xml：仅当模板要求奇偶页且文档确实绑定了 w:type="even" 页眉/页脚时才启用
+// <w:evenAndOddHeaders/>，否则清除该开关，避免单面模式下 50% 偶数页变成无页眉无页脚裸页。
+func syncSettingsXMLForDocumentAndTemplate(settingsXML, documentXML string, profile *templateprofile.Profile) (string, bool) {
+	if strings.TrimSpace(settingsXML) == "" || profile == nil {
+		return settingsXML, false
+	}
+	wantOddEven := templateRequiresOddEvenHeaders(profile) && documentHasEvenHeaderOrFooterReference(documentXML)
+	next := settingsXML
+	if wantOddEven {
+		if updated, ok := ooxmlpatch.ApplySettingsProperties(next, ooxmlpatch.SettingsPropertiesSpec{
+			EvenAndOddHeaders:  true,
+			UpdateFieldsOnOpen: true,
+		}); ok {
+			next = updated
+		}
+	} else {
+		next = physEvenOddHeadersPattern.ReplaceAllString(next, "")
+		if updated, ok := ooxmlpatch.ApplySettingsProperties(next, ooxmlpatch.SettingsPropertiesSpec{
+			UpdateFieldsOnOpen: true,
+		}); ok {
+			next = updated
+		}
+	}
+	return next, next != settingsXML
+}
+
 // syncSettingsXMLForTemplate 同步 word/settings.xml 中的奇偶页页眉开关与打开自动刷新域设置。
 func syncSettingsXMLForTemplate(settingsXML string, profile *templateprofile.Profile) (string, bool) {
 	if strings.TrimSpace(settingsXML) == "" || profile == nil {
@@ -293,6 +756,326 @@ func syncSettingsXMLForTemplate(settingsXML string, profile *templateprofile.Pro
 		}
 	}
 	return next, next != settingsXML
+}
+
+var physCanonicalFontNames = map[string]string{
+	"宋体":              "宋体",
+	"黑体":              "黑体",
+	"楷体":              "楷体",
+	"仿宋":              "仿宋",
+	"仿宋_gb2312":       "仿宋_GB2312",
+	"楷体_gb2312":       "楷体_GB2312",
+	"微软雅黑":            "微软雅黑",
+	"华文中宋":            "华文中宋",
+	"方正小标宋简体":         "方正小标宋简体",
+	"等线":              "等线",
+	"times new roman": "Times New Roman",
+	"arial":           "Arial",
+	"calibri":         "Calibri",
+	"cambria":         "Cambria",
+	"courier new":     "Courier New",
+	"georgia":         "Georgia",
+	"symbol":          "Symbol",
+	"simsun":          "SimSun",
+	"simhei":          "SimHei",
+	"kaiti":           "KaiTi",
+	"fangsong":        "FangSong",
+	"nsimsun":         "NSimSun",
+	"dengxian":        "DengXian",
+}
+
+// normalizeCompoundFontName 归一化 WPS 复合分号字体名（如 "宋体;SimSun"、"黑体;SimHei"、
+// "time;Times New Roman"）与常见截断笔误（"time" → "Times New Roman"），防止 LibreOffice
+// 与 fontconfig 无法匹配字体而回退到超大行高默认字体。
+func normalizeCompoundFontName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	if strings.EqualFold(trimmed, "time") {
+		return "Times New Roman"
+	}
+	if !strings.Contains(trimmed, ";") {
+		return raw
+	}
+	parts := strings.Split(trimmed, ";")
+	fallback := ""
+	for _, p := range parts {
+		cand := strings.TrimSpace(p)
+		if cand == "" {
+			continue
+		}
+		if canon, ok := physCanonicalFontNames[strings.ToLower(cand)]; ok {
+			return canon
+		}
+		if fallback == "" && !strings.EqualFold(cand, "time") {
+			fallback = cand
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "Times New Roman"
+}
+
+var physFontAttrReplacePattern = regexp.MustCompile(`(\bw:(?:ascii|hAnsi|eastAsia|cs)=")([^"]*)(")`)
+
+// normalizeCompoundFontNamesInXML 扫描 XML 中所有 <w:rFonts .../>（含 <w:txbxContent> 图形文本框）
+// 并将复合分号字体名与 "time" 截断笔误归一化为单一标准字体名。
+func normalizeCompoundFontNamesInXML(xmlStr string) (string, int) {
+	if !strings.Contains(xmlStr, "<w:rFonts") {
+		return xmlStr, 0
+	}
+	changes := 0
+	updated := physRFontsTagPattern.ReplaceAllStringFunc(xmlStr, func(tag string) string {
+		if !strings.Contains(tag, ";") && !strings.Contains(strings.ToLower(tag), `"time"`) {
+			return tag
+		}
+		return physFontAttrReplacePattern.ReplaceAllStringFunc(tag, func(attr string) string {
+			m := physFontAttrReplacePattern.FindStringSubmatch(attr)
+			if len(m) != 4 {
+				return attr
+			}
+			norm := normalizeCompoundFontName(m[2])
+			if norm == m[2] {
+				return attr
+			}
+			changes++
+			return m[1] + norm + m[3]
+		})
+	})
+	return updated, changes
+}
+
+var (
+	physWspBlockPattern        = regexp.MustCompile(`(?s)<wps:wsp\b.*?</wps:wsp>`)
+	physAExtPattern            = regexp.MustCompile(`<a:ext\s+cx="(\d+)"\s+cy="(\d+)"`)
+	physWpsBodyPrPattern       = regexp.MustCompile(`(?s)<wps:bodyPr\b[^>]*>.*?</wps:bodyPr>|<wps:bodyPr\b[^>]*/>`)
+	physTxbxContentPattern     = regexp.MustCompile(`(?s)(<w:txbxContent\b[^>]*>)(.*?)(</w:txbxContent>)`)
+	physTxbxParaPattern        = regexp.MustCompile(`(?s)<w:p\b[^>]*/>|<w:p(?:\s[^>]*)?>.*?</w:p>`)
+	physRunSzValPattern        = regexp.MustCompile(`<w:sz\b[^>]*\bw:val="(\d+)"[^>]*/>`)
+	physRunSzTagReplacePattern = regexp.MustCompile(`<w:sz\b[^>]*\bw:val="\d+"[^>]*/>`)
+	physRunSzCsReplacePattern  = regexp.MustCompile(`<w:szCs\b[^>]*\bw:val="\d+"[^>]*/>`)
+	physVTextboxOpenPattern    = regexp.MustCompile(`<v:textbox\b([^>]*)>`)
+)
+
+const physNormalizedWpsBodyPr = `<wps:bodyPr lIns="25400" tIns="12700" rIns="25400" bIns="12700" wrap="square" anchor="ctr"><a:normAutofit/></wps:bodyPr>`
+
+func visualCharWidth(text string) float64 {
+	var total float64
+	for _, r := range text {
+		if r == '\r' || r == '\n' {
+			continue
+		}
+		if r <= 0x7f {
+			total += 0.58
+			continue
+		}
+		if unicode.IsSpace(r) {
+			total += 0.35
+			continue
+		}
+		total += 1.02
+	}
+	return total
+}
+
+func estimateFlowchartLines(visChars []float64, pt, availW float64) int {
+	if pt <= 0 || availW <= 0 {
+		return len(visChars)
+	}
+	total := 0
+	effectiveSingleW := availW * 0.94
+	// 多行中文折行存在标点避头尾换行损耗，需采用更保守的有效行宽避免末字溢出压线
+	effectiveMultiW := availW * 0.86
+	for _, vc := range visChars {
+		if vc <= 0 {
+			total++
+			continue
+		}
+		need := vc * pt
+		if need <= effectiveSingleW {
+			total++
+			continue
+		}
+		lines := int(math.Ceil(need / effectiveMultiW))
+		if lines < 2 {
+			lines = 2
+		}
+		total += lines
+	}
+	return total
+}
+
+func pickFlowchartFontPt(visChars []float64, curPt, availW, availH float64) (float64, int) {
+	if curPt <= 0 {
+		curPt = 10.5
+	}
+	bestPt := curPt
+	bestLines := estimateFlowchartLines(visChars, curPt, availW)
+	for pt := curPt; pt >= 6.5; pt -= 0.5 {
+		lines := estimateFlowchartLines(visChars, pt, availW)
+		linePt := pt * 1.16
+		bestPt = pt
+		bestLines = lines
+		if float64(lines)*linePt <= availH*0.92 {
+			return pt, lines
+		}
+	}
+	return bestPt, bestLines
+}
+
+// normalizeFlowchartTextboxesInDocumentXML 对流程图/绘图组合框中的 <wps:wsp> 文本框执行
+// 几何保真防裁切归一化：紧收内边距至 2pt/1pt、垂直居中、开启 normAutofit、按真实几何容量
+// 计算紧缩精确行距并在原字号确实溢出时最小必要下调字号；零文字改动、零坐标改动、零节点增删。
+func normalizeFlowchartTextboxesInDocumentXML(docXML string) (string, int) {
+	if !strings.Contains(docXML, "<wps:wsp") && !strings.Contains(docXML, "<v:textbox") {
+		return docXML, 0
+	}
+	changes := 0
+	updated := physWspBlockPattern.ReplaceAllStringFunc(docXML, func(wsp string) string {
+		if !strings.Contains(wsp, "<wps:txbx") || !strings.Contains(wsp, "</w:txbxContent>") {
+			return wsp
+		}
+		extM := physAExtPattern.FindStringSubmatch(wsp)
+		if len(extM) != 3 {
+			return wsp
+		}
+		cx, err1 := strconv.ParseInt(extM[1], 10, 64)
+		cy, err2 := strconv.ParseInt(extM[2], 10, 64)
+		if err1 != nil || err2 != nil || cx <= 0 || cy <= 0 {
+			return wsp
+		}
+		cxPt := float64(cx) / 12700.0
+		cyPt := float64(cy) / 12700.0
+		// 仅处理典型流程图方框范围，避开整页正文大文本框与极小图标装饰框
+		if cxPt < 40 || cxPt > 420 || cyPt < 14 || cyPt > 260 {
+			return wsp
+		}
+
+		availW := cxPt - 4.0
+		availH := cyPt - 2.0
+		nextWsp := wsp
+		wspChanged := false
+
+		if bodyM := physWpsBodyPrPattern.FindString(nextWsp); bodyM != "" && bodyM != physNormalizedWpsBodyPr {
+			nextWsp = physWpsBodyPrPattern.ReplaceAllStringFunc(nextWsp, func(old string) string {
+				if old != physNormalizedWpsBodyPr {
+					return physNormalizedWpsBodyPr
+				}
+				return old
+			})
+			wspChanged = true
+		}
+
+		nextWsp = physTxbxContentPattern.ReplaceAllStringFunc(nextWsp, func(block string) string {
+			m := physTxbxContentPattern.FindStringSubmatch(block)
+			if len(m) != 4 {
+				return block
+			}
+			inner := m[2]
+			paras := physTxbxParaPattern.FindAllString(inner, -1)
+			if len(paras) == 0 {
+				return block
+			}
+
+			var nonEmptyVis []float64
+			maxHalfPt := 0
+			for _, p := range paras {
+				plain := strings.TrimSpace(paragraphPlainText(p))
+				if plain == "" {
+					continue
+				}
+				nonEmptyVis = append(nonEmptyVis, visualCharWidth(plain))
+				for _, sm := range physRunSzValPattern.FindAllStringSubmatch(p, -1) {
+					if v, e := strconv.Atoi(sm[1]); e == nil && v > maxHalfPt {
+						maxHalfPt = v
+					}
+				}
+			}
+			if len(nonEmptyVis) == 0 {
+				return block
+			}
+			curPt := 10.5
+			if maxHalfPt > 0 {
+				curPt = float64(maxHalfPt) / 2.0
+			}
+			targetPt, totalLines := pickFlowchartFontPt(nonEmptyVis, curPt, availW, availH)
+			shrink := targetPt < curPt-0.01
+			targetHalfPt := int(math.Round(targetPt * 2.0))
+			targetLineTwips := int(math.Round(targetPt * 1.16 * 20.0))
+			if targetLineTwips < 140 {
+				targetLineTwips = 140
+			}
+			align := "left"
+			if len(nonEmptyVis) == 1 && totalLines == 1 {
+				align = "center"
+			}
+
+			innerNext := physTxbxParaPattern.ReplaceAllStringFunc(inner, func(p string) string {
+				plain := strings.TrimSpace(paragraphPlainText(p))
+				hasMediaOrMath := strings.Contains(p, "<w:drawing") || strings.Contains(p, "<w:pict") || strings.Contains(p, "<w:object") || strings.Contains(p, "<m:oMath")
+				if plain == "" && !hasMediaOrMath {
+					// 保留空段落节点（零删除），仅压紧高度消除多余空白占位
+					patched, _ := applyLegacyParagraphSpec(p, ooxmlpatch.ParagraphPropertiesSpec{
+						BeforeTwips:    0,
+						BeforeTwipsSet: true,
+						AfterTwips:     0,
+						AfterTwipsSet:  true,
+						LineTwips:      20,
+						LineRule:       "exact",
+					})
+					patched = physRunSzTagReplacePattern.ReplaceAllString(patched, `<w:sz w:val="2"/>`)
+					patched = physRunSzCsReplacePattern.ReplaceAllString(patched, `<w:szCs w:val="2"/>`)
+					return patched
+				}
+				patched, _ := applyLegacyParagraphSpec(p, ooxmlpatch.ParagraphPropertiesSpec{
+					Alignment:         align,
+					BeforeTwips:       0,
+					BeforeTwipsSet:    true,
+					AfterTwips:        0,
+					AfterTwipsSet:     true,
+					LineTwips:         targetLineTwips,
+					LineRule:          "exact",
+					FirstLineTwips:    0,
+					FirstLineTwipsSet: true,
+					FirstLineChars:    0,
+					FirstLineCharsSet: true,
+					LeftTwips:         0,
+					LeftTwipsSet:      true,
+					RightTwips:        0,
+					RightTwipsSet:     true,
+				})
+				if shrink {
+					szTag := fmt.Sprintf(`<w:sz w:val="%d"/>`, targetHalfPt)
+					szCsTag := fmt.Sprintf(`<w:szCs w:val="%d"/>`, targetHalfPt)
+					patched = physRunSzTagReplacePattern.ReplaceAllString(patched, szTag)
+					patched = physRunSzCsReplacePattern.ReplaceAllString(patched, szCsTag)
+				}
+				return patched
+			})
+			if innerNext != inner {
+				wspChanged = true
+				return m[1] + innerNext + m[3]
+			}
+			return block
+		})
+
+		if wspChanged {
+			changes++
+		}
+		return nextWsp
+	})
+
+	// 同步为 <mc:Fallback> 中的 <v:textbox> 补充紧收内边距（仅在未显式声明 inset 时）
+	updated = physVTextboxOpenPattern.ReplaceAllStringFunc(updated, func(tag string) string {
+		if strings.Contains(tag, "inset=") {
+			return tag
+		}
+		changes++
+		return strings.TrimSuffix(tag, ">") + ` inset="2pt,1pt,2pt,1pt">`
+	})
+	return updated, changes
 }
 
 // sanitizeDocDefaultsFontsInStylesXML 仅清洗 word/styles.xml 中 docDefaults/rPrDefault 的占位字体与主题槽，

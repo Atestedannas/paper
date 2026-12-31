@@ -3,11 +3,52 @@ package templateapply
 import (
 	"context"
 	"reflect"
+	"regexp"
 	"strings"
 
+	"github.com/paper-format-checker/backend/internal/core/ooxmlpatch"
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
 	"github.com/paper-format-checker/backend/internal/core/templateprofile"
 )
+
+var (
+	runningCenterJCPattern = regexp.MustCompile(`<w:jc\b[^>]*\bw:val="center"[^>]*/>`)
+	runningSpacingTagPat   = regexp.MustCompile(`<w:spacing\b[^>]*/>`)
+)
+
+// normalizeCenteredRunningParagraphsXML ensures centered header/footer paragraphs explicitly
+// zero out inherited first-line/left/right indents (from Normal) and paragraph spacing so
+// visual centering in Word/WPS/LibreOffice matches the page center.
+func normalizeCenteredRunningParagraphsXML(xmlContent string) string {
+	return templateProfileDocElementPattern.ReplaceAllStringFunc(xmlContent, func(para string) string {
+		if !strings.HasPrefix(para, "<w:p") || !runningCenterJCPattern.MatchString(para) {
+			return para
+		}
+		spec := ooxmlpatch.ParagraphPropertiesSpec{
+			LeftTwips:         0,
+			LeftTwipsSet:      true,
+			RightTwips:        0,
+			RightTwipsSet:     true,
+			FirstLineTwips:    0,
+			FirstLineTwipsSet: true,
+			FirstLineChars:    0,
+			FirstLineCharsSet: true,
+		}
+		if !runningSpacingTagPat.MatchString(para) {
+			spec.BeforeTwips = 0
+			spec.BeforeTwipsSet = true
+			spec.AfterTwips = 0
+			spec.AfterTwipsSet = true
+			spec.LineTwips = 240
+			spec.LineRule = "auto"
+		}
+		updated, changed := ooxmlpatch.ApplyParagraphProperties(para, spec)
+		if !changed {
+			return para
+		}
+		return updated
+	})
+}
 
 // ApplyTemplateProfileRunningFormatting corrects explicit typography on active
 // header/footer parts while preserving their text, fields and relationships.
@@ -64,6 +105,9 @@ func ApplyTemplateProfileRunningFormatting(ctx context.Context, filename string,
 				replacement = applyTemplateProfileHeaderRunFormatting(replacement, "", 0, true)
 			}
 			updated = updated[:span.Start] + replacement + updated[span.End:]
+		}
+		if centered := normalizeCenteredRunningParagraphsXML(updated); centered != updated {
+			updated = centered
 		}
 		if updated != string(raw) {
 			pkg.Set(target, []byte(updated))

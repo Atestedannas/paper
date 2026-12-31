@@ -80,6 +80,9 @@ func TestBuildHeaderFooterXMLSupportsDoubleHeaderAndChineseTotalPages(t *testing
 	for _, want := range []string{
 		`<w:hdr`,
 		`<w:bottom w:val="double" w:sz="4" w:space="1" w:color="auto"/>`,
+		`<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/>`,
+		`<w:ind w:left="0" w:right="0" w:firstLine="0" w:firstLineChars="0"/>`,
+		`<w:color w:val="000000"/>`,
 		`重庆人文科技学院2026届护理学专业本科毕业论文/设计`,
 	} {
 		if !strings.Contains(header, want) {
@@ -177,5 +180,51 @@ func TestBuildHeaderXMLRespectsFontASCIIWithTimesNewRomanDefault(t *testing.T) {
 	})
 	if !strings.Contains(defaulted, `w:eastAsia="宋体" w:ascii="Times New Roman" w:hAnsi="Times New Roman"`) {
 		t.Fatalf("expected default Times New Roman on ascii/hAnsi, got:\n%s", defaulted)
+	}
+}
+
+func TestApplySectionHeaderFooterSpecsRemovesTitlePgAndMirrorsEvenFooter(t *testing.T) {
+	docxPath := writePatchTestDocx(t, map[string]string{
+		"[Content_Types].xml":          `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>`,
+		"word/_rels/document.xml.rels": `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>`,
+		"word/footer1.xml":             `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r></w:p></w:ftr>`,
+		"word/document.xml": `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>` +
+			`<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rIdF1"/></w:sectPr></w:pPr></w:p>` +
+			`<w:sectPr><w:titlePg/></w:sectPr></w:body></w:document>`,
+	})
+	pkg, err := ooxmlpkg.Open(docxPath)
+	if err != nil {
+		t.Fatalf("open docx: %v", err)
+	}
+
+	specs := []SectionHeaderFooterSpec{
+		{
+			SectionIndex:     1,
+			ClearFirstHeader: true,
+			ClearFirstFooter: true,
+			DefaultHeaderXML: BuildHeaderXML("奇数页标题", HeaderFooterPolicySpec{FontEastAsia: "宋体", FontSizeHalf: 18}),
+			EvenHeaderXML:    BuildHeaderXML("偶数页校名", HeaderFooterPolicySpec{FontEastAsia: "宋体", FontSizeHalf: 18}),
+			DefaultFooterXML: BuildPageFooterXML(PageNumberingPolicySpec{BodyFormat: "decimal", BodyStart: 1}),
+			PageNumberFormat: "decimal",
+			PageNumberStart:  1,
+		},
+	}
+	if _, err := ApplySectionHeaderFooterSpecs(pkg, "word/document.xml", specs); err != nil {
+		t.Fatalf("ApplySectionHeaderFooterSpecs() err = %v", err)
+	}
+	docBytes, _ := pkg.Get("word/document.xml")
+	doc := string(docBytes)
+	sects := sectionPropertiesElement.FindAllString(doc, -1)
+	if len(sects) != 2 {
+		t.Fatalf("expected 2 sections, got %d", len(sects))
+	}
+	if !strings.Contains(sects[0], `<w:footerReference w:type="even" r:id="rIdF1"/>`) {
+		t.Fatalf("expected front section default footer mirrored to even under evenAndOddHeaders, got: %s", sects[0])
+	}
+	if strings.Contains(sects[1], "<w:titlePg") {
+		t.Fatalf("expected stale w:titlePg removed on body section, got: %s", sects[1])
+	}
+	if !strings.Contains(sects[1], `<w:footerReference w:type="even"`) {
+		t.Fatalf("expected body section default footer mirrored to even, got: %s", sects[1])
 	}
 }

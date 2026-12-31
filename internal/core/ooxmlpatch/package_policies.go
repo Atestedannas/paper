@@ -53,13 +53,15 @@ var (
 )
 
 type HeaderFooterPolicySpec struct {
-	Policy       string
-	OddText      string
-	EvenText     string
-	HeaderLine   string
-	FontEastAsia string
-	FontASCII    string
-	FontSizeHalf int
+	Policy           string
+	OddText          string
+	EvenText         string
+	HeaderLine       string
+	FontEastAsia     string
+	FontASCII        string
+	FontSizeHalf     int
+	StyleRefTarget   string
+	HeaderBorderSize int
 }
 
 type PageNumberingPolicySpec struct {
@@ -69,6 +71,8 @@ type PageNumberingPolicySpec struct {
 	BodyStart    int
 	BodyWrapper  string
 	FontSizeHalf int
+	FontEastAsia string
+	FontASCII    string
 }
 
 func ApplyHeaderFooterAndPageNumbering(pkg *ooxmlpkg.DocxPackage, documentTarget string, header HeaderFooterPolicySpec, page PageNumberingPolicySpec) (int, error) {
@@ -385,40 +389,82 @@ func headerXML(text string, spec HeaderFooterPolicySpec) string {
 	border := ""
 	switch spec.HeaderLine {
 	case "double":
-		border = `<w:pBdr><w:bottom w:val="double" w:sz="4" w:space="1" w:color="auto"/></w:pBdr>`
+		sz := 4
+		if spec.HeaderBorderSize > 0 {
+			sz = spec.HeaderBorderSize
+		}
+		border = fmt.Sprintf(`<w:pBdr><w:bottom w:val="double" w:sz="%d" w:space="1" w:color="auto"/></w:pBdr>`, sz)
 	case "", "none":
 	default:
-		border = `<w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="auto"/></w:pBdr>`
+		sz := 6
+		if spec.HeaderBorderSize > 0 {
+			sz = spec.HeaderBorderSize
+		}
+		border = fmt.Sprintf(`<w:pBdr><w:bottom w:val="single" w:sz="%d" w:space="1" w:color="auto"/></w:pBdr>`, sz)
 	}
 	fontASCII := strings.TrimSpace(spec.FontASCII)
 	if fontASCII == "" {
 		fontASCII = "Times New Roman"
 	}
-	runProperties := fmt.Sprintf(`<w:rPr><w:rFonts w:eastAsia="%s" w:ascii="%s" w:hAnsi="%s"/><w:sz w:val="%d"/><w:szCs w:val="%d"/></w:rPr>`,
+	runProperties := fmt.Sprintf(`<w:rPr><w:rFonts w:eastAsia="%s" w:ascii="%s" w:hAnsi="%s"/><w:color w:val="000000"/><w:sz w:val="%d"/><w:szCs w:val="%d"/></w:rPr>`,
 		escapeText(spec.FontEastAsia), escapeText(fontASCII), escapeText(fontASCII), spec.FontSizeHalf, spec.FontSizeHalf)
 	body := `<w:r>` + runProperties + `<w:t>` + escapeText(text) + `</w:t></w:r>`
 	if strings.EqualFold(strings.TrimSpace(text), "chapter") {
+		styleRefArg := "1"
+		if t := strings.TrimSpace(spec.StyleRefTarget); t != "" {
+			allDigits := true
+			for _, r := range t {
+				if r < '0' || r > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				styleRefArg = t
+			} else {
+				styleRefArg = `"` + escapeText(t) + `"`
+			}
+		}
 		body = `<w:r>` + runProperties + `<w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r>` +
-			`<w:r>` + runProperties + `<w:instrText xml:space="preserve"> STYLEREF 1 \* MERGEFORMAT </w:instrText></w:r>` +
+			`<w:r>` + runProperties + `<w:instrText xml:space="preserve"> STYLEREF ` + styleRefArg + ` \* MERGEFORMAT </w:instrText></w:r>` +
 			`<w:r>` + runProperties + `<w:fldChar w:fldCharType="separate"/></w:r>` +
 			`<w:r>` + runProperties + `<w:t></w:t></w:r>` +
 			`<w:r>` + runProperties + `<w:fldChar w:fldCharType="end"/></w:r>`
 	}
-	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr>%s<w:jc w:val="center"/></w:pPr>%s</w:p></w:hdr>`, border, body)
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr>%s<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="center"/></w:pPr>%s</w:p></w:hdr>`, border, body)
 }
 
 func footerXML(page PageNumberingPolicySpec) string {
-	if page.BodyWrapper == "dash" || page.Policy == "nuaa_dash_arabic_bottom_right" {
-		return `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>-</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>-</w:t></w:r></w:p></w:ftr>`
-	}
-	if page.BodyWrapper == "chinese_total" || page.Policy == "chinese_page_total" {
+	buildFooterRunPr := func(defaultSz int) string {
 		sz := page.FontSizeHalf
 		if sz <= 0 {
-			sz = 21
+			sz = defaultSz
+		}
+		if sz <= 0 && strings.TrimSpace(page.FontEastAsia) == "" && strings.TrimSpace(page.FontASCII) == "" {
+			return ""
+		}
+		ea := strings.TrimSpace(page.FontEastAsia)
+		if ea == "" {
+			ea = "宋体"
+		}
+		asc := strings.TrimSpace(page.FontASCII)
+		if asc == "" {
+			asc = "Times New Roman"
+		}
+		if sz <= 0 {
+			sz = 18
 		}
 		szStr := strconv.Itoa(sz)
-		runPr := `<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体" w:hAnsi="Times New Roman"/><w:sz w:val="` + szStr + `"/><w:szCs w:val="` + szStr + `"/></w:rPr>`
-		return `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/>` + runPr + `</w:pPr>` +
+		return `<w:rPr><w:rFonts w:ascii="` + escapeText(asc) + `" w:eastAsia="` + escapeText(ea) + `" w:hAnsi="` + escapeText(asc) + `"/><w:color w:val="000000"/><w:sz w:val="` + szStr + `"/><w:szCs w:val="` + szStr + `"/></w:rPr>`
+	}
+	const centeredRunPPr = `<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="center"/>`
+	if page.BodyWrapper == "dash" || page.Policy == "nuaa_dash_arabic_bottom_right" {
+		runPr := buildFooterRunPr(0)
+		return `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr>` + centeredRunPPr + runPr + `</w:pPr><w:r>` + runPr + `<w:t>-</w:t></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="begin"/></w:r><w:r>` + runPr + `<w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="end"/></w:r><w:r>` + runPr + `<w:t>-</w:t></w:r></w:p></w:ftr>`
+	}
+	if page.BodyWrapper == "chinese_total" || page.Policy == "chinese_page_total" {
+		runPr := buildFooterRunPr(21)
+		return `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr>` + centeredRunPPr + runPr + `</w:pPr>` +
 			`<w:r>` + runPr + `<w:t xml:space="preserve">第 </w:t></w:r>` +
 			`<w:r>` + runPr + `<w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r>` + runPr + `<w:instrText xml:space="preserve"> PAGE \* MERGEFORMAT </w:instrText></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="separate"/></w:r><w:r>` + runPr + `<w:t>1</w:t></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="end"/></w:r>` +
 			`<w:r>` + runPr + `<w:t xml:space="preserve"> 页 共 </w:t></w:r>` +
@@ -426,7 +472,8 @@ func footerXML(page PageNumberingPolicySpec) string {
 			`<w:r>` + runPr + `<w:t xml:space="preserve"> 页</w:t></w:r>` +
 			`</w:p></w:ftr>`
 	}
-	return `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>`
+	runPr := buildFooterRunPr(0)
+	return `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr>` + centeredRunPPr + runPr + `</w:pPr><w:r>` + runPr + `<w:fldChar w:fldCharType="begin"/></w:r><w:r>` + runPr + `<w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r>` + runPr + `<w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>`
 }
 
 func headingNumberingXML(levels []string) string {
@@ -518,6 +565,7 @@ var (
 	anyEvenHeaderFooterRefPattern = regexp.MustCompile(`<w:(?:header|footer)Reference\b[^>]*\bw:type="even"[^>]*/>`)
 	anyHeaderFooterRefIDPattern   = regexp.MustCompile(`<w:(?:header|footer)Reference\b[^>]*\br:id="([^"]+)"`)
 	evenAndOddHeadersTagPattern   = regexp.MustCompile(`(?s)<w:evenAndOddHeaders\b[^>]*/>|<w:evenAndOddHeaders\b[^>]*>.*?</w:evenAndOddHeaders>`)
+	titlePgElementPattern         = regexp.MustCompile(`(?s)<w:titlePg\b[^>]*(?:/>|>.*?</w:titlePg>)`)
 	relTargetAttrPattern          = regexp.MustCompile(`\bTarget="([^"]+)"`)
 )
 
@@ -627,7 +675,14 @@ func ApplySectionHeaderFooterSpecs(pkg *ooxmlpkg.DocxPackage, documentTarget str
 			refs = append(refs, sectionReference{kind: "header", refType: "first", relID: writePart("header", spec.FirstHeaderXML)})
 		}
 		if spec.DefaultFooterXML != "" {
-			refs = append(refs, sectionReference{kind: "footer", refType: "default", relID: writePart("footer", spec.DefaultFooterXML)})
+			defaultFooterRelID := writePart("footer", spec.DefaultFooterXML)
+			refs = append(refs, sectionReference{kind: "footer", refType: "default", relID: defaultFooterRelID})
+			if needEvenOdd && !spec.ClearFooter && spec.EvenFooterXML == "" {
+				refs = append(refs, sectionReference{kind: "footer", refType: "even", relID: defaultFooterRelID})
+			}
+		}
+		if spec.DefaultHeaderXML != "" && needEvenOdd && !spec.ClearHeader && spec.EvenHeaderXML == "" && !spec.ClearEvenHeader {
+			refs = append(refs, sectionReference{kind: "header", refType: "even", relID: writePart("header", spec.DefaultHeaderXML)})
 		}
 		if spec.EvenFooterXML != "" {
 			refs = append(refs, sectionReference{kind: "footer", refType: "even", relID: writePart("footer", spec.EvenFooterXML)})
@@ -643,6 +698,8 @@ func ApplySectionHeaderFooterSpecs(pkg *ooxmlpkg.DocxPackage, documentTarget str
 			if !strings.Contains(section, "<w:titlePg") {
 				section = insertAfterSectionStart(section, `<w:titlePg/>`)
 			}
+		} else if (spec.ClearHeader || spec.ClearFirstHeader) && (spec.ClearFooter || spec.ClearFirstFooter) {
+			section = titlePgElementPattern.ReplaceAllString(section, "")
 		}
 		if spec.PageNumberFormat != "" {
 			section = pageNumberTypeElement.ReplaceAllString(section, "")
@@ -663,6 +720,7 @@ func ApplySectionHeaderFooterSpecs(pkg *ooxmlpkg.DocxPackage, documentTarget str
 	}
 	hasAnyEvenRef := anyEvenHeaderFooterRefPattern.MatchString(documentXML)
 	if needEvenOdd || hasAnyEvenRef {
+		documentXML = mirrorDefaultFooterToEvenWhenEvenOddEnabled(documentXML, specByIndex)
 		settingsXML := ensureSettingsXML(pkg)
 		if updated, ok := ApplySettingsProperties(settingsXML, SettingsPropertiesSpec{EvenAndOddHeaders: true}); ok {
 			pkg.Set(settingsTarget, []byte(updated))
@@ -683,6 +741,59 @@ func ApplySectionHeaderFooterSpecs(pkg *ooxmlpkg.DocxPackage, documentTarget str
 		changed++
 	}
 	return changed, nil
+}
+
+var (
+	footerRefTagPattern  = regexp.MustCompile(`<w:footerReference\b[^>]*/>`)
+	evenFooterRefPattern = regexp.MustCompile(`<w:footerReference\b[^>]*\bw:type="even"[^>]*/>`)
+)
+
+// mirrorDefaultFooterToEvenWhenEvenOddEnabled 在文档启用 <w:evenAndOddHeaders/> 时，
+// 若某节持有自己的 default 页脚引用但缺少 even 页脚引用（且未显式要求清空页脚/偶数页脚），
+// 自动将 default 页脚关系镜像给 even，防止前置/正文偶数页因缺 even 引用而丢失页码。
+func mirrorDefaultFooterToEvenWhenEvenOddEnabled(documentXML string, specByIndex map[int]SectionHeaderFooterSpec) string {
+	matches := sectionPropertiesElement.FindAllStringIndex(documentXML, -1)
+	if len(matches) == 0 {
+		return documentXML
+	}
+	type patch struct {
+		start int
+		end   int
+		text  string
+	}
+	var patches []patch
+	for secIdx, loc := range matches {
+		spec, hasSpec := specByIndex[secIdx]
+		if hasSpec && (spec.ClearFooter || spec.ClearEvenFooter || spec.EvenFooterXML != "") {
+			continue
+		}
+		section := documentXML[loc[0]:loc[1]]
+		if evenFooterRefPattern.MatchString(section) {
+			continue
+		}
+		defaultRelID := ""
+		for _, tag := range footerRefTagPattern.FindAllString(section, -1) {
+			if !strings.Contains(tag, `w:type="default"`) {
+				continue
+			}
+			if m := anyHeaderFooterRefIDPattern.FindStringSubmatch(tag); len(m) == 2 && m[1] != "" {
+				defaultRelID = m[1]
+				break
+			}
+		}
+		if defaultRelID == "" {
+			continue
+		}
+		updated := insertAfterSectionStart(section, fmt.Sprintf(`<w:footerReference w:type="even" r:id="%s"/>`, defaultRelID))
+		if updated != section {
+			patches = append(patches, patch{start: loc[0], end: loc[1], text: updated})
+		}
+	}
+	for i := len(patches) - 1; i >= 0; i-- {
+		p := patches[i]
+		documentXML = documentXML[:p.start] + p.text + documentXML[p.end:]
+	}
+	return documentXML
 }
 
 // pruneUnreferencedHeaderFooterParts 剥离不再被 document.xml 任何分节引用的孤立页眉/页脚关系与部件，

@@ -8,6 +8,17 @@ import (
 	"testing"
 )
 
+func TestSplitInlineInstructionNoteIgnoresEditorialOmissionNotes(t *testing.T) {
+	role, host, note := splitInlineInstructionNote("（此后略去第三和第四章的标题）")
+	if role != "" || host != "" || note != "" {
+		t.Fatalf("omission note must not be classified as heading exemplar: role=%q host=%q note=%q", role, host, note)
+	}
+	role2, _, _ := splitInlineInstructionNote("（章的标题----三号仿宋加黑）")
+	if role2 != "heading_1" {
+		t.Fatalf("real heading style note expected heading_1, got %q", role2)
+	}
+}
+
 func TestExemplarClusterMajorityResolvesOutlierAndRespectsFourTierPrecedence(t *testing.T) {
 	tplPath := filepath.Join(t.TempDir(), "exemplar_majority.docx")
 	// 构造 9 段小四宋体(sz=24) + 1 段手误五号楷体(sz=21) 的纯实例无样式论文，同时用户确认覆盖行距为 360
@@ -182,6 +193,91 @@ func TestExemplarClusterMultiSchoolCoreRoles(t *testing.T) {
 			if !ok || (sr.FontEastAsia == "" && sr.FontASCII == "" && sr.FontSizeHalfPt == "" && sr.Line == "") {
 				t.Errorf("%s missing %s: got %+v", tc.code, r, sr)
 			}
+		}
+	}
+}
+
+func TestExemplarClusterTOCFullWidthLeaderAndArtsHierarchy(t *testing.T) {
+	t.Run("full-width leader TOC propagates generic TOC callout without clobbering level indent", func(t *testing.T) {
+		tplPath := filepath.Join(t.TempDir(), "toc_fullwidth.docx")
+		writeDocxEntries(t, tplPath, map[string]string{
+			"word/styles.xml": `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="a"><w:name w:val="Normal"/></w:style></w:styles>`,
+			"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+				`<w:p><w:r><w:t>目录</w:t></w:r><w:r><w:drawing><wp:anchor><a:graphic><a:graphicData><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>目录内容：目录要求自动生成，两端对齐，写到二级标题或三级标题为止。宋体五号字体，1.5倍行距。</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>` +
+				`<w:p><w:pPr><w:ind w:leftChars="0"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="黑体"/><w:sz w:val="24"/></w:rPr><w:t>1 绪论．．．．．．．．．．1</w:t></w:r></w:p>` +
+				`<w:p><w:pPr><w:ind w:leftChars="200"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="黑体"/><w:sz w:val="24"/></w:rPr><w:t>2.1 研究背景．．．．．．．．．．4</w:t></w:r></w:p>` +
+				`<w:p><w:pPr><w:ind w:leftChars="400"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="黑体"/><w:sz w:val="24"/></w:rPr><w:t>2.1.1 问题定义．．．．．．．．．．6</w:t></w:r></w:p>` +
+				`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+				`<w:p><w:r><w:t>这是一段用于结束目录区的正文范例内容，确保目录项与正文段被准确切分出来。</w:t></w:r></w:p>` +
+				`</w:body></w:document>`,
+		})
+
+		prof, err := Build(context.Background(), tplPath, Options{})
+		if err != nil {
+			t.Fatalf("Build() error = %v", err)
+		}
+		for _, tc := range []struct{ key, indent string }{
+			{"toc_entry", "0"},
+			{"toc_entry_2", "200"},
+			{"toc_entry_3", "400"},
+		} {
+			rule, ok := prof.Styles[tc.key]
+			if !ok {
+				t.Fatalf("missing %s in profile.Styles", tc.key)
+			}
+			if rule.FontEastAsia != "宋体" || rule.FontSizeHalfPt != "21" || rule.Line != "360" || rule.LineRule != "auto" {
+				t.Errorf("%s = %+v, want 宋体/21/360(auto)", tc.key, rule)
+			}
+			if rule.LeftChars != tc.indent {
+				t.Errorf("%s LeftChars = %q, want %q preserved", tc.key, rule.LeftChars, tc.indent)
+			}
+		}
+	})
+
+	t.Run("arts TOC hierarchy resolves 1. XXX to toc_entry_3 even when body has 1.1", func(t *testing.T) {
+		tplPath := filepath.Join(t.TempDir(), "toc_arts_with_decimal_body.docx")
+		writeDocxEntries(t, tplPath, map[string]string{
+			"word/styles.xml": `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="a"><w:name w:val="Normal"/></w:style></w:styles>`,
+			"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+				`<w:p><w:r><w:t>目  录</w:t></w:r></w:p>` +
+				`<w:p><w:r><w:rPr><w:rFonts w:eastAsia="宋体"/><w:sz w:val="24"/></w:rPr><w:t>一、引言……1</w:t></w:r></w:p>` +
+				`<w:p><w:r><w:rPr><w:rFonts w:eastAsia="宋体"/><w:sz w:val="24"/></w:rPr><w:t>（一）背景……2</w:t></w:r></w:p>` +
+				`<w:p><w:r><w:rPr><w:rFonts w:eastAsia="楷体"/><w:sz w:val="21"/></w:rPr><w:t>1. 研究意义……5</w:t></w:r></w:p>` +
+				`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+				`<w:p><w:r><w:t>1.1 正文规范示例</w:t></w:r></w:p>` +
+				`</w:body></w:document>`,
+		})
+
+		prof, err := Build(context.Background(), tplPath, Options{})
+		if err != nil {
+			t.Fatalf("Build() error = %v", err)
+		}
+		t3, ok := prof.Styles["toc_entry_3"]
+		if !ok {
+			t.Fatalf("expected toc_entry_3 extracted from arts TOC '1. 研究意义……5', got styles keys: %+v", prof.Styles)
+		}
+		if t3.FontEastAsia != "楷体" || t3.FontSizeHalfPt != "21" {
+			t.Errorf("toc_entry_3 = %+v, want 楷体/21", t3)
+		}
+	})
+}
+
+func TestInferExemplarHeadingLevelDecimalSubheadingsNotSwallowedBySingleDot(t *testing.T) {
+	cases := []struct {
+		text string
+		want int
+	}{
+		{"1. 绪论", 1},
+		{"1、引言", 1},
+		{"2.1 xxx", 2},
+		{"2.1.1 xxxx", 3},
+		{"2.1.1.1 四级", 4},
+		{"2.1 xxx．．．．．．．．4", 2},
+		{"2.1.1 xxxx．．．．．6", 3},
+	}
+	for _, tc := range cases {
+		if got := inferExemplarHeadingLevelWithContext(tc.text, "", nil, true); got != tc.want {
+			t.Errorf("inferExemplarHeadingLevelWithContext(%q, hasDecimalH2=true) = %d, want %d", tc.text, got, tc.want)
 		}
 	}
 }

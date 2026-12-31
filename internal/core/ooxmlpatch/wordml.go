@@ -455,7 +455,7 @@ func updateParagraphPropertiesBody(body string, spec ParagraphPropertiesSpec) st
 	}
 	if spec.LeftCharsSet || spec.LeftTwipsSet {
 		updates := []xmlAttributeUpdate{}
-		remove := []string{}
+		remove := []string{"w:start", "w:startChars"}
 		if spec.LeftCharsSet {
 			updates = append(updates, xmlAttributeUpdate{"w:leftChars", strconv.Itoa(spec.LeftChars)})
 		} else {
@@ -468,7 +468,7 @@ func updateParagraphPropertiesBody(body string, spec ParagraphPropertiesSpec) st
 	}
 	if spec.RightCharsSet || spec.RightTwipsSet {
 		updates := []xmlAttributeUpdate{}
-		remove := []string{}
+		remove := []string{"w:end", "w:endChars"}
 		if spec.RightCharsSet {
 			updates = append(updates, xmlAttributeUpdate{"w:rightChars", strconv.Itoa(spec.RightChars)})
 		} else {

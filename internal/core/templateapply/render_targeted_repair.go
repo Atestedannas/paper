@@ -118,7 +118,7 @@ func repairIsolatedHeadingPagesInXML(documentXML string, anchorsLower []string) 
 		elements[i] = documentXML[loc[0]:loc[1]]
 		if strings.HasPrefix(elements[i], "<w:p") {
 			p := strings.ToLower(compactRepairText(paragraphPlainText(elements[i])))
-			if p != "" && len([]rune(p)) <= 28 {
+			if p != "" && len([]rune(p)) <= 48 {
 				plainLowerByIdx[i] = p
 			}
 		}
@@ -230,6 +230,7 @@ func repairIsolatedHeadingPagesInXML(documentXML string, anchorsLower []string) 
 	out.WriteString(documentXML[cursor:])
 	return out.String(), changes
 }
+
 
 // RepairOverflowOrSplitFigures 定向等比缩放越界或跨页拆断的图片/分组流程图。
 func RepairOverflowOrSplitFigures(ctx context.Context, docxPath string, profile *templateprofile.Profile, scaleRatio float64, landmarkStarts []string) (int, error) {
@@ -615,6 +616,7 @@ func repairCrampedTablesInXML(documentXML string, profile *templateprofile.Profi
 	return out.String(), changes
 }
 
+
 // RepairBrokenReferenceFields 扫描 word/document.xml 中的 REF/PAGEREF 域：
 // 若目标书签大小写/前后空白归一化后可唯一匹配现存书签，则自动重绑并置 dirty="true"；
 // 若显示结果已残留域报错文案且无法自动重绑，则替换为中性占位 “[引用待核对]”。
@@ -716,4 +718,282 @@ func repairBrokenReferenceFieldsInXML(documentXML string) (string, int) {
 		return elem
 	})
 	return updated, changes
+}
+
+// RepairOrphanCaptions 定向修复渲染 PDF 检出的图题/表题跨页分离缺陷：
+// - 表题：强制补齐 <w:keepNext/> 并清理表题与紧邻表格之间空白段的硬分页；
+// - 下方图题：回溯紧邻上方的独立图片段落，强制补齐 <w:keepNext/> 并等比微缩 0.88 以将图片与图题拉回同页。
+func RepairOrphanCaptions(ctx context.Context, docxPath string, profile *templateprofile.Profile, captionAnchors []string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	var anchors []string
+	for _, a := range captionAnchors {
+		if c := compactRepairText(a); c != "" {
+			anchors = append(anchors, c)
+		}
+	}
+	if len(anchors) == 0 {
+		return 0, nil
+	}
+	pkg, err := ooxmlpkg.Open(docxPath)
+	if err != nil {
+		return 0, err
+	}
+	content, ok := pkg.Get(documentTarget)
+	if !ok {
+		return 0, fmt.Errorf("missing %s", documentTarget)
+	}
+	updated, changes := repairOrphanCaptionsInXML(string(content), anchors)
+	if changes == 0 || updated == string(content) {
+		return 0, nil
+	}
+	if err := pkg.Set(documentTarget, []byte(updated)); err != nil {
+		return 0, err
+	}
+	if err := pkg.Write(docxPath); err != nil {
+		return 0, err
+	}
+	return changes, nil
+}
+
+func repairOrphanCaptionsInXML(documentXML string, anchors []string) (string, int) {
+	locs := templateProfileDocElementPattern.FindAllStringIndex(documentXML, -1)
+	if len(locs) < 2 {
+		return documentXML, 0
+	}
+	elems := make([]string, len(locs))
+	for i, loc := range locs {
+		elems[i] = documentXML[loc[0]:loc[1]]
+	}
+	modified := false
+	changes := 0
+	for i, elem := range elems {
+		if !strings.HasPrefix(elem, "<w:p") {
+			continue
+		}
+		trimmed := strings.TrimSpace(paragraphPlainText(elem))
+		plain := compactRepairText(trimmed)
+		if plain == "" {
+			continue
+		}
+		hit := false
+		for _, rawAnchor := range anchors {
+			a := compactRepairText(rawAnchor)
+			if a == "" {
+				continue
+			}
+			if plain == a ||
+				(len([]rune(a)) >= 4 && strings.Contains(plain, a)) ||
+				(len([]rune(plain)) >= 6 && strings.Contains(a, plain)) {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			continue
+		}
+		if tblCaptionCheckPattern.MatchString(trimmed) {
+			next, ch := ensureParagraphKeepNextXML(elem)
+			if ch {
+				elems[i] = next
+				modified = true
+				changes++
+			}
+			// 清理紧邻后段可能存在的 pageBreakBefore
+			for j := i + 1; j < len(elems) && j <= i+2; j++ {
+				if strings.HasPrefix(elems[j], "<w:tbl") {
+					break
+				}
+				if strings.Contains(elems[j], "pageBreakBefore") {
+					cleaned := targetedPageBreakBeforeTag.ReplaceAllString(elems[j], "")
+					if cleaned != elems[j] {
+						elems[j] = cleaned
+						modified = true
+						changes++
+					}
+				}
+			}
+		} else if figCaptionCheckPattern.MatchString(trimmed) {
+			// 向上回溯紧邻的独立图片段落（支持跨越双语中文图题、英文子图注与最多 6 个元素）
+			for j := i - 1; j >= 0 && j >= i-6; j-- {
+				cand := elems[j]
+				if strings.HasPrefix(cand, "<w:tbl") || strings.Contains(cand, "<w:sectPr") {
+					break
+				}
+				if strings.Contains(cand, "<w:drawing") || strings.Contains(cand, "<w:pict") {
+					next := cand
+					if scaled, scOK := scaleExtentsInFragment(next, 0.88); scOK {
+						next = scaled
+					}
+					if pinned, pinOK := ensureParagraphKeepNextXML(next); pinOK {
+						next = pinned
+					}
+					if next != cand {
+						elems[j] = next
+						modified = true
+						changes++
+					}
+					for k := j + 1; k < i; k++ {
+						if pinned, pinOK := ensureParagraphKeepNextXML(elems[k]); pinOK {
+							elems[k] = pinned
+							modified = true
+							changes++
+						}
+					}
+					break
+				}
+				candPlain := compactRepairText(paragraphPlainText(cand))
+				candTrimmed := strings.TrimSpace(paragraphPlainText(cand))
+				if candPlain == "" || figCaptionCheckPattern.MatchString(candTrimmed) || isSubfigureLabelText(candTrimmed) {
+					continue
+				}
+				break
+			}
+		}
+	}
+	if !modified {
+		return documentXML, 0
+	}
+	var out strings.Builder
+	out.Grow(len(documentXML) + 64)
+	cursor := 0
+	for i, loc := range locs {
+		out.WriteString(documentXML[cursor:loc[0]])
+		out.WriteString(elems[i])
+		cursor = loc[1]
+	}
+	out.WriteString(documentXML[cursor:])
+	return out.String(), changes
+}
+
+// RepairHeaderFooterIndentationAndSpacing 遍历 word/header*.xml 与 word/footer*.xml，
+// 对所有居中对齐段落显式归零缩进（left/right/firstLine/firstLineChars=0）与默认零段距单倍行距，
+// 消除继承 Normal 样式首行缩进导致的视觉右偏。
+func RepairHeaderFooterIndentationAndSpacing(ctx context.Context, docxPath string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	pkg, err := ooxmlpkg.Open(docxPath)
+	if err != nil {
+		return 0, err
+	}
+	changes := 0
+	for _, name := range pkg.Names() {
+		if (!strings.HasPrefix(name, "word/header") && !strings.HasPrefix(name, "word/footer")) || !strings.HasSuffix(name, ".xml") {
+			continue
+		}
+		raw, ok := pkg.Get(name)
+		if !ok {
+			continue
+		}
+		orig := string(raw)
+		updated := normalizeCenteredRunningParagraphsXML(orig)
+		if updated != orig {
+			if err := pkg.Set(name, []byte(updated)); err != nil {
+				return changes, err
+			}
+			changes++
+		}
+	}
+	if changes == 0 {
+		return 0, nil
+	}
+	if err := pkg.Write(docxPath); err != nil {
+		return 0, err
+	}
+	return changes, nil
+}
+
+// RepairCoverOverflowInDOCX 仅作用于第 1 节（封面区）：
+// 删除连续超过 1 个的纯空段（严格保留携带 sectPr、绘图、对象或域代码的段落），
+// 并将剩余纯空段行距温和压缩至 exact 160 twips，把溢出到第 2 页的封面尾巴安全拉回第 1 页。
+func RepairCoverOverflowInDOCX(ctx context.Context, docxPath string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	pkg, err := ooxmlpkg.Open(docxPath)
+	if err != nil {
+		return 0, err
+	}
+	raw, ok := pkg.Get(documentTarget)
+	if !ok {
+		return 0, fmt.Errorf("missing %s", documentTarget)
+	}
+	orig := string(raw)
+	updated, changes := repairCoverOverflowInXML(orig)
+	if changes == 0 || updated == orig {
+		return 0, nil
+	}
+	if err := pkg.Set(documentTarget, []byte(updated)); err != nil {
+		return 0, err
+	}
+	if err := pkg.Write(docxPath); err != nil {
+		return 0, err
+	}
+	return changes, nil
+}
+
+var coverOverflowElemPattern = regexp.MustCompile(`(?s)<w:p\b[^>]*/>|<w:p(?:\s[^>]*)?>.*?</w:p>|<w:tbl(?:\s[^>]*)?>.*?</w:tbl>`)
+
+func repairCoverOverflowInXML(documentXML string) (string, int) {
+	locs := coverOverflowElemPattern.FindAllStringIndex(documentXML, -1)
+	if len(locs) < 2 {
+		return documentXML, 0
+	}
+	// 仅在文档第 1 节（封面节，首个 <w:sectPr> 之前且存在多节）内操作
+	sectEndElem := -1
+	for i, loc := range locs {
+		if strings.Contains(documentXML[loc[0]:loc[1]], "<w:sectPr") {
+			sectEndElem = i
+			break
+		}
+	}
+	if sectEndElem <= 0 {
+		return documentXML, 0
+	}
+
+	changes := 0
+	blankStreak := 0
+	var out strings.Builder
+	out.Grow(len(documentXML))
+	cursor := 0
+	for i := 0; i <= sectEndElem; i++ {
+		loc := locs[i]
+		out.WriteString(documentXML[cursor:loc[0]])
+		elem := documentXML[loc[0]:loc[1]]
+		if strings.HasPrefix(elem, "<w:p") &&
+			!strings.Contains(elem, "<w:sectPr") &&
+			!strings.Contains(elem, "<w:drawing") &&
+			!strings.Contains(elem, "<w:pict") &&
+			!strings.Contains(elem, "<w:object") &&
+			!strings.Contains(elem, "<w:fldChar") &&
+			compactRepairText(paragraphPlainText(elem)) == "" {
+			blankStreak++
+			if blankStreak > 1 {
+				changes++
+				cursor = loc[1]
+				continue
+			}
+			// 将保留的单空段行距压缩至 160 twips
+			spec := ooxmlpatch.ParagraphPropertiesSpec{
+				BeforeTwips:    0,
+				BeforeTwipsSet: true,
+				AfterTwips:     0,
+				AfterTwipsSet:  true,
+				LineTwips:      160,
+				LineRule:       "exact",
+			}
+			if patched, ok := ooxmlpatch.ApplyParagraphProperties(elem, spec); ok && patched != elem {
+				elem = patched
+				changes++
+			}
+		} else {
+			blankStreak = 0
+		}
+		out.WriteString(elem)
+		cursor = loc[1]
+	}
+	out.WriteString(documentXML[cursor:])
+	return out.String(), changes
 }

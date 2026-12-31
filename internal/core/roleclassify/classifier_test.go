@@ -158,6 +158,26 @@ func TestEnforceDocumentTreeRejectsOrphanAndPostReferenceHeadings(t *testing.T) 
 	}
 }
 
+func TestEnforceDocumentTreePreservesValidSkippedHeadingAndAppendixSubheading(t *testing.T) {
+	nodes := []paperast.Node{
+		{NodeID: "p:1", NodeType: "paragraph", SemanticRole: "heading", LogicalLevel: 1, Text: "1 绪论", Confidence: 0.95},
+		{NodeID: "p:2", NodeType: "paragraph", SemanticRole: "heading", LogicalLevel: 3, Text: "1.1.1 研究背景", Confidence: 0.92, Evidence: []string{"ooxml:effective_outline_level"}},
+		{NodeID: "p:2b", NodeType: "paragraph", SemanticRole: "heading", LogicalLevel: 3, Text: "1.2.1 无强证据跳级", Confidence: 0.92},
+		{NodeID: "p:3", NodeType: "paragraph", SemanticRole: "appendix_title", Text: "附录A 原始数据", SectionID: "appendix", Confidence: 0.95},
+		{NodeID: "p:4", NodeType: "paragraph", SemanticRole: "heading", LogicalLevel: 2, Text: "A.1 实验原始记录", SectionID: "appendix", Confidence: 0.90},
+	}
+	got := EnforceDocumentTree(nodes)
+	if got[1].SemanticRole != "heading" || got[1].LogicalLevel != 3 {
+		t.Fatalf("valid skipped heading 1 -> 1.1.1 with strong evidence should be preserved, got %#v", got[1])
+	}
+	if got[2].SemanticRole != "unknown" {
+		t.Fatalf("skipped heading without strong evidence should be rejected, got %#v", got[2])
+	}
+	if got[4].SemanticRole != "heading" || got[4].LogicalLevel != 2 {
+		t.Fatalf("appendix subheading A.1 should be preserved, got %#v", got[4])
+	}
+}
+
 func TestFreezeExemptsUnusedComplexScriptMixedStateOnlyWhenUnused(t *testing.T) {
 	makeBodyNode := func(id string, propEvidence map[string]templateprofile.PropertyEvidence, runs []templateprofile.ResolvedRun) paperast.Node {
 		return paperast.Node{
@@ -221,5 +241,25 @@ func TestFreezeExemptsUnusedComplexScriptMixedStateOnlyWhenUnused(t *testing.T) 
 	}
 	if byID["p:LOC1"].Trusted || byID["p:LOC1"].ReviewReason != "mixed_body_formatting_preserve_original" {
 		t.Fatalf("p:LOC1 expected mixed_body_formatting_preserve_original, got %#v", byID["p:LOC1"])
+	}
+}
+
+func TestEnforceDocumentTreeSkippedHeadingRequiresStartOneOrConsecutiveSibling(t *testing.T) {
+	nodes := []paperast.Node{
+		{NodeID: "p:1", NodeType: "paragraph", SemanticRole: "heading", LogicalLevel: 1, Text: "1 绪论", Confidence: 0.95},
+		{NodeID: "p:2", NodeType: "paragraph", SemanticRole: "heading", LogicalLevel: 3, Text: "1.1.1 合法跳级起点", Confidence: 0.92, Evidence: []string{"ooxml:effective_outline_level"}},
+		{NodeID: "p:3", NodeType: "paragraph", SemanticRole: "heading", LogicalLevel: 3, Text: "1.1.2 合法跳级连续兄弟", Confidence: 0.92, Evidence: []string{"ooxml:effective_outline_level"}},
+		{NodeID: "p:4", NodeType: "paragraph", SemanticRole: "heading", LogicalLevel: 1, Text: "4 实现", Confidence: 0.95},
+		{NodeID: "p:5", NodeType: "paragraph", SemanticRole: "heading", LogicalLevel: 3, Text: "4.1.6 无父级且非起点跳级", Confidence: 0.92, Evidence: []string{"ooxml:effective_outline_level"}},
+	}
+	got := EnforceDocumentTree(nodes)
+	if got[1].SemanticRole != "heading" || got[1].LogicalLevel != 3 {
+		t.Fatalf("1 -> 1.1.1 should be preserved, got %#v", got[1])
+	}
+	if got[2].SemanticRole != "heading" || got[2].LogicalLevel != 3 {
+		t.Fatalf("1.1.1 -> 1.1.2 consecutive sibling should be preserved, got %#v", got[2])
+	}
+	if got[4].SemanticRole != "unknown" {
+		t.Fatalf("4 -> 4.1.6 without level-2 parent should be rejected, got %#v", got[4])
 	}
 }

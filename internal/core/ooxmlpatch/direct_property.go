@@ -86,7 +86,7 @@ func wordPropertyName(local string) bool {
 
 func wordPropertyAttribute(local string) bool {
 	switch local {
-	case "val", "line", "lineRule", "before", "after", "beforeLines", "afterLines", "beforeAutospacing", "afterAutospacing", "left", "right", "leftChars", "rightChars", "firstLine", "firstLineChars", "hanging", "hangingChars", "ascii", "hAnsi", "cs", "eastAsia", "asciiTheme", "hAnsiTheme", "cstheme", "eastAsiaTheme", "hint":
+	case "val", "line", "lineRule", "before", "after", "beforeLines", "afterLines", "beforeAutospacing", "afterAutospacing", "left", "right", "start", "end", "leftChars", "rightChars", "startChars", "endChars", "firstLine", "firstLineChars", "hanging", "hangingChars", "ascii", "hAnsi", "cs", "eastAsia", "asciiTheme", "hAnsiTheme", "cstheme", "eastAsiaTheme", "hint":
 		return true
 	}
 	return false
