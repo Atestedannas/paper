@@ -912,3 +912,52 @@ func TestResolveStaticTemplateHeaderTextStripsTrailingCQIESectionTag(t *testing.
 		}
 	}
 }
+
+func TestEnsureTOCTitlePageBreakBefore(t *testing.T) {
+	// 1. Keywords 末尾紧接目录且无分节符 → 自动注入 <w:pageBreakBefore/>
+	docNoBreak := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>Keywords: flexible DC transmission</w:t></w:r></w:p>` +
+		`<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>目  录</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+	got, changed := ensureTOCTitlePageBreakBefore(docNoBreak, nil)
+	if !changed || !strings.Contains(paragraphContaining(got, "目  录"), `<w:pageBreakBefore/>`) {
+		t.Fatalf("expected pageBreakBefore injected on TOC title, changed=%v got=%s", changed, got)
+	}
+	if _, again := ensureTOCTitlePageBreakBefore(got, nil); again {
+		t.Fatalf("expected idempotent false on second run")
+	}
+
+	// 2. 前段已带 <w:sectPr> 分节 → 不重复添加
+	docWithSect := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr><w:r><w:t>Keywords: test</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>目录</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+	if _, changed2 := ensureTOCTitlePageBreakBefore(docWithSect, nil); changed2 {
+		t.Fatalf("must not inject pageBreakBefore when previous paragraph carries sectPr")
+	}
+}
+
+func TestEnsureBackmatterTitlesKeepNext(t *testing.T) {
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>总结段落。</w:t></w:r></w:p>` +
+		`<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>参考文献</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>[1] Author. Title.</w:t></w:r></w:p>` +
+		`<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>致  谢</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>感谢导师。</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+	got, changed := ensureBackmatterTitlesKeepNext(doc, nil)
+	if !changed {
+		t.Fatalf("expected backmatter titles to receive keepNext")
+	}
+	for _, title := range []string{"参考文献", "致  谢"} {
+		if !strings.Contains(paragraphContaining(got, title), `<w:keepNext/>`) {
+			t.Errorf("expected keepNext on %q: %s", title, paragraphContaining(got, title))
+		}
+	}
+	if strings.Contains(paragraphContaining(got, "总结段落。"), `<w:keepNext`) {
+		t.Errorf("ordinary prose must not receive keepNext")
+	}
+	if _, again := ensureBackmatterTitlesKeepNext(got, nil); again {
+		t.Fatalf("expected idempotent false on second run")
+	}
+}

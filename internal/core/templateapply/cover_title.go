@@ -129,7 +129,7 @@ func coverStyleRuleToParagraphStyle(ruleID, message string, rule templateprofile
 		asciiFont:      pick(rule.FontASCII, fallback.FontASCII),
 		hAnsiFont:      pick(rule.FontASCII, fallback.FontASCII),
 		fontSize:       pick(rule.FontSizeHalfPt, fallback.FontSizeHalfPt),
-		complexSize:    pick(rule.FontSizeHalfPt, fallback.FontSizeHalfPt),
+		complexSize:    pick(rule.ComplexSizeHalfPt, pick(rule.FontSizeHalfPt, pick(fallback.ComplexSizeHalfPt, fallback.FontSizeHalfPt))),
 		alignment:      pick(rule.Alignment, defaultAlign),
 		firstLineTwips: coverZeroIntPtr(),
 		firstLineChars: coverZeroIntPtr(),
@@ -137,6 +137,17 @@ func coverStyleRuleToParagraphStyle(ruleID, message string, rule templateprofile
 		leftChars:      coverZeroIntPtr(),
 		rightTwips:     coverZeroIntPtr(),
 		rightChars:     coverZeroIntPtr(),
+	}
+	if rt := strings.TrimSpace(rule.RightTwips); rt != "" {
+		if v, ok := parseTemplateProfileInt(rt); ok {
+			st.rightTwips = &v
+			st.rightChars = nil
+		}
+	} else if rc := strings.TrimSpace(rule.RightChars); rc != "" {
+		if v, ok := parseTemplateProfileInt(rc); ok {
+			st.rightChars = &v
+			st.rightTwips = nil
+		}
 	}
 	if rule.BoldSet {
 		st.bold = rule.Bold
@@ -299,6 +310,28 @@ func normalizeCoverInfoTableAndDateInXML(documentXML string, profile *templatepr
 		}
 		if applyInfoTable && !infoTableDone && strings.HasPrefix(elem, "<w:tbl") && isCoverInfoTableXML(elem) {
 			infoTableDone = true
+			localValueStyle := valueStyle
+			if !localValueStyle.boldSet {
+				boldVals, plainVals := 0, 0
+				for _, row := range coverInfoRowPattern.FindAllString(elem, -1) {
+					cells := coverInfoCellPattern.FindAllString(row, -1)
+					if len(cells) != 2 {
+						continue
+					}
+					if strings.TrimSpace(extractParagraphText(cells[1])) == "" {
+						continue
+					}
+					if tblExplicitBoldTagPat.MatchString(cells[1]) {
+						boldVals++
+					} else {
+						plainVals++
+					}
+				}
+				if boldVals > 0 && plainVals >= boldVals {
+					localValueStyle.bold = false
+					localValueStyle.boldSet = true
+				}
+			}
 			tblChanged := 0
 			patchedTbl := coverInfoRowPattern.ReplaceAllStringFunc(elem, func(row string) string {
 				cells := coverInfoCellPattern.FindAllStringIndex(row, -1)
@@ -315,7 +348,7 @@ func normalizeCoverInfoTableAndDateInXML(documentXML string, profile *templatepr
 					cellXML := row[span[0]:span[1]]
 					targetStyle := labelStyle
 					if ci == 1 {
-						targetStyle = valueStyle
+						targetStyle = localValueStyle
 					}
 					newCell := coverTitleParagraphPattern.ReplaceAllStringFunc(cellXML, func(p string) string {
 						if strings.TrimSpace(extractParagraphText(p)) == "" {

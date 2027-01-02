@@ -394,10 +394,11 @@ func TestApplyLongTOCRightReserveResolvesTargetBookmarkHeadingText(t *testing.T)
 }
 
 func TestNormalizeDocumentPhysicalLayerCleansCompoundFontsInCommentsAndHeaders(t *testing.T) {
+	origComments := `<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="1"><w:p><w:r><w:rPr><w:rFonts w:eastAsia="宋体;SimSun" w:ascii="time;Times New Roman"/></w:rPr><w:t>批注</w:t></w:r></w:p></w:comment></w:comments>`
 	path := writeCQRWSTDocxWithEntries(t,
 		`<w:p><w:r><w:rPr><w:rFonts w:eastAsia="宋体;SimSun"/></w:rPr><w:t>正文</w:t></w:r></w:p>`,
 		map[string]string{
-			"word/comments.xml": `<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="1"><w:p><w:r><w:rPr><w:rFonts w:eastAsia="宋体;SimSun" w:ascii="time;Times New Roman"/></w:rPr><w:t>批注</w:t></w:r></w:p></w:comment></w:comments>`,
+			"word/comments.xml": origComments,
 			"word/header1.xml":  `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:rPr><w:rFonts w:eastAsia="黑体;SimHei"/></w:rPr><w:t>页眉</w:t></w:r></w:p></w:hdr>`,
 			"word/styles.xml":   `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="S1"><w:rPr><w:rFonts w:eastAsia="楷体;KaiTi"/></w:rPr></w:style></w:styles>`,
 		},
@@ -409,7 +410,7 @@ func TestNormalizeDocumentPhysicalLayerCleansCompoundFontsInCommentsAndHeaders(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, part := range []string{"word/document.xml", "word/comments.xml", "word/header1.xml", "word/styles.xml"} {
+	for _, part := range []string{"word/document.xml", "word/header1.xml", "word/styles.xml"} {
 		raw, ok := pkg.Get(part)
 		if !ok {
 			t.Fatalf("missing part %s", part)
@@ -417,6 +418,14 @@ func TestNormalizeDocumentPhysicalLayerCleansCompoundFontsInCommentsAndHeaders(t
 		if strings.Contains(string(raw), ";") {
 			t.Errorf("part %s still contains compound font semicolon: %s", part, string(raw))
 		}
+	}
+	// 受保护的批注部件必须逐字节原样保留，防止 repaircontract 关系 SHA256 校验失败
+	commentsRaw, ok := pkg.Get("word/comments.xml")
+	if !ok {
+		t.Fatal("missing part word/comments.xml")
+	}
+	if string(commentsRaw) != origComments {
+		t.Errorf("word/comments.xml was mutated:\nwant: %s\ngot:  %s", origComments, string(commentsRaw))
 	}
 	if _, err := NormalizeDocumentPhysicalLayer(context.Background(), path, &templateprofile.Profile{}, nil); err != nil {
 		t.Fatalf("second pass error = %v", err)
@@ -464,5 +473,117 @@ func TestNormalizeDocumentPhysicalLayerSyncsLongTOCRightReserveToStylesXML(t *te
 	// 幂等验证
 	if _, sc := syncLongTOCRightReserveToStylesXML(gotStyles, []string{"TOC2"}, longTOCRightReserveTwips, 8296, map[string]int{"TOC2": 8296}); sc != 0 {
 		t.Fatalf("expected idempotent 0 style changes, got %d", sc)
+	}
+}
+
+func TestNormalizeDocumentPhysicalLayerSyncsTOC2HierarchyLeftIndentToStylesXML(t *testing.T) {
+	fullHeading := "1.1 课题背景及研究意义（Background and Research Significance of the Subject）"
+	docBody := `<w:p><w:pPr><w:pStyle w:val="TOC2"/><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="8296"/></w:tabs><w:rPr><w:sz w:val="28"/></w:rPr></w:pPr>` +
+		`<w:hyperlink w:anchor="_Toc168528317"><w:r><w:t>1.1 课题背景及研究意义</w:t></w:r><w:r><w:tab/></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _Toc168528317 \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink></w:p>` +
+		`<w:p><w:bookmarkStart w:id="1" w:name="_Toc168528317"/><w:r><w:t>` + fullHeading + `</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>`
+	stylesXML := `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` +
+		`<w:style w:type="paragraph" w:styleId="TOC1"><w:name w:val="toc 1"/><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="8296"/></w:tabs></w:pPr></w:style>` +
+		`<w:style w:type="paragraph" w:styleId="TOC2"><w:name w:val="toc 2"/><w:pPr><w:ind w:firstLine="0"/></w:pPr></w:style>` +
+		`</w:styles>`
+	path := writeCQRWSTDocxWithEntries(t, docBody, map[string]string{"word/styles.xml": stylesXML})
+
+	prof := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"toc_2": {LeftTwips: "420", LeftChars: "200"},
+		},
+	}
+	if _, err := NormalizeDocumentPhysicalLayer(context.Background(), path, prof, nil); err != nil {
+		t.Fatalf("NormalizeDocumentPhysicalLayer() error = %v", err)
+	}
+	pkg, err := ooxmlpkg.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := pkg.Get("word/styles.xml")
+	got := string(raw)
+	idx := strings.Index(got, `w:styleId="TOC2"`)
+	if idx < 0 {
+		t.Fatalf("missing TOC2: %s", got)
+	}
+	toc2 := got[idx:]
+	for _, want := range []string{`w:left="420"`, `w:leftChars="200"`, `w:right="900"`, `w:val="right" w:leader="dot" w:pos="8296"`} {
+		if !strings.Contains(toc2, want) {
+			t.Errorf("TOC2 missing %s: %s", want, toc2)
+		}
+	}
+	// 幂等校验
+	if _, sc := syncTemplateTOCStylesToStylesXML(got, prof); sc != 0 {
+		t.Fatalf("expected idempotent 0 changes, got %d", sc)
+	}
+}
+
+func TestCollapseDuplicateTabsInNativeTOCParagraphs(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr><w:hyperlink w:anchor="_Toc1"><w:r><w:t>Abstract</w:t></w:r>` +
+		`<w:r w:rsidR="0093436E"><w:tab/></w:r><w:r w:rsidR="0093436E"><w:tab/></w:r>` +
+		`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _Toc1 \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>IX</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink></w:p>` +
+		`<w:p><w:r><w:t>正文</w:t></w:r><w:r><w:tab/></w:r><w:r><w:tab/></w:r><w:r><w:t>缩进</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+
+	got, changes := collapseDuplicateTabsInNativeTOCParagraphs(docXML)
+	if changes != 1 {
+		t.Fatalf("changes = %d, want 1", changes)
+	}
+	pTOC := paragraphContaining(got, "Abstract")
+	if strings.Count(pTOC, "<w:tab/>") != 1 {
+		t.Errorf("expected single <w:tab/> in TOC paragraph, got %s", pTOC)
+	}
+	if !strings.Contains(pTOC, "Abstract") || !strings.Contains(pTOC, "IX") {
+		t.Errorf("TOC text must remain untouched: %s", pTOC)
+	}
+	pBody := paragraphContaining(got, "正文")
+	if strings.Count(pBody, "<w:tab/>") != 2 {
+		t.Errorf("body paragraph tabs must not be touched: %s", pBody)
+	}
+	if _, again := collapseDuplicateTabsInNativeTOCParagraphs(got); again != 0 {
+		t.Fatalf("expected idempotent 0 changes, got %d", again)
+	}
+}
+
+func TestSyncTemplateTOCStylesCleansLeftTabAndDirtyItalicAndAddsDotTab(t *testing.T) {
+	stylesXML := `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` +
+		`<w:style w:type="paragraph" w:styleId="TOC1"><w:name w:val="toc 1"/><w:pPr><w:tabs><w:tab w:val="left" w:pos="960"/><w:tab w:val="right" w:leader="dot" w:pos="8296"/></w:tabs><w:ind w:firstLine="0"/></w:pPr><w:rPr><w:b/><w:bCs/></w:rPr></w:style>` +
+		`<w:style w:type="paragraph" w:styleId="TOC3"><w:name w:val="toc 3"/><w:pPr><w:ind w:left="480"/></w:pPr><w:rPr><w:i/><w:iCs/><w:sz w:val="20"/></w:rPr></w:style>` +
+		`</w:styles>`
+
+	got, sc := syncTemplateTOCStylesToStylesXML(stylesXML, &templateprofile.Profile{})
+	if sc != 2 {
+		t.Fatalf("changes = %d, want 2 (TOC1 + TOC3)", sc)
+	}
+	idx3 := strings.Index(got, `w:styleId="TOC3"`)
+	if idx3 < 0 {
+		t.Fatalf("missing TOC3 in %s", got)
+	}
+	toc1, toc3 := got[:idx3], got[idx3:]
+	if strings.Contains(toc1, `w:val="left"`) {
+		t.Errorf("expected TOC1 stray left tab removed: %s", toc1)
+	}
+	if !strings.Contains(toc1, `w:val="right" w:leader="dot" w:pos="8296"`) {
+		t.Errorf("expected TOC1 right dot tab preserved: %s", toc1)
+	}
+	if !strings.Contains(toc3, `w:val="right" w:leader="dot"`) {
+		t.Errorf("expected TOC3 right dot tab added: %s", toc3)
+	}
+	if strings.Contains(toc3, `<w:i/>`) || strings.Contains(toc3, `<w:iCs/>`) {
+		t.Errorf("expected TOC3 dirty italic removed: %s", toc3)
+	}
+	if _, again := syncTemplateTOCStylesToStylesXML(got, &templateprofile.Profile{}); again != 0 {
+		t.Fatalf("expected idempotent 0 changes, got %d", again)
+	}
+
+	// 当模板明确要求 toc_3 斜体时，必须保留 <w:i/><w:iCs/>
+	italicProf := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"toc_3": {Italic: true, ItalicSet: true},
+		},
+	}
+	gotKeep, _ := syncTemplateTOCStylesToStylesXML(stylesXML, italicProf)
+	if !strings.Contains(gotKeep[strings.Index(gotKeep, `w:styleId="TOC3"`):], `<w:i/>`) {
+		t.Errorf("expected TOC3 italic preserved when template specifies Italic=true: %s", gotKeep)
 	}
 }

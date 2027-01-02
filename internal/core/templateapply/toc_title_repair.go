@@ -54,7 +54,8 @@ func ApplyTOCTitleRepairs(path string, source []paperast.Node) ([]paperast.TOCTi
 	}
 	type edit struct {
 		tocTitleTextSpan
-		after string
+		after       string
+		ensureSpace bool
 	}
 	var edits []edit
 	for _, repair := range repairs {
@@ -83,18 +84,32 @@ func ApplyTOCTitleRepairs(path string, source []paperast.Node) ([]paperast.TOCTi
 			return nil, fmt.Errorf("TOC title %s does not match its native result text", repair.NodeID)
 		}
 		values := distributeTOCTitleText(link.titleTexts, repair.AfterTitle)
+		_, _, isChapSyncBefore := paperast.ParseEquivalentChapterHeadingPrefix(repair.BeforeTitle)
+		_, _, isChapSyncAfter := paperast.ParseEquivalentChapterHeadingPrefix(repair.AfterTitle)
+		allowAutoPreserve := isChapSyncBefore && isChapSyncAfter
 		for i, span := range link.titleTexts {
 			if values[i] != span.text {
-				if !span.preserveSpace && (strings.TrimLeftFunc(values[i], unicode.IsSpace) != values[i] || strings.TrimRightFunc(values[i], unicode.IsSpace) != values[i]) {
+				needsSpace := strings.TrimLeftFunc(values[i], unicode.IsSpace) != values[i] || strings.TrimRightFunc(values[i], unicode.IsSpace) != values[i]
+				if !span.preserveSpace && needsSpace && !allowAutoPreserve {
 					return nil, fmt.Errorf("TOC title %s requires unsupported boundary whitespace without xml:space preservation", repair.NodeID)
 				}
-				edits = append(edits, edit{tocTitleTextSpan: span, after: values[i]})
+				edits = append(edits, edit{tocTitleTextSpan: span, after: values[i], ensureSpace: !span.preserveSpace && needsSpace})
 			}
 		}
 	}
 	sort.Slice(edits, func(i, j int) bool { return edits[i].start > edits[j].start })
 	for _, edit := range edits {
 		raw = raw[:edit.start] + html.EscapeString(edit.after) + raw[edit.end:]
+		if edit.ensureSpace {
+			if openIdx := strings.LastIndex(raw[:edit.start], "<w:t"); openIdx >= 0 {
+				if closeIdx := strings.IndexByte(raw[openIdx:], '>'); closeIdx > 0 && openIdx+closeIdx+1 == edit.start {
+					openTag := raw[openIdx : openIdx+closeIdx+1]
+					if !strings.Contains(openTag, "xml:space=") {
+						raw = raw[:openIdx+len("<w:t")] + ` xml:space="preserve"` + raw[openIdx+len("<w:t"):]
+					}
+				}
+			}
+		}
 	}
 	if err := pkg.Set("word/document.xml", []byte(raw)); err != nil {
 		return nil, err
@@ -112,16 +127,36 @@ func distributeTOCTitleText(spans []tocTitleTextSpan, after string) []string {
 		value rune
 		span  int
 	}
+	var beforeBuilder strings.Builder
 	var before []character
 	for i, span := range spans {
+		beforeBuilder.WriteString(span.text)
 		for _, r := range span.text {
 			before = append(before, character{value: r, span: i})
 		}
 	}
 	values := make([]string, len(spans))
 	gap := func(r rune) bool { return unicode.IsPunct(r) || unicode.IsSpace(r) }
-	next, old, previous := []rune(after), 0, 0
-	for pos := 0; pos <= len(next); {
+	beforeAll := beforeBuilder.String()
+	old, previous := 0, 0
+	next := []rune(after)
+	pos := 0
+	// 行首等价章号前缀对齐（如 "1 " -> "第一章 "）：仅替换旧前缀所占字符，核心标题仍逐字符保留原 run 归属。
+	if nb, pb, okB := paperast.ParseEquivalentChapterHeadingPrefix(beforeAll); okB {
+		if na, pa, okA := paperast.ParseEquivalentChapterHeadingPrefix(after); okA && nb == na && pb > 0 && pa > 0 {
+			oldPrefixRunes := len([]rune(beforeAll[:pb]))
+			newPrefix := after[:pa]
+			owner := 0
+			if len(before) > 0 {
+				owner = before[0].span
+			}
+			values[owner] += newPrefix
+			previous = owner
+			old = oldPrefixRunes
+			pos = len([]rune(newPrefix))
+		}
+	}
+	for pos <= len(next) {
 		start, end := pos, old
 		for pos < len(next) && gap(next[pos]) {
 			pos++

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/paper-format-checker/backend/internal/core/paperast"
@@ -1330,4 +1331,39 @@ func writeVerifyTestDocx(t *testing.T, entries map[string]string) string {
 	}
 
 	return path
+}
+
+func TestVerifierTableCellsFollowHeaderStyleAndWideTableClamp(t *testing.T) {
+	bodyStyle := &templateprofile.StyleRule{
+		FontEastAsia:   "宋体",
+		FontASCII:      "Times New Roman",
+		FontSizeHalfPt: "24",
+		Alignment:      "center",
+	}
+	headerStyle := &templateprofile.StyleRule{
+		FontEastAsia:   "黑体",
+		FontASCII:      "Times New Roman",
+		FontSizeHalfPt: "21",
+		Alignment:      "center",
+	}
+
+	makeCell := func(ea, ascii, sz, txt string) string {
+		return `<w:tc><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="` + ea + `" w:ascii="` + ascii + `"/><w:sz w:val="` + sz + `"/></w:rPr><w:t>` + txt + `</w:t></w:r></w:p></w:tc>`
+	}
+
+	// 1. 6+ 列宽表：表头用 table_header（黑体 21），数据行从 24 合法防折行降档至 18 -> 必须通过
+	wideTbl := `<w:tbl><w:tblGrid>` + strings.Repeat(`<w:gridCol w:w="1400"/>`, 6) + `</w:tblGrid>` +
+		`<w:tr>` + strings.Repeat(makeCell("黑体", "Times New Roman", "21", "表头"), 6) + `</w:tr>` +
+		`<w:tr>` + strings.Repeat(makeCell("宋体", "Times New Roman", "18", "109"), 6) + `</w:tr></w:tbl>`
+	if !tableCellsFollowStyle(wideTbl, bodyStyle, headerStyle) {
+		t.Fatalf("expected 6-col wide table with table_header and clamped sz=18 to pass")
+	}
+
+	// 2. 常规 4 列表：数据行期望 24 却写成 18 -> 必须严格报错
+	narrowTbl := `<w:tbl><w:tblGrid>` + strings.Repeat(`<w:gridCol w:w="2000"/>`, 4) + `</w:tblGrid>` +
+		`<w:tr>` + strings.Repeat(makeCell("黑体", "Times New Roman", "21", "表头"), 4) + `</w:tr>` +
+		`<w:tr>` + strings.Repeat(makeCell("宋体", "Times New Roman", "18", "109"), 4) + `</w:tr></w:tbl>`
+	if tableCellsFollowStyle(narrowTbl, bodyStyle, headerStyle) {
+		t.Fatalf("expected regular 4-col table with wrong sz=18 (want 24) to fail")
+	}
 }

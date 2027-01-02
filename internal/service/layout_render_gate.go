@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/paper-format-checker/backend/internal/core/ooxmlpkg"
+	"github.com/paper-format-checker/backend/internal/core/paperast"
 	"github.com/paper-format-checker/backend/internal/core/pdfpreflight"
 	"github.com/paper-format-checker/backend/internal/core/renderverify"
 	"github.com/paper-format-checker/backend/internal/core/repaircontract"
@@ -31,6 +32,139 @@ var (
 )
 
 const maxOnlineLayoutRepairRounds = 2
+
+type onlineLayoutRepairSummary struct {
+	Mutated            bool
+	MergedTables       bool
+	RebuiltTOC         bool
+	ReplacedFieldError bool
+}
+
+func shouldRefreshTOCAfterLayoutGate(repaired bool, defects []renderverify.LayoutDefect) (needRefresh bool, hasTOCAlignDrift bool) {
+	needRefresh = repaired
+	for _, d := range defects {
+		if d.Kind == "rendered_toc_page_mismatch" {
+			needRefresh = true
+		}
+		if d.Kind == "rendered_toc_alignment_drift" || d.Kind == "rendered_toc_orphan_leader_line" {
+			needRefresh = true
+			hasTOCAlignDrift = true
+		}
+	}
+	return needRefresh, hasTOCAlignDrift
+}
+
+func hasBlockingLayoutGateStructureDiff(structIssues []repaircontract.ValidationIssue, mergedTables bool) (bool, string) {
+	for _, iss := range structIssues {
+		if mergedTables && (iss.Kind == "structure_table_topology" || iss.Kind == "structure_table_content") {
+			continue
+		}
+		return true, iss.Message
+	}
+	return false, ""
+}
+
+// runOnlineRenderLayoutRepairLoop 执行最多 2 轮受控单调收敛的 fail-closed 自动自愈回环：
+// 1. 修复前必须同时成功获取字节备份、OOXML 结构快照、PaperAST 基线（任一失败立即跳过不改文件）；
+// 2. 修复后校验结构保全（若合并续表仅放行单表拓扑/内容变化，其余部件 100% 严守）；
+// 3. 修复后校验可见内容零改动（若替换失效引用报错占位则跳过全等文本比对，若合并续表额外校验合并表零丢词）；
+// 4. 仅在重新审计结果严格优于修复前时接纳修改，否则立即回滚到修复前字节并结束回环。
+func runOnlineRenderLayoutRepairLoop(
+	ctx context.Context,
+	docxPath string,
+	initialReport renderverify.LayoutAuditReport,
+	initialBodyTotal int,
+	repairFn func(defects []renderverify.LayoutDefect) onlineLayoutRepairSummary,
+	auditFn func() (renderverify.LayoutAuditReport, int, error),
+) (renderverify.LayoutAuditReport, int, bool) {
+	report := initialReport
+	bodyTotal := initialBodyTotal
+	repaired := false
+	baseName := filepath.Base(docxPath)
+
+	for round := 0; round < maxOnlineLayoutRepairRounds; round++ {
+		if report.Passed || !hasAutoFixableLayoutDefect(report.Defects) {
+			break
+		}
+		backupBytes, backupErr := os.ReadFile(docxPath)
+		if backupErr != nil {
+			log.Printf("[LAYOUT_RENDER_GATE] fail-closed skip round=%d docx=%s backup_err=%v", round+1, baseName, backupErr)
+			fileprocessor.FormatLogPrintf(ctx, "渲染门禁自愈跳过（第 %d 轮）：读取备份失败 (%v)", round+1, backupErr)
+			break
+		}
+		beforeStruct, beforeStructErr := repaircontract.CaptureStructure(docxPath)
+		if beforeStructErr != nil {
+			log.Printf("[LAYOUT_RENDER_GATE] fail-closed skip round=%d docx=%s pre_struct_err=%v", round+1, baseName, beforeStructErr)
+			fileprocessor.FormatLogPrintf(ctx, "渲染门禁自愈跳过（第 %d 轮）：结构基线快照失败 (%v)", round+1, beforeStructErr)
+			break
+		}
+		beforeAST, beforeASTErr := paperast.Extract(docxPath)
+		if beforeASTErr != nil {
+			log.Printf("[LAYOUT_RENDER_GATE] fail-closed skip round=%d docx=%s pre_ast_err=%v", round+1, baseName, beforeASTErr)
+			fileprocessor.FormatLogPrintf(ctx, "渲染门禁自愈跳过（第 %d 轮）：AST基线快照失败 (%v)", round+1, beforeASTErr)
+			break
+		}
+
+		rollback := func(reason string) {
+			if writeErr := os.WriteFile(docxPath, backupBytes, 0600); writeErr != nil {
+				log.Printf("[LAYOUT_RENDER_GATE] CRITICAL rollback failed round=%d docx=%s reason=%s err=%v", round+1, baseName, reason, writeErr)
+			} else {
+				log.Printf("[LAYOUT_RENDER_GATE] rollback round=%d docx=%s reason=%s", round+1, baseName, reason)
+			}
+			fileprocessor.FormatLogPrintf(ctx, "渲染门禁自愈回滚（第 %d 轮）：%s", round+1, reason)
+		}
+
+		summary := repairFn(report.Defects)
+
+		afterStruct, afterStructErr := repaircontract.CaptureStructure(docxPath)
+		if afterStructErr != nil {
+			rollback(fmt.Sprintf("结构快照重提失败: %v", afterStructErr))
+			break
+		}
+		if blocked, msg := hasBlockingLayoutGateStructureDiff(repaircontract.ValidateStructurePreserved(beforeStruct, afterStruct), summary.MergedTables); blocked {
+			rollback(fmt.Sprintf("违反OOXML结构保全: %s", msg))
+			break
+		}
+
+		afterAST, afterASTErr := paperast.Extract(docxPath)
+		if afterASTErr != nil {
+			rollback(fmt.Sprintf("AST重提失败: %v", afterASTErr))
+			break
+		}
+		if !summary.ReplacedFieldError {
+			beforeSnap := filterSnapshotNodes(beforeAST, summary.RebuiltTOC, summary.MergedTables, nil)
+			afterSnap := filterSnapshotNodes(afterAST, summary.RebuiltTOC, summary.MergedTables, nil)
+			contentIssues := repaircontract.ValidateVisibleContentPreservedWithAuthorizedRewrites(beforeSnap, afterSnap, nil)
+			if summary.MergedTables {
+				if missingTokens := validateMergedTableTokensPreserved(beforeAST.Nodes, afterAST.Nodes); len(missingTokens) > 0 {
+					contentIssues = append(contentIssues, repaircontract.ValidationIssue{
+						Kind:    "merged_table_content_loss",
+						Message: fmt.Sprintf("合并续表丢失单元格词素: %s", strings.Join(missingTokens, ", ")),
+					})
+				}
+			}
+			if len(contentIssues) > 0 {
+				rollback(fmt.Sprintf("违反可见内容零改动: %s", contentIssues[0].Message))
+				break
+			}
+		}
+
+		reAudit, reBodyTotal, reErr := auditFn()
+		if reErr == nil && isLayoutAuditStrictlyBetter(report.Defects, reAudit.Defects) {
+			report = reAudit
+			bodyTotal = reBodyTotal
+			repaired = true
+			continue
+		}
+		if reErr != nil {
+			rollback(fmt.Sprintf("复检审计失败: %v", reErr))
+		} else {
+			rollback(fmt.Sprintf("复检未严格收敛: before=%d after=%d", len(report.Defects), len(reAudit.Defects)))
+		}
+		break
+	}
+	return report, bodyTotal, repaired
+}
 
 func layoutDefectPenaltyScore(defects []renderverify.LayoutDefect) (score int, errorCount int) {
 	for _, d := range defects {
@@ -86,69 +220,77 @@ func runOnlineRenderLayoutGate(
 		return false, nil
 	}
 
-	report := initialReport
-	bodyTotal := initialBodyTotal
-	repaired := false
+	// 最多执行 2 轮受控单调收敛的 fail-closed 自动回环修复
+	report, bodyTotal, repaired := runOnlineRenderLayoutRepairLoop(
+		ctx,
+		docxPath,
+		initialReport,
+		initialBodyTotal,
+		func(defects []renderverify.LayoutDefect) onlineLayoutRepairSummary {
+			return repairOnlineLayoutDefects(ctx, docxPath, profile, assignments, defects)
+		},
+		func() (renderverify.LayoutAuditReport, int, error) {
+			return auditDocxWithLibreOfficeOptions(ctx, renderer, docxPath, opts, needBodyTotal, true)
+		},
+	)
 
-	// 最多执行 2 轮受控单调收敛自动回环修复
-	for round := 0; round < maxOnlineLayoutRepairRounds; round++ {
-		if report.Passed || !hasAutoFixableLayoutDefect(report.Defects) {
-			break
-		}
-		backupBytes, backupErr := os.ReadFile(docxPath)
-		beforeStruct, beforeErr := repaircontract.CaptureStructure(docxPath)
-		if backupErr != nil {
-			break
-		}
-		repairOnlineLayoutDefects(ctx, docxPath, profile, assignments, report.Defects)
-		structureOK := true
-		if beforeErr == nil {
-			afterStruct, afterErr := repaircontract.CaptureStructure(docxPath)
-			if afterErr != nil || len(repaircontract.ValidateStructurePreserved(beforeStruct, afterStruct)) > 0 {
-				structureOK = false
-			}
-		}
-		if !structureOK {
-			_ = os.WriteFile(docxPath, backupBytes, 0600)
-			break
-		}
-		reAudit, reBodyTotal, reErr := auditDocxWithLibreOfficeOptions(ctx, renderer, docxPath, opts, needBodyTotal, true)
-		if reErr == nil && isLayoutAuditStrictlyBetter(report.Defects, reAudit.Defects) {
-			report = reAudit
-			bodyTotal = reBodyTotal
-			repaired = true
-			continue
-		}
-		_ = os.WriteFile(docxPath, backupBytes, 0600)
-		break
-	}
-
-	// 若本轮触发过版面修复或目录页码/对齐存在偏差，自动二次同步 TOC 制表位与 PAGEREF 缓存，
-	// 并在缓存更新后重跑一轮只读审计以同步 report、bodyTotal 与共享 PDF 缓存。
-	needTOCRefresh := repaired
-	hasTOCAlignDrift := false
-	for _, d := range report.Defects {
-		if d.Kind == "rendered_toc_page_mismatch" {
-			needTOCRefresh = true
-		}
-		if d.Kind == "rendered_toc_alignment_drift" {
-			needTOCRefresh = true
-			hasTOCAlignDrift = true
-		}
-	}
+	// 若本轮触发过版面修复或目录页码/对齐/孤立引导点存在偏差，自动二次同步 TOC 制表位与 PAGEREF 缓存，
+	// 并在字节备份与结构/内容守卫保护下重跑只读审计以同步 report、bodyTotal 与共享 PDF 缓存。
+	needTOCRefresh, hasTOCAlignDrift := shouldRefreshTOCAfterLayoutGate(repaired, report.Defects)
 	if needTOCRefresh {
-		if hasTOCAlignDrift {
-			if tabReps, tabErr := repairWorkflowTOCPageTabs(docxPath); tabErr == nil && len(tabReps) > 0 {
-				repaired = true
-				fileprocessor.FormatLogPrintf(ctx, "渲染门禁目录制表位修复：清理 %d 项页码前冲突制表位", len(tabReps))
+		tocBackup, tocBackupErr := os.ReadFile(docxPath)
+		tocBeforeStruct, tocBeforeStructErr := repaircontract.CaptureStructure(docxPath)
+		tocBeforeAST, tocBeforeASTErr := paperast.Extract(docxPath)
+		if tocBackupErr != nil || tocBeforeStructErr != nil || tocBeforeASTErr != nil {
+			fileprocessor.FormatLogPrintf(ctx, "渲染门禁目录二次同步跳过：基线快照不完整 (backup=%v struct=%v ast=%v)", tocBackupErr, tocBeforeStructErr, tocBeforeASTErr)
+		} else {
+			tocMutated := false
+			if hasTOCAlignDrift {
+				if tabReps, tabErr := repairWorkflowTOCPageTabs(docxPath); tabErr == nil && len(tabReps) > 0 {
+					tocMutated = true
+					fileprocessor.FormatLogPrintf(ctx, "渲染门禁目录制表位修复：清理 %d 项页码前冲突制表位", len(tabReps))
+				}
 			}
-		}
-		if tocRep, tocErr := refreshLocalTOC(ctx, docxPath); tocErr == nil && tocRep.Changed {
-			repaired = true
-			fileprocessor.FormatLogPrintf(ctx, "渲染门禁二次同步目录页码缓存：条目=%d 已验证=%d", tocRep.Entries, tocRep.Verified)
-			if reAudit, reBodyTotal, reErr := auditDocxWithLibreOfficeOptions(ctx, renderer, docxPath, opts, needBodyTotal, true); reErr == nil {
-				report = reAudit
-				bodyTotal = reBodyTotal
+			if tocRep, tocErr := refreshLocalTOC(ctx, docxPath); tocErr == nil && tocRep.Changed {
+				tocMutated = true
+				fileprocessor.FormatLogPrintf(ctx, "渲染门禁二次同步目录页码缓存：条目=%d 已验证=%d", tocRep.Entries, tocRep.Verified)
+			} else if tocErr != nil {
+				fileprocessor.FormatLogPrintf(ctx, "渲染门禁二次同步目录页码缓存失败：%v", tocErr)
+			}
+			if tocMutated {
+				tocGuardOK := true
+				tocGuardReason := ""
+				if afterStruct, err := repaircontract.CaptureStructure(docxPath); err != nil {
+					tocGuardOK = false
+					tocGuardReason = fmt.Sprintf("结构快照重提失败: %v", err)
+				} else if blocked, msg := hasBlockingLayoutGateStructureDiff(repaircontract.ValidateStructurePreserved(tocBeforeStruct, afterStruct), false); blocked {
+					tocGuardOK = false
+					tocGuardReason = fmt.Sprintf("违反OOXML结构保全: %s", msg)
+				}
+				if tocGuardOK {
+					if afterAST, err := paperast.Extract(docxPath); err != nil {
+						tocGuardOK = false
+						tocGuardReason = fmt.Sprintf("AST重提失败: %v", err)
+					} else if issues := repaircontract.ValidateVisibleContentPreservedWithAuthorizedRewrites(
+						filterSnapshotNodes(tocBeforeAST, true, false, nil),
+						filterSnapshotNodes(afterAST, true, false, nil),
+						nil,
+					); len(issues) > 0 {
+						tocGuardOK = false
+						tocGuardReason = fmt.Sprintf("违反非目录可见内容零改动: %s", issues[0].Message)
+					}
+				}
+				if !tocGuardOK {
+					_ = os.WriteFile(docxPath, tocBackup, 0600)
+					fileprocessor.FormatLogPrintf(ctx, "渲染门禁目录二次同步回滚：%s", tocGuardReason)
+				} else if reAudit, reBodyTotal, reErr := auditDocxWithLibreOfficeOptions(ctx, renderer, docxPath, opts, needBodyTotal, true); reErr != nil {
+					_ = os.WriteFile(docxPath, tocBackup, 0600)
+					fileprocessor.FormatLogPrintf(ctx, "渲染门禁目录二次同步回滚：重导PDF复检失败 (%v)", reErr)
+				} else {
+					repaired = true
+					report = reAudit
+					bodyTotal = reBodyTotal
+				}
 			}
 		}
 	}
@@ -292,6 +434,7 @@ func buildOnlineLayoutAuditOptions(docxPath string, profile *templateprofile.Pro
 		CheckBottomOrphanHeading:  true,
 		CheckHeaderFooterVisual:   true,
 		CheckCoverOverflow:        true,
+		CheckDrawingTextOverflow:  true,
 		ExpectBodyPageStart:       expectStart,
 		FigureLandmarks:           extractWPGLandmarksFromDocx(docxPath),
 	}
@@ -368,7 +511,8 @@ func repairOnlineLayoutDefects(
 	profile *templateprofile.Profile,
 	assignments []roleclassify.Assignment,
 	defects []renderverify.LayoutDefect,
-) {
+) onlineLayoutRepairSummary {
+	var summary onlineLayoutRepairSummary
 	kinds := map[string]bool{}
 	var isolatedAnchors []string
 	var figureLandmarks []string
@@ -409,55 +553,118 @@ func repairOnlineLayoutDefects(
 		}
 	}
 	if kinds["rendered_isolated_heading_page"] || kinds["rendered_bottom_orphan_heading"] {
-		_, err := templateapply.RepairIsolatedHeadingPages(ctx, docxPath, isolatedAnchors)
+		n, err := templateapply.RepairIsolatedHeadingPages(ctx, docxPath, isolatedAnchors)
 		logRepairErr("RepairIsolatedHeadingPages", err)
+		if err == nil && n > 0 {
+			summary.Mutated = true
+		}
 	}
 	if kinds["rendered_header_visual_defect"] || kinds["rendered_footer_off_center"] {
-		_, err := templateapply.RepairHeaderFooterIndentationAndSpacing(ctx, docxPath)
+		n, err := templateapply.RepairHeaderFooterIndentationAndSpacing(ctx, docxPath)
 		logRepairErr("RepairHeaderFooterIndentationAndSpacing", err)
+		if err == nil && n > 0 {
+			summary.Mutated = true
+		}
 	}
 	if kinds["rendered_cover_overflow"] {
-		_, err := templateapply.RepairCoverOverflowInDOCX(ctx, docxPath)
+		n, err := templateapply.RepairCoverOverflowInDOCX(ctx, docxPath)
 		logRepairErr("RepairCoverOverflowInDOCX", err)
+		if err == nil && n > 0 {
+			summary.Mutated = true
+		}
 	}
-	if kinds["rendered_toc_alignment_drift"] {
-		_, err := repairWorkflowTOCPageTabs(docxPath)
+	if kinds["rendered_toc_orphan_leader_line"] {
+		effProfile := profile
+		if effProfile == nil {
+			effProfile = &templateprofile.Profile{}
+		}
+		n, err := templateapply.NormalizeDocumentPhysicalLayer(ctx, docxPath, effProfile, assignments)
+		logRepairErr("NormalizeDocumentPhysicalLayer", err)
+		if err == nil && n > 0 {
+			summary.Mutated = true
+		}
+		reps, err := repairWorkflowTOCPageTabs(docxPath)
 		logRepairErr("repairWorkflowTOCPageTabs", err)
+		if err == nil && len(reps) > 0 {
+			summary.Mutated = true
+		}
+	} else if kinds["rendered_toc_alignment_drift"] {
+		reps, err := repairWorkflowTOCPageTabs(docxPath)
+		logRepairErr("repairWorkflowTOCPageTabs", err)
+		if err == nil && len(reps) > 0 {
+			summary.Mutated = true
+		}
 	}
 	if kinds["rendered_isolated_heading_page"] || kinds["rendered_blank_page"] {
-		_, _, err := templateapply.PolishPostValidationLayoutInPlace(ctx, docxPath, profile)
+		removedBlanks, mergedTables, err := templateapply.PolishPostValidationLayoutInPlace(ctx, docxPath, profile)
 		logRepairErr("PolishPostValidationLayoutInPlace", err)
-		_, _, err = templateapply.RebuildManualTOCToNativeField(ctx, docxPath, profile, assignments)
+		if err == nil && (removedBlanks > 0 || mergedTables > 0) {
+			summary.Mutated = true
+			if mergedTables > 0 {
+				summary.MergedTables = true
+			}
+		}
+		rebuilt, _, err := templateapply.RebuildManualTOCToNativeField(ctx, docxPath, profile, assignments)
 		logRepairErr("RebuildManualTOCToNativeField", err)
+		if err == nil && rebuilt > 0 {
+			summary.Mutated = true
+			summary.RebuiltTOC = true
+		}
 	}
 	if kinds["rendered_toc_footer_leak"] || kinds["rendered_cover_footer_leak"] {
-		_, err := templateapply.ApplyMultiSectionHeaderFooterAndPageNumbering(ctx, docxPath, profile, assignments)
+		n, err := templateapply.ApplyMultiSectionHeaderFooterAndPageNumbering(ctx, docxPath, profile, assignments)
 		logRepairErr("ApplyMultiSectionHeaderFooterAndPageNumbering", err)
+		if err == nil && n > 0 {
+			summary.Mutated = true
+		}
 	}
 	if kinds["rendered_figure_split_or_overflow"] {
-		_, err := templateapply.RepairOverflowOrSplitFigures(ctx, docxPath, profile, minOverflowRatio, figureLandmarks)
+		n, err := templateapply.RepairOverflowOrSplitFigures(ctx, docxPath, profile, minOverflowRatio, figureLandmarks)
 		logRepairErr("RepairOverflowOrSplitFigures", err)
-		_, err = transplant.NormalizeFinalDOCX(docxPath)
+		if err == nil && n > 0 {
+			summary.Mutated = true
+		}
+		n, err = transplant.NormalizeFinalDOCX(docxPath)
 		logRepairErr("NormalizeFinalDOCX", err)
-		_, err = templateapply.PolishInPlaceParagraphsPreservingCount(ctx, docxPath, profile)
+		if err == nil && n > 0 {
+			summary.Mutated = true
+		}
+		polishRewrites, err := templateapply.PolishInPlaceParagraphsPreservingCount(ctx, docxPath, profile)
 		logRepairErr("PolishInPlaceParagraphsPreservingCount", err)
+		if err == nil && len(polishRewrites) > 0 {
+			summary.Mutated = true
+		}
 	}
 	if kinds["rendered_table_narrow_wrap"] {
-		_, err := templateapply.RepairCrampedTables(ctx, docxPath, profile, tableAnchors)
+		n, err := templateapply.RepairCrampedTables(ctx, docxPath, profile, tableAnchors)
 		logRepairErr("RepairCrampedTables", err)
-		_, err = templateapply.ApplyTableFormatting(ctx, docxPath, profile)
+		if err == nil && n > 0 {
+			summary.Mutated = true
+		}
+		n, err = templateapply.ApplyTableFormatting(ctx, docxPath, profile)
 		logRepairErr("ApplyTableFormatting", err)
+		if err == nil && n > 0 {
+			summary.Mutated = true
+		}
 	}
 	if kinds["rendered_field_error"] {
-		_, err := templateapply.RepairBrokenReferenceFields(ctx, docxPath)
+		n, err := templateapply.RepairBrokenReferenceFields(ctx, docxPath)
 		logRepairErr("RepairBrokenReferenceFields", err)
+		if err == nil && n > 0 {
+			summary.Mutated = true
+			summary.ReplacedFieldError = true
+		}
 	}
 	if kinds["rendered_caption_orphan"] {
-		_, err := templateapply.RepairOrphanCaptions(ctx, docxPath, profile, captionAnchors)
+		n, err := templateapply.RepairOrphanCaptions(ctx, docxPath, profile, captionAnchors)
 		logRepairErr("RepairOrphanCaptions", err)
+		if err == nil && n > 0 {
+			summary.Mutated = true
+		}
 	}
 	_, err := ooxmlpkg.RepairPropertyOrder(docxPath)
 	logRepairErr("RepairPropertyOrder", err)
+	return summary
 }
 
 func attachLayoutAuditReport(result *workflow.RunResult, report renderverify.LayoutAuditReport) {

@@ -18,12 +18,12 @@ import (
 )
 
 type visualRepairGuardResult struct {
-	Applied         int
-	Accepted        bool
-	RolledBack      bool
-	RollbackReason  string
-	Assignments     []roleclassify.Assignment
-	RoleFormatPlan  []templateapply.FormatPlanItem
+	Applied        int
+	Accepted       bool
+	RolledBack     bool
+	RollbackReason string
+	Assignments    []roleclassify.Assignment
+	RoleFormatPlan []templateapply.FormatPlanItem
 }
 
 func countMainDocumentParagraphs(nodes []paperast.Node) int {
@@ -147,33 +147,55 @@ func applyVisualRepairsWithGuards(
 }
 
 type postMutationGuardInput struct {
-	OutputPath              string
-	Profile                 *templateprofile.Profile
-	Contract                repaircontract.Contract
-	RoleAssignments         []roleclassify.Assignment
-	PreStruct               repaircontract.StructureSnapshot
-	PreStructErr            error
-	PreAST                  paperast.Snapshot
-	PreASTErr               error
-	MergedTables           bool
-	RebuiltNativeTOC       bool
-	RefreshedTOCPageCache  bool
-	AuthorizedTextRewrites []repaircontract.AuthorizedTextRewrite
+	OutputPath                 string
+	Profile                    *templateprofile.Profile
+	Contract                   repaircontract.Contract
+	Ledger                     *repaircontract.MutationLedger
+	RoleAssignments            []roleclassify.Assignment
+	PreStruct                  repaircontract.StructureSnapshot
+	PreStructErr               error
+	PreAST                     paperast.Snapshot
+	PreASTErr                  error
+	MergedTables               bool
+	RebuiltNativeTOC           bool
+	RefreshedTOCPageCache      bool
+	RemovedContinuationHeaders []string
+	TOCNumberRepairs           []paperast.TOCNumberRepair
+	TOCTitleRepairs            []paperast.TOCTitleRepair
+	TCSourceRepairs            []paperast.TCNumberRepair
+	AuthorizedTextRewrites     []repaircontract.AuthorizedTextRewrite
 }
 
 func isTOCRole(role string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(role)), "toc")
 }
 
-func filterSnapshotNodes(snap paperast.Snapshot, skipTOC bool, skipTables bool) paperast.Snapshot {
+func filterSnapshotNodes(snap paperast.Snapshot, skipTOC bool, skipTables bool, removedContinuationHeaders []string) paperast.Snapshot {
+	var contCounts map[string]int
+	if len(removedContinuationHeaders) > 0 {
+		contCounts = make(map[string]int, len(removedContinuationHeaders))
+		for _, h := range removedContinuationHeaders {
+			norm := strings.Join(strings.Fields(h), "")
+			if norm != "" {
+				contCounts[norm]++
+			}
+		}
+	}
 	filtered := snap
 	filtered.Nodes = make([]paperast.Node, 0, len(snap.Nodes))
 	for _, n := range snap.Nodes {
 		if skipTOC && isTOCRole(n.SemanticRole) {
 			continue
 		}
-		if skipTables && n.NodeType == "table" {
+		if skipTables && (n.NodeType == "table" || n.NodeType == "table_cell_paragraph") {
 			continue
+		}
+		if len(contCounts) > 0 && n.NodeType == "paragraph" {
+			norm := strings.Join(strings.Fields(n.Text), "")
+			if contCounts[norm] > 0 {
+				contCounts[norm]--
+				continue
+			}
 		}
 		filtered.Nodes = append(filtered.Nodes, n)
 	}
@@ -181,9 +203,16 @@ func filterSnapshotNodes(snap paperast.Snapshot, skipTOC bool, skipTables bool) 
 }
 
 func validateMergedTableTokensPreserved(beforeNodes, afterNodes []paperast.Node) []string {
+	nodeType := "table"
+	for _, n := range beforeNodes {
+		if n.NodeType == "table_cell_paragraph" {
+			nodeType = "table_cell_paragraph"
+			break
+		}
+	}
 	var afterCombined strings.Builder
 	for _, n := range afterNodes {
-		if n.NodeType != "table" {
+		if n.NodeType != nodeType {
 			continue
 		}
 		afterCombined.WriteString(strings.Join(strings.Fields(n.Text), ""))
@@ -193,7 +222,7 @@ func validateMergedTableTokensPreserved(beforeNodes, afterNodes []paperast.Node)
 	seenMissing := make(map[string]bool)
 	var missing []string
 	for _, n := range beforeNodes {
-		if n.NodeType != "table" {
+		if n.NodeType != nodeType {
 			continue
 		}
 		for _, tok := range strings.Fields(n.Text) {
@@ -215,6 +244,29 @@ func verifyFinalPostMutationDeliverable(
 ) {
 	if result == nil {
 		return
+	}
+	mergedTables := in.MergedTables
+	rebuiltNativeTOC := in.RebuiltNativeTOC
+	refreshedTOCPageCache := in.RefreshedTOCPageCache
+	removedContHeaders := in.RemovedContinuationHeaders
+	authTextRewrites := in.AuthorizedTextRewrites
+	structAdj := repaircontract.PostMutationStructureAdjustments{
+		RebuiltNativeTOC: in.RebuiltNativeTOC,
+		TOCNumberRepairs: in.TOCNumberRepairs,
+		TOCTitleRepairs:  in.TOCTitleRepairs,
+		TCSourceRepairs:  in.TCSourceRepairs,
+	}
+	if in.Ledger != nil {
+		mergedTables = mergedTables || in.Ledger.MergedTables
+		rebuiltNativeTOC = rebuiltNativeTOC || in.Ledger.RebuiltNativeTOC
+		refreshedTOCPageCache = refreshedTOCPageCache || in.Ledger.RefreshedTOCPageCache
+		if len(removedContHeaders) == 0 {
+			removedContHeaders = in.Ledger.RemovedContinuationHeaders
+		}
+		if len(authTextRewrites) == 0 {
+			authTextRewrites = in.Ledger.AuthorizedTextRewrites
+		}
+		structAdj = in.Ledger.StructureAdjustments()
 	}
 	downgradeReview := func() {
 		result.Status = workflow.StatusManualReview
@@ -258,12 +310,13 @@ func verifyFinalPostMutationDeliverable(
 			})
 			downgradeReview()
 		} else {
-			structIssues := repaircontract.ValidateStructurePreserved(in.PreStruct, finalStruct)
+			adjustedPreStruct := repaircontract.AdjustStructureSnapshotForPostMutations(in.PreStruct, structAdj)
+			structIssues := repaircontract.ValidateStructurePreserved(adjustedPreStruct, finalStruct)
 			var blocking []repaircontract.ValidationIssue
 			for _, iss := range structIssues {
 				// 合并手工续表会改变单表拓扑与整表哈希，但单元格内容仍由下方词素保全校验兜底；
 				// 其余全部结构对象（书签/超链接/公式/图片/脚注/尾注/批注/修订/受保护部件/节数）仍 100% 强制校验。
-				if in.MergedTables && (iss.Kind == "structure_table_topology" || iss.Kind == "structure_table_content") {
+				if mergedTables && (iss.Kind == "structure_table_topology" || iss.Kind == "structure_table_content") {
 					continue
 				}
 				blocking = append(blocking, iss)
@@ -299,11 +352,11 @@ func verifyFinalPostMutationDeliverable(
 				})
 				downgradeReview()
 			} else {
-				skipTOC := in.RebuiltNativeTOC || in.RefreshedTOCPageCache
-				beforeSnap := filterSnapshotNodes(in.PreAST, skipTOC, in.MergedTables)
-				afterSnap := filterSnapshotNodes(finalAST, skipTOC, in.MergedTables)
-				contentIssues := repaircontract.ValidateVisibleContentPreservedWithAuthorizedRewrites(beforeSnap, afterSnap, in.AuthorizedTextRewrites)
-				if in.MergedTables {
+				skipTOC := rebuiltNativeTOC || refreshedTOCPageCache
+				beforeSnap := filterSnapshotNodes(in.PreAST, skipTOC, mergedTables, removedContHeaders)
+				afterSnap := filterSnapshotNodes(finalAST, skipTOC, mergedTables, nil)
+				contentIssues := repaircontract.ValidateVisibleContentPreservedWithAuthorizedRewrites(beforeSnap, afterSnap, authTextRewrites)
+				if mergedTables {
 					if missingTokens := validateMergedTableTokensPreserved(in.PreAST.Nodes, finalAST.Nodes); len(missingTokens) > 0 {
 						contentIssues = append(contentIssues, repaircontract.ValidationIssue{
 							Kind:    "merged_table_content_loss",

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -62,42 +63,70 @@ var (
 	bodyTOCStylePattern      = regexp.MustCompile(`(?i)<w:pStyle\b[^>]*\bw:val="TOC\d*"`)
 )
 
+// WideTableShrinkRecord 记录某表格因物理宽度溢出而执行的合法降档字号凭证。
+type WideTableShrinkRecord struct {
+	TableIndex     int    // 0-based 文档内表格序号
+	ColumnCount    int    // 列数
+	ApprovedHalfPt string // 核准降档字号（如 "21" / "18"）
+	Reason         string
+}
+
+// TableFormatReport 汇总表格格式化修改数与宽表降档授权记录。
+type TableFormatReport struct {
+	Changed          int
+	WideTableShrinks []WideTableShrinkRecord
+}
+
 // ApplyTableFormatting 按模板动态提取规范格式化文档中的表格与图表防断页关系：
 // 1. 表格四分类：保护封面/公式布局表、保护 1x1 代码框表（保留边框/底纹/缩进）、保护用例表长文本左对齐、常规数据表刷三线表；
 // 2. 三线表跨页拆分：表级 top/bottom + insideH=nil，仅表头行设 tcBorders(top+bottom)，数据行不写 bottom=nil 从而使跨页拆分处上一页底部自动封口底线、下一页自动重复表头与顶线；
 // 3. 防断头绑定：表题段自动注入 keepNext 绑定紧邻表格，单图段自动注入 keepNext 绑定下方图题。
 func ApplyTableFormatting(ctx context.Context, path string, profile *templateprofile.Profile) (int, error) {
+	rep, err := ApplyTableFormattingWithReport(ctx, path, profile)
+	return rep.Changed, err
+}
+
+// ApplyTableFormattingWithReport 执行表格格式化并返回宽表降档授权凭证清单。
+func ApplyTableFormattingWithReport(ctx context.Context, path string, profile *templateprofile.Profile) (TableFormatReport, error) {
+	var report TableFormatReport
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return report, err
 	}
 	if profile == nil {
-		return 0, nil
+		return report, nil
 	}
 	pkg, err := ooxmlpkg.Open(path)
 	if err != nil {
-		return 0, err
+		return report, err
 	}
 	content, ok := pkg.Get(documentTarget)
 	if !ok {
-		return 0, fmt.Errorf("missing %s", documentTarget)
+		return report, fmt.Errorf("missing %s", documentTarget)
 	}
-	updated, count := ApplyTableFormattingToDocumentXML(string(content), profile)
-	if count == 0 || updated == string(content) {
-		return 0, nil
+	updated, rep := ApplyTableFormattingToDocumentXMLWithReport(string(content), profile)
+	if rep.Changed == 0 || updated == string(content) {
+		return rep, nil
 	}
 	if err := pkg.Set(documentTarget, []byte(updated)); err != nil {
-		return 0, err
+		return TableFormatReport{}, err
 	}
 	if err := pkg.Write(path); err != nil {
-		return 0, err
+		return TableFormatReport{}, err
 	}
-	return count, nil
+	return rep, nil
 }
 
 // ApplyTableFormattingToDocumentXML 对 document.xml 中的所有业务表格及紧邻图表题注防断页执行格式化。
 func ApplyTableFormattingToDocumentXML(documentXML string, profile *templateprofile.Profile) (string, int) {
+	out, rep := ApplyTableFormattingToDocumentXMLWithReport(documentXML, profile)
+	return out, rep.Changed
+}
+
+// ApplyTableFormattingToDocumentXMLWithReport 对 document.xml 执行表格格式化并返回宽表降档报告。
+func ApplyTableFormattingToDocumentXMLWithReport(documentXML string, profile *templateprofile.Profile) (string, TableFormatReport) {
+	var report TableFormatReport
 	if profile == nil || strings.TrimSpace(documentXML) == "" {
-		return documentXML, 0
+		return documentXML, report
 	}
 	maxWidth := tablePrintableWidthTwips(profile.PageSetup)
 	threeLine := strings.EqualFold(strings.TrimSpace(profile.RulePack.TableStyle), "three-line")
@@ -111,7 +140,7 @@ func ApplyTableFormattingToDocumentXML(documentXML string, profile *templateprof
 	var out strings.Builder
 	out.Grow(len(documentXML))
 	cursor := 0
-	for _, loc := range tblLocs {
+	for tblIdx, loc := range tblLocs {
 		start, end := loc[0], loc[1]
 		out.WriteString(documentXML[cursor:start])
 		tableXML := documentXML[start:end]
@@ -128,9 +157,12 @@ func ApplyTableFormattingToDocumentXML(documentXML string, profile *templateprof
 			}
 			out.WriteString(fitted)
 		} else {
-			next := normalizeSingleTableWithSpecAndPack(tableXML, maxWidth, threeLine, borderSpec, profile.RulePack, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
+			next, shrink := normalizeSingleTableWithSpecAndPackReport(tableXML, tblIdx, maxWidth, threeLine, borderSpec, profile.RulePack, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
 			if next != tableXML {
 				count++
+			}
+			if shrink != nil {
+				report.WideTableShrinks = append(report.WideTableShrinks, *shrink)
 			}
 			out.WriteString(next)
 		}
@@ -142,7 +174,8 @@ func ApplyTableFormattingToDocumentXML(documentXML string, profile *templateprof
 	// 将正文纯位图浮动锚点安全归一化为嵌入式，再绑定图表与题注防断页属性
 	inlinedXML, anchorCount := normalizeBodyFloatingBitmapAnchors(updated)
 	boundXML, boundCount := bindCaptionAndFigureKeepNext(inlinedXML, profile)
-	return boundXML, count + anchorCount + boundCount
+	report.Changed = count + anchorCount + boundCount
+	return boundXML, report
 }
 
 func resolveTemplateTableBordersSpec(rp templateprofile.RulePack) ooxmlpatch.TableBordersSpec {
@@ -506,13 +539,247 @@ func normalizeSingleTableWithSpecAndPack(
 	headerStyle paragraphStyle,
 	hasHeaderStyle bool,
 ) string {
+	next, _ := normalizeSingleTableWithSpecAndPackReport(tableXML, 0, maxWidth, threeLine, borderSpec, rulePack, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
+	return next
+}
+
+func normalizeSingleTableWithSpecAndPackReport(
+	tableXML string,
+	tableIdx int,
+	maxWidth int,
+	threeLine bool,
+	borderSpec ooxmlpatch.TableBordersSpec,
+	rulePack templateprofile.RulePack,
+	cellStyle paragraphStyle,
+	hasCellStyle bool,
+	headerStyle paragraphStyle,
+	hasHeaderStyle bool,
+) (string, *WideTableShrinkRecord) {
 	next := tableXML
 	if threeLine {
 		next = applyCrossPageSafeThreeLineTableBorders(next, borderSpec)
 	}
 	next, targetWidth, colWidths := normalizeTablePropertiesAndGridWithRulePackAndStyle(next, maxWidth, rulePack, threeLine)
-	next = normalizeTableRowsAndCellsWithSpec(next, targetWidth, colWidths, threeLine, borderSpec, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
-	return next
+	overflowClampHalfPt := ""
+	if len(colWidths) >= 6 && targetWidth > 0 {
+		marLeft, marRight := 80, 80
+		if rulePack.TableCellMarginSet {
+			marLeft = rulePack.TableCellMarginLeftTwips
+			marRight = rulePack.TableCellMarginRightTwips
+		} else if targetWidth/len(colWidths) < 1250 {
+			marLeft = 40
+			marRight = 40
+		}
+		marH := marLeft + marRight
+		effFont := detectTableDominantFontHalfPt(next)
+		if hasCellStyle && strings.TrimSpace(cellStyle.fontSize) != "" {
+			if v, err := strconv.Atoi(strings.TrimSpace(cellStyle.fontSize)); err == nil && v >= 14 && v <= 32 {
+				effFont = v
+			}
+		}
+		atomicUnits := computeTableColumnAtomicUnits(next, len(colWidths))
+		minWidths := computePerColumnMinWidths(atomicUnits, effFont, marH)
+		sumMin := 0
+		for _, mw := range minWidths {
+			sumMin += mw
+		}
+		// 仅当当前真实字号下各列最小不可拆宽度之和超出可用版心时，才向下收敛字号（最多降到小五 18）
+		if sumMin > targetWidth {
+			for _, cand := range []int{21, 18} {
+				if effFont <= cand {
+					continue
+				}
+				effFont = cand
+				overflowClampHalfPt = strconv.Itoa(cand)
+				minWidths = computePerColumnMinWidths(atomicUnits, effFont, marH)
+				sumMin = 0
+				for _, mw := range minWidths {
+					sumMin += mw
+				}
+				if sumMin <= targetWidth {
+					break
+				}
+			}
+		}
+		colWidths = enforcePerColumnMinWidths(colWidths, minWidths, targetWidth)
+		if tblGridPattern.MatchString(next) {
+			var gridBuilder strings.Builder
+			gridBuilder.WriteString(`<w:tblGrid>`)
+			for _, w := range colWidths {
+				gridBuilder.WriteString(fmt.Sprintf(`<w:gridCol w:w="%d"/>`, w))
+			}
+			gridBuilder.WriteString(`</w:tblGrid>`)
+			next = replaceFirstMatch(next, tblGridPattern, gridBuilder.String())
+		}
+	}
+	next = normalizeTableRowsAndCellsWithSpec(next, targetWidth, colWidths, threeLine, borderSpec, overflowClampHalfPt, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
+	var shrink *WideTableShrinkRecord
+	if overflowClampHalfPt != "" {
+		shrink = &WideTableShrinkRecord{
+			TableIndex:     tableIdx,
+			ColumnCount:    len(colWidths),
+			ApprovedHalfPt: overflowClampHalfPt,
+			Reason:         fmt.Sprintf("wide_table_%d_cols_overflow_clamp", len(colWidths)),
+		}
+	}
+	return next, shrink
+}
+
+var tblAtomicTokenPattern = regexp.MustCompile(`[<>≤≥+\-±]?\d+(?:[.,:/\-]\d+)*(?:\(\d+(?:\.\d+)?%?\))?%?|[\p{Han}]{1,5}`)
+
+// detectTableDominantFontHalfPt 统计数据行中非公式 run 的众数字号（半磅），缺省返回 24（小四 12pt）。
+func detectTableDominantFontHalfPt(tableXML string) int {
+	rows := tblRowPattern.FindAllString(tableXML, -1)
+	if len(rows) == 0 {
+		return 24
+	}
+	startRow := detectTableHeaderRowCount(rows)
+	if startRow >= len(rows) {
+		startRow = 0
+	}
+	counts := map[int]int{}
+	for ri := startRow; ri < len(rows); ri++ {
+		for _, run := range runPattern.FindAllString(rows[ri], -1) {
+			if strings.Contains(run, "<m:oMath") {
+				continue
+			}
+			if m := tblSzTagPat.FindStringSubmatch(run); len(m) == 2 {
+				if v, err := strconv.Atoi(m[1]); err == nil && v >= 14 && v <= 32 {
+					counts[v]++
+				}
+			}
+		}
+	}
+	bestSz, bestCnt := 24, 0
+	for sz, cnt := range counts {
+		if cnt > bestCnt || (cnt == bestCnt && sz > bestSz) {
+			bestSz = sz
+			bestCnt = cnt
+		}
+	}
+	return bestSz
+}
+
+// computeTableColumnAtomicUnits 按各列不可拆短原子（如 109、11.133、<0.001、57(46.72) 或 <=5 字短词）
+// 统计视觉宽度上限（单位：半角字符），上限封顶 11 防止长字段撑爆单列。
+func computeTableColumnAtomicUnits(tableXML string, numCols int) []int {
+	atomic := make([]int, numCols)
+	if numCols <= 0 {
+		return atomic
+	}
+	rows := tblRowPattern.FindAllString(tableXML, -1)
+	for _, row := range rows {
+		cells := tblCellPattern.FindAllString(row, -1)
+		if len(cells) == 0 {
+			continue
+		}
+		spans := make([]int, len(cells))
+		totalSpan := 0
+		for ci, cell := range cells {
+			sp := 1
+			if m := tblGridSpanPattern.FindStringSubmatch(cell); len(m) == 2 {
+				if parsed, _ := strconv.Atoi(m[1]); parsed > 1 {
+					sp = parsed
+				}
+			}
+			spans[ci] = sp
+			totalSpan += sp
+		}
+		if totalSpan != numCols {
+			continue
+		}
+		cursor := 0
+		for ci, cell := range cells {
+			sp := spans[ci]
+			if sp == 1 && cursor < numCols {
+				txt := strings.TrimSpace(paragraphPlainText(cell))
+				if txt != "" {
+					// 优先对紧凑短单元格（<=12 字符无标点句号）按整体不折行估算，避免把 "57(46.72)" 或 "家庭月收入" 拆碎
+					units := 0
+					if len([]rune(txt)) <= 12 && !strings.ContainsAny(txt, "。！？；") {
+						units = visualCellTextUnits(txt)
+					} else {
+						for _, tok := range tblAtomicTokenPattern.FindAllString(txt, -1) {
+							if u := visualCellTextUnits(tok); u > units {
+								units = u
+							}
+						}
+					}
+					if units > 11 {
+						units = 11
+					}
+					if units > atomic[cursor] {
+						atomic[cursor] = units
+					}
+				}
+			}
+			cursor += sp
+		}
+	}
+	return atomic
+}
+
+// computePerColumnMinWidths 依据不可拆视觉宽度与当前真实生效字号（半磅）计算每列物理最小宽度（twips）。
+func computePerColumnMinWidths(atomicUnits []int, fontHalfPt, marH int) []int {
+	minW := make([]int, len(atomicUnits))
+	if fontHalfPt <= 0 {
+		fontHalfPt = 24
+	}
+	for c, u := range atomicUnits {
+		if u <= 0 {
+			minW[c] = 480
+			continue
+		}
+		need := int(math.Ceil(float64(u)*float64(fontHalfPt)*5.8)) + marH + 60
+		if need < 480 {
+			need = 480
+		}
+		minW[c] = need
+	}
+	return minW
+}
+
+// enforcePerColumnMinWidths 在确保总宽恒等于 targetWidth 的前提下尽量满足每列物理最小宽度 minWidths。
+func enforcePerColumnMinWidths(widths, minWidths []int, targetWidth int) []int {
+	n := len(widths)
+	if n == 0 || len(minWidths) != n || targetWidth <= 0 {
+		return widths
+	}
+	sumMin := 0
+	for _, mw := range minWidths {
+		sumMin += mw
+	}
+	if sumMin >= targetWidth {
+		return scaleWidthsProportionally(minWidths, targetWidth)
+	}
+	res := make([]int, n)
+	surplusWeights := make([]int, n)
+	totalWeight := 0
+	for i := 0; i < n; i++ {
+		res[i] = minWidths[i]
+		if widths[i] > minWidths[i] {
+			surplusWeights[i] = widths[i] - minWidths[i]
+			totalWeight += surplusWeights[i]
+		}
+	}
+	remaining := targetWidth - sumMin
+	if remaining <= 0 {
+		return res
+	}
+	if totalWeight == 0 {
+		for i := 0; i < n; i++ {
+			surplusWeights[i] = 1
+		}
+		totalWeight = n
+	}
+	allocated := 0
+	for i := 0; i < n-1; i++ {
+		add := remaining * surplusWeights[i] / totalWeight
+		res[i] += add
+		allocated += add
+	}
+	res[n-1] += remaining - allocated
+	return res
 }
 
 // applyCrossPageSafeThreeLineTableBorders 在表级设置 top/bottom 实线与 insideH/left/right/insideV 为 nil。
@@ -585,7 +852,11 @@ func normalizeTablePropertiesAndGridWithRulePackAndStyle(tableXML string, maxWid
 	if len(gridWidths) > 0 {
 		gridWidths = scaleWidthsProportionally(gridWidths, targetWidth)
 		gridWidths = rebalanceColumnWidthsByContent(tableXML, gridWidths, targetWidth)
-		gridWidths = enforceMinColumnWidths(gridWidths, targetWidth, 860)
+		minCol := 860
+		if len(gridWidths) >= 6 {
+			minCol = 540
+		}
+		gridWidths = enforceMinColumnWidths(gridWidths, targetWidth, minCol)
 	}
 
 	tblPr := tblPropertiesPattern.FindString(tableXML)
@@ -603,6 +874,10 @@ func normalizeTablePropertiesAndGridWithRulePackAndStyle(tableXML string, maxWid
 		marBottom = rulePack.TableCellMarginBottomTwips
 		marLeft = rulePack.TableCellMarginLeftTwips
 		marRight = rulePack.TableCellMarginRightTwips
+	} else if len(gridWidths) >= 6 && targetWidth/len(gridWidths) < 1250 {
+		// 紧凑多列宽表收紧水平单元格内边距，为数据列留出呼吸空间，防止括号/小数被挤成孤字折行
+		marLeft = 40
+		marRight = 40
 	}
 	cellMargin := fmt.Sprintf(`<w:tblCellMar><w:top w:w="%d" w:type="dxa"/><w:start w:w="%d" w:type="dxa"/><w:bottom w:w="%d" w:type="dxa"/><w:end w:w="%d" w:type="dxa"/></w:tblCellMar>`, marTop, marLeft, marBottom, marRight)
 	headerInsert := fmt.Sprintf(`<w:tblW w:w="%d" w:type="dxa"/><w:jc w:val="center"/>`, targetWidth)
@@ -625,12 +900,13 @@ func normalizeTablePropertiesAndGridWithRulePackAndStyle(tableXML string, maxWid
 	return tableXML, targetWidth, gridWidths
 }
 
-// rebalanceColumnWidthsByContent 仅对无跨列合并冲突且列数 >= 2 的常规数据表执行内容感知列宽微调：
-// 当某短列占用空间远超内容所需而另一长列被挤压时，按 50% 原宽 + 50% 内容加权宽平滑再平衡，
-// 防止窄列单字竖排折行或短列留白过大，同时保持表格总宽恒等于 targetWidth。
+// rebalanceColumnWidthsByContent 对列数 >= 2 的常规数据表（含带跨列表头的统计表）执行内容感知列宽微调：
+// 对 span==1 的单元格统计视觉宽度上限，当某短列占用空间远超内容所需而另一长列被挤压时，
+// 按 50% 原宽 + 50% 内容加权宽平滑再平衡，防止窄列单字/括号竖排折行或短列留白过大，
+// 同时保持表格总宽恒等于 targetWidth。
 func rebalanceColumnWidthsByContent(tableXML string, colWidths []int, targetWidth int) []int {
 	numCols := len(colWidths)
-	if numCols < 2 || targetWidth <= 0 || strings.Contains(tableXML, "<w:gridSpan") {
+	if numCols < 2 || targetWidth <= 0 {
 		return colWidths
 	}
 	rows := tblRowPattern.FindAllString(tableXML, -1)
@@ -638,17 +914,51 @@ func rebalanceColumnWidthsByContent(tableXML string, colWidths []int, targetWidt
 		return colWidths
 	}
 	maxVisual := make([]int, numCols)
+	colHits := make([]int, numCols)
+	validRows := 0
 	for _, row := range rows {
 		cells := tblCellPattern.FindAllString(row, -1)
-		if len(cells) != numCols {
-			return colWidths
+		if len(cells) == 0 {
+			continue
 		}
-		for c, cell := range cells {
-			w := visualCellTextUnits(strings.TrimSpace(paragraphPlainText(cell)))
-			if w > maxVisual[c] {
-				maxVisual[c] = w
+		spans := make([]int, len(cells))
+		totalSpan := 0
+		for ci, cell := range cells {
+			sp := 1
+			if m := tblGridSpanPattern.FindStringSubmatch(cell); len(m) == 2 {
+				if parsed, _ := strconv.Atoi(m[1]); parsed > 1 {
+					sp = parsed
+				}
 			}
+			spans[ci] = sp
+			totalSpan += sp
 		}
+		if totalSpan != numCols {
+			continue
+		}
+		validRows++
+		cursor := 0
+		for ci, cell := range cells {
+			sp := spans[ci]
+			if sp == 1 && cursor < numCols {
+				w := visualCellTextUnits(strings.TrimSpace(paragraphPlainText(cell)))
+				if w > maxVisual[cursor] {
+					maxVisual[cursor] = w
+				}
+				colHits[cursor]++
+			}
+			cursor += sp
+		}
+	}
+	anyHit := false
+	for _, h := range colHits {
+		if h > 0 {
+			anyHit = true
+			break
+		}
+	}
+	if validRows < 2 || !anyHit {
+		return colWidths
 	}
 	weights := make([]float64, numCols)
 	totalWeight := 0.0
@@ -893,6 +1203,7 @@ func normalizeTableRowsAndCellsWithSpec(
 	colWidths []int,
 	threeLine bool,
 	borderSpec ooxmlpatch.TableBordersSpec,
+	overflowClampHalfPt string,
 	cellStyle paragraphStyle,
 	hasCellStyle bool,
 	headerStyle paragraphStyle,
@@ -906,6 +1217,44 @@ func normalizeTableRowsAndCellsWithSpec(
 	headerRows := detectTableHeaderRowCount(rows)
 	isUseCase := isUseCaseOrLongTextTable(rows, headerRows)
 	keepSinglePage := multiRow && len(rows) <= 15 && !isUseCase
+
+	stripDirtyDataBold := false
+	if !hasCellStyle && multiRow {
+		boldCells, nonBoldCells := 0, 0
+		for ri := headerRows; ri < len(rows); ri++ {
+			for _, cell := range tblCellPattern.FindAllString(rows[ri], -1) {
+				if strings.TrimSpace(paragraphPlainText(cell)) == "" {
+					continue
+				}
+				if tblExplicitBoldTagPat.MatchString(cell) {
+					boldCells++
+				} else {
+					nonBoldCells++
+				}
+			}
+		}
+		if boldCells > 0 && nonBoldCells > 0 {
+			stripDirtyDataBold = true
+		}
+	}
+
+	wideFallbackMaxHalfPt := overflowClampHalfPt
+	if !hasCellStyle && len(colWidths) >= 6 && tableWidth > 0 {
+		avgCol := tableWidth / len(colWidths)
+		if avgCol < 1200 {
+			cand := "21"
+			if len(colWidths) >= 8 && avgCol < 1100 {
+				cand = "18"
+			}
+			if wideFallbackMaxHalfPt == "" {
+				wideFallbackMaxHalfPt = cand
+			} else if curV, err1 := strconv.Atoi(wideFallbackMaxHalfPt); err1 == nil {
+				if candV, err2 := strconv.Atoi(cand); err2 == nil && candV < curV {
+					wideFallbackMaxHalfPt = cand
+				}
+			}
+		}
+	}
 
 	rowIdx := -1
 	return tblRowPattern.ReplaceAllStringFunc(tableXML, func(rowXML string) string {
@@ -936,7 +1285,7 @@ func normalizeTableRowsAndCellsWithSpec(
 				}
 			}
 			colCursor += span
-			return normalizeSingleCellWithSpec(cellXML, cellWidth, threeLine, borderSpec, isHeader, headerRows, isFirstHeader, isLastHeader, isUseCase, keepRowWithNext, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
+			return normalizeSingleCellWithSpec(cellXML, cellWidth, threeLine, borderSpec, isHeader, headerRows, isFirstHeader, isLastHeader, isUseCase, keepRowWithNext, stripDirtyDataBold, wideFallbackMaxHalfPt, cellStyle, hasCellStyle, headerStyle, hasHeaderStyle)
 		})
 		return nextRow
 	})
@@ -978,6 +1327,8 @@ func normalizeSingleCellWithSpec(
 	isLastHeader bool,
 	isUseCaseTable bool,
 	keepRowWithNext bool,
+	stripDirtyDataBold bool,
+	wideFallbackMaxHalfPt string,
 	cellStyle paragraphStyle,
 	hasCellStyle bool,
 	headerStyle paragraphStyle,
@@ -1080,6 +1431,20 @@ func normalizeSingleCellWithSpec(
 			if pStyle.fontSize != "" && pStyle.complexSize == "" {
 				pStyle.complexSize = pStyle.fontSize
 			}
+			if wideFallbackMaxHalfPt != "" {
+				if maxV, err := strconv.Atoi(wideFallbackMaxHalfPt); err == nil && maxV > 0 {
+					if curV, err2 := strconv.Atoi(strings.TrimSpace(pStyle.fontSize)); err2 == nil && curV > maxV {
+						pStyle.fontSize = wideFallbackMaxHalfPt
+					} else if strings.TrimSpace(pStyle.fontSize) == "" {
+						pStyle.fontSize = wideFallbackMaxHalfPt
+					}
+					if curCV, err2 := strconv.Atoi(strings.TrimSpace(pStyle.complexSize)); err2 == nil && curCV > maxV {
+						pStyle.complexSize = wideFallbackMaxHalfPt
+					} else if strings.TrimSpace(pStyle.complexSize) == "" {
+						pStyle.complexSize = wideFallbackMaxHalfPt
+					}
+				}
+			}
 			if keepRowWithNext {
 				pStyle.keepNext = true
 				pStyle.keepNextSet = true
@@ -1119,12 +1484,173 @@ func normalizeSingleCellWithSpec(
 	} else {
 		next = tblParagraphPattern.ReplaceAllStringFunc(next, func(pXML string) string {
 			patched, _ := clearTableCellParagraphIndentXML(pXML)
+			patched = normalizeFallbackTableCellSpacingAndAlignXML(patched, isHeaderRow)
+			if !isHeaderRow && stripDirtyDataBold {
+				patched = stripExplicitBoldInTableCellParagraphXML(patched)
+			}
+			if wideFallbackMaxHalfPt != "" {
+				patched = clampTableCellParagraphFontSizeXML(patched, wideFallbackMaxHalfPt)
+			}
 			if keepRowWithNext {
 				patched, _ = ensureParagraphKeepNextXML(patched)
 			}
 			return patched
 		})
 	}
+	return next
+}
+
+var (
+	tblSzTagPat   = regexp.MustCompile(`<w:sz\b[^>]*\bw:val="(\d+)"[^>]*/>`)
+	tblSzCsTagPat = regexp.MustCompile(`<w:szCs\b[^>]*\bw:val="(\d+)"[^>]*/>`)
+)
+
+func clampRPrFontSizeHalfPt(rPr, maxHalfPtStr string, maxHalfPt int) string {
+	updated := rPr
+	hasSz := false
+	updated = tblSzTagPat.ReplaceAllStringFunc(updated, func(tag string) string {
+		hasSz = true
+		if m := tblSzTagPat.FindStringSubmatch(tag); len(m) == 2 {
+			if v, err := strconv.Atoi(m[1]); err == nil && v > maxHalfPt {
+				return fmt.Sprintf(`<w:sz w:val="%s"/>`, maxHalfPtStr)
+			}
+		}
+		return tag
+	})
+	hasSzCs := false
+	updated = tblSzCsTagPat.ReplaceAllStringFunc(updated, func(tag string) string {
+		hasSzCs = true
+		if m := tblSzCsTagPat.FindStringSubmatch(tag); len(m) == 2 {
+			if v, err := strconv.Atoi(m[1]); err == nil && v > maxHalfPt {
+				return fmt.Sprintf(`<w:szCs w:val="%s"/>`, maxHalfPtStr)
+			}
+		}
+		return tag
+	})
+	if !hasSz || !hasSzCs {
+		insert := ""
+		if !hasSz {
+			insert += fmt.Sprintf(`<w:sz w:val="%s"/>`, maxHalfPtStr)
+		}
+		if !hasSzCs {
+			insert += fmt.Sprintf(`<w:szCs w:val="%s"/>`, maxHalfPtStr)
+		}
+		if strings.HasSuffix(updated, "/>") {
+			updated = `<w:rPr>` + insert + `</w:rPr>`
+		} else if closeIdx := strings.LastIndex(updated, "</w:rPr>"); closeIdx >= 0 {
+			updated = updated[:closeIdx] + insert + updated[closeIdx:]
+		}
+	}
+	return updated
+}
+
+// clampTableCellParagraphFontSizeXML 将紧凑多列宽表的单元格字号向下收敛至 maxHalfPtStr（绝不放大原本更小的字号，
+// 绝不修改 <m:oMath> 内公式字号或任何 <w:t> 文本）。
+func clampTableCellParagraphFontSizeXML(paraXML, maxHalfPtStr string) string {
+	maxVal, err := strconv.Atoi(strings.TrimSpace(maxHalfPtStr))
+	if err != nil || maxVal <= 0 {
+		return paraXML
+	}
+	next := paraXML
+	if pPrLoc := paragraphPropertiesPattern.FindStringIndex(next); pPrLoc != nil {
+		pPr := next[pPrLoc[0]:pPrLoc[1]]
+		if rPrLoc := tblPPrRPrPattern.FindStringIndex(pPr); rPrLoc != nil {
+			oldRPr := pPr[rPrLoc[0]:rPrLoc[1]]
+			newRPr := clampRPrFontSizeHalfPt(oldRPr, maxHalfPtStr, maxVal)
+			if newRPr != oldRPr {
+				nextPPr := pPr[:rPrLoc[0]] + newRPr + pPr[rPrLoc[1]:]
+				next = next[:pPrLoc[0]] + nextPPr + next[pPrLoc[1]:]
+			}
+		}
+	}
+	next = runPattern.ReplaceAllStringFunc(next, func(run string) string {
+		if strings.Contains(run, "<m:oMath") {
+			return run
+		}
+		if loc := dirtyRPrBlockPattern.FindStringIndex(run); loc != nil {
+			oldRPr := run[loc[0]:loc[1]]
+			newRPr := clampRPrFontSizeHalfPt(oldRPr, maxHalfPtStr, maxVal)
+			if newRPr != oldRPr {
+				return run[:loc[0]] + newRPr + run[loc[1]:]
+			}
+			return run
+		}
+		if openEnd := strings.Index(run, ">"); openEnd >= 0 && !strings.HasSuffix(run[:openEnd+1], "/>") {
+			insert := fmt.Sprintf(`<w:rPr><w:sz w:val="%s"/><w:szCs w:val="%s"/></w:rPr>`, maxHalfPtStr, maxHalfPtStr)
+			return run[:openEnd+1] + insert + run[openEnd+1:]
+		}
+		return run
+	})
+	return next
+}
+
+var (
+	tblExplicitBoldTagPat = regexp.MustCompile(`<w:b(?:Cs)?(?:\s*/>|\s+w:val="(?:1|true)"\s*/>)`)
+	tblSpacingTagPat      = regexp.MustCompile(`<w:spacing\b[^>]*/>`)
+	tblJcBothTagPat       = regexp.MustCompile(`<w:jc\b[^>]*\bw:val="both"[^>]*/>`)
+	tblSimpleNumCellPat   = regexp.MustCompile(`^[<>≤≥+\-±]?\d+(?:[.,]\d+)?%?$`)
+)
+
+func normalizeFallbackTableCellSpacingAndAlignXML(paraXML string, isHeaderRow bool) string {
+	pPrLoc := paragraphPropertiesPattern.FindStringIndex(paraXML)
+	if pPrLoc == nil {
+		return paraXML
+	}
+	pPr := paraXML[pPrLoc[0]:pPrLoc[1]]
+	nextPPr := pPr
+	// 1. 仅当段落已声明松散行距（w:line > 260）或非零段前/段后时，收敛为紧凑单倍行距
+	if spTag := tblSpacingTagPat.FindString(nextPPr); spTag != "" {
+		needCompact := false
+		if v, ok := parseXMLIntAttr(spTag, "w:line"); ok && v > 260 {
+			needCompact = true
+		}
+		if v, ok := parseXMLIntAttr(spTag, "w:before"); ok && v > 0 {
+			needCompact = true
+		}
+		if v, ok := parseXMLIntAttr(spTag, "w:after"); ok && v > 0 {
+			needCompact = true
+		}
+		if needCompact {
+			nextPPr = tblSpacingTagPat.ReplaceAllString(nextPPr, `<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/>`)
+		}
+	}
+	// 2. 短文本/数值单元格的 w:jc="both" 改为居中（表头或纯数字/百分比）或左对齐，避免字距拉伸
+	if tblJcBothTagPat.MatchString(nextPPr) {
+		txt := strings.TrimSpace(paragraphPlainText(paraXML))
+		if len([]rune(txt)) <= 12 && !strings.ContainsAny(txt, "。！？；") {
+			if isHeaderRow || tblSimpleNumCellPat.MatchString(txt) {
+				nextPPr = tblJcBothTagPat.ReplaceAllString(nextPPr, `<w:jc w:val="center"/>`)
+			} else {
+				nextPPr = tblJcBothTagPat.ReplaceAllString(nextPPr, `<w:jc w:val="left"/>`)
+			}
+		}
+	}
+	if nextPPr == pPr {
+		return paraXML
+	}
+	return paraXML[:pPrLoc[0]] + nextPPr + paraXML[pPrLoc[1]:]
+}
+
+func stripExplicitBoldInTableCellParagraphXML(paraXML string) string {
+	// 仅在 <w:pPr><w:rPr> 与非 <m:oMath> 的 <w:r><w:rPr> 中剥离脏加粗标签
+	next := paraXML
+	if pPrLoc := paragraphPropertiesPattern.FindStringIndex(next); pPrLoc != nil {
+		pPr := next[pPrLoc[0]:pPrLoc[1]]
+		cleanedPPr := tblPPrRPrPattern.ReplaceAllStringFunc(pPr, func(rPr string) string {
+			return tblExplicitBoldTagPat.ReplaceAllString(rPr, "")
+		})
+		if cleanedPPr != pPr {
+			next = next[:pPrLoc[0]] + cleanedPPr + next[pPrLoc[1]:]
+		}
+	}
+	next = runPattern.ReplaceAllStringFunc(next, func(run string) string {
+		if strings.Contains(run, "<m:oMath") {
+			return run
+		}
+		return dirtyRPrBlockPattern.ReplaceAllStringFunc(run, func(rPr string) string {
+			return tblExplicitBoldTagPat.ReplaceAllString(rPr, "")
+		})
+	})
 	return next
 }
 

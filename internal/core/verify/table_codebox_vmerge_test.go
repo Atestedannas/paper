@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/paper-format-checker/backend/internal/core/repaircontract"
 	"github.com/paper-format-checker/backend/internal/core/templateprofile"
 )
 
@@ -132,6 +133,38 @@ func TestVerifierProtectsCodeBoxesFormulasAndVMergeCells(t *testing.T) {
 		addTableFormattingIssues(adminDoc, &res, p)
 		if hasVerifyIssueKind(res.RepairableIssues, "table_cell_style_mismatch") || hasVerifyIssueKind(res.RepairableIssues, "table_three_line_format") {
 			t.Fatalf("frontmatter signature/defense admin tables should be protected, got %+v", res.RepairableIssues)
+		}
+	})
+
+	t.Run("honors_mutation_ledger_approved_wide_table_shrink_only", func(t *testing.T) {
+		p := &templateprofile.Profile{
+			RulePack: templateprofile.RulePack{TableStyle: "three-line"},
+			Styles: map[string]templateprofile.StyleRule{
+				"table_body": {FontEastAsia: "宋体", FontASCII: "Times New Roman", FontSizeHalfPt: "24", Alignment: "center", Line: "240", LineRule: "auto"},
+			},
+		}
+		makeTbl := func(sz string) string {
+			return `<w:tbl><w:tblPr><w:jc w:val="center"/><w:tblW w:type="dxa" w:w="8000"/><w:tblLayout w:type="fixed"/><w:tblBorders><w:top w:val="single" w:sz="12"/><w:bottom w:val="single" w:sz="12"/></w:tblBorders></w:tblPr>` +
+				`<w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>` +
+				`<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:tcBorders><w:bottom w:val="single" w:sz="6"/></w:tcBorders></w:tcPr><w:p><w:pPr><w:jc w:val="center"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="宋体" w:ascii="Times New Roman"/><w:sz w:val="` + sz + `"/></w:rPr><w:t>列1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:pPr><w:jc w:val="center"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="宋体" w:ascii="Times New Roman"/><w:sz w:val="` + sz + `"/></w:rPr><w:t>列2</w:t></w:r></w:p></w:tc><w:tc><w:p><w:pPr><w:jc w:val="center"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="宋体" w:ascii="Times New Roman"/><w:sz w:val="` + sz + `"/></w:rPr><w:t>列3</w:t></w:r></w:p></w:tc><w:tc><w:p><w:pPr><w:jc w:val="center"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="宋体" w:ascii="Times New Roman"/><w:sz w:val="` + sz + `"/></w:rPr><w:t>列4</w:t></w:r></w:p></w:tc></w:tr>` +
+				`<w:tr><w:tc><w:p><w:pPr><w:jc w:val="center"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="宋体" w:ascii="Times New Roman"/><w:sz w:val="` + sz + `"/></w:rPr><w:t>值1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:pPr><w:jc w:val="center"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="宋体" w:ascii="Times New Roman"/><w:sz w:val="` + sz + `"/></w:rPr><w:t>值2</w:t></w:r></w:p></w:tc><w:tc><w:p><w:pPr><w:jc w:val="center"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="宋体" w:ascii="Times New Roman"/><w:sz w:val="` + sz + `"/></w:rPr><w:t>值3</w:t></w:r></w:p></w:tc><w:tc><w:p><w:pPr><w:jc w:val="center"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="宋体" w:ascii="Times New Roman"/><w:sz w:val="` + sz + `"/></w:rPr><w:t>值4</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+		}
+		doc := `<w:document><w:body>` + makeTbl("18") + `</w:body></w:document>`
+
+		// 未核准的 4 列表擅自降为 18 必须拦截
+		var resUnapproved Result
+		addTableFormattingIssuesWithLedger(doc, &resUnapproved, p, repaircontract.NewMutationLedger())
+		if !hasVerifyIssueKind(resUnapproved.RepairableIssues, "table_cell_style_mismatch") {
+			t.Fatalf("expected unapproved 4-col sz=18 table to trigger table_cell_style_mismatch")
+		}
+
+		// 经 MutationLedger 核准后应放行
+		ledger := repaircontract.NewMutationLedger()
+		ledger.RecordWideTableShrink(0, "18", "overflow_clamp_test")
+		var resApproved Result
+		addTableFormattingIssuesWithLedger(doc, &resApproved, p, ledger)
+		if hasVerifyIssueKind(resApproved.RepairableIssues, "table_cell_style_mismatch") {
+			t.Fatalf("expected ledger-approved wide table shrink to pass, got %+v", resApproved.RepairableIssues)
 		}
 	})
 }

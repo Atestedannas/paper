@@ -704,3 +704,133 @@ func buildInlineAbstractStudentDocx(t *testing.T, path string) {
 		"word/document.xml":            []byte(docXML),
 	})
 }
+
+func TestStripImportedTemplateBookmarksRemovesCrossSectionOrphans(t *testing.T) {
+	blocks := []string{
+		`<w:p><w:bookmarkStart w:id="1" w:name="_Toc264712890"/><w:r><w:t>声明页正文</w:t></w:r></w:p>`,
+		`<w:p><w:bookmarkStart w:id="2" w:name="_GoBack"></w:bookmarkStart><w:r><w:t>签字</w:t></w:r><w:bookmarkEnd w:id="2"/></w:p>`,
+		`<w:p><w:r><w:t>尾部</w:t></w:r><w:bookmarkEnd w:id="99"></w:bookmarkEnd></w:p>`,
+	}
+	got := stripImportedTemplateBookmarks(blocks)
+	joined := strings.Join(got, "")
+	for _, forbidden := range []string{"bookmarkStart", "bookmarkEnd"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("expected all imported template bookmarks stripped, still found %q in %s", forbidden, joined)
+		}
+	}
+	for _, wantText := range []string{"声明页正文", "签字", "尾部"} {
+		if !strings.Contains(joined, wantText) {
+			t.Fatalf("expected visible text %q preserved, got %s", wantText, joined)
+		}
+	}
+}
+
+func TestExtractSectionSkeletonStripsTemplateBookmarkMarkers(t *testing.T) {
+	raw := `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:bookmarkStart w:id="1" w:name="_Toc1"/><w:r><w:t>摘 要</w:t></w:r><w:bookmarkEnd w:id="1"/><w:bookmarkEnd w:id="2"/><w:bookmarkEnd w:id="3"/></w:p>`
+	sec := extractSectionSkeleton(raw, "摘要：", "摘要")
+	if strings.Contains(sec.RawHeadingXML, "bookmarkStart") || strings.Contains(sec.RawHeadingXML, "bookmarkEnd") {
+		t.Fatalf("expected template bookmarks stripped from section RawHeadingXML, got %s", sec.RawHeadingXML)
+	}
+	if !strings.Contains(sec.RawHeadingXML, "摘 要") {
+		t.Fatalf("expected heading text preserved, got %s", sec.RawHeadingXML)
+	}
+}
+
+func TestDetectStudentStructureHandlesOutOfOrderAnchorsWithoutPanic(t *testing.T) {
+	cases := []struct {
+		name     string
+		docXML   string
+		wantCN   string
+		wantKWCN string
+		wantEN   string
+	}{
+		{
+			name: "toc_before_abstract_cn",
+			docXML: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+  <w:p><w:r><w:t>毕业论文题目</w:t></w:r></w:p>
+  <w:p><w:r><w:t>目 录</w:t></w:r></w:p>
+  <w:p><w:r><w:t>1 绪论....1</w:t></w:r></w:p>
+  <w:p><w:r><w:t>摘 要</w:t></w:r></w:p>
+  <w:p><w:r><w:t>这里是逆序场景下的中文摘要正文。</w:t></w:r></w:p>
+  <w:p><w:r><w:t>关键词：逆序；测试；摘要</w:t></w:r></w:p>
+  <w:p><w:r><w:t>Abstract</w:t></w:r></w:p>
+  <w:p><w:r><w:t>This is out-of-order English abstract.</w:t></w:r></w:p>
+  <w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>
+  <w:p><w:r><w:t>正文第一段内容。</w:t></w:r></w:p>
+  <w:sectPr/>
+</w:body>
+</w:document>`,
+			wantCN:   "这里是逆序场景下的中文摘要正文。",
+			wantKWCN: "逆序",
+			wantEN:   "This is out-of-order English abstract.",
+		},
+		{
+			name: "abstract_en_before_abstract_cn",
+			docXML: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+  <w:p><w:r><w:t>毕业论文题目</w:t></w:r></w:p>
+  <w:p><w:r><w:t>Abstract</w:t></w:r></w:p>
+  <w:p><w:r><w:t>English first abstract.</w:t></w:r></w:p>
+  <w:p><w:r><w:t>摘 要</w:t></w:r></w:p>
+  <w:p><w:r><w:t>中文摘要位于英文之后。</w:t></w:r></w:p>
+  <w:p><w:r><w:t>关键词：中文；顺序</w:t></w:r></w:p>
+  <w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>
+  <w:p><w:r><w:t>正文内容。</w:t></w:r></w:p>
+  <w:sectPr/>
+</w:body>
+</w:document>`,
+			wantCN:   "中文摘要位于英文之后。",
+			wantKWCN: "中文",
+			wantEN:   "English first abstract.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stuPath := filepath.Join(t.TempDir(), "stu.docx")
+			writeMinimalDocx(t, stuPath, map[string][]byte{
+				"[Content_Types].xml": []byte(defaultContentTypes),
+				"_rels/.rels":         []byte(defaultRootRels),
+				"word/styles.xml":     []byte(defaultStylesXML),
+				"word/document.xml":   []byte(tc.docXML),
+			})
+			st, err := DetectStudentFrontMatter(context.Background(), stuPath, "毕业论文题目", nil, nil)
+			if err != nil {
+				t.Fatalf("detectStudentStructure error = %v", err)
+			}
+			if st.AbstractCNEnd < st.AbstractCNStart {
+				t.Fatalf("invalid CN abstract slice [%d:%d]", st.AbstractCNStart, st.AbstractCNEnd)
+			}
+			if st.KeywordsCNEnd < st.KeywordsCNStart {
+				t.Fatalf("invalid CN keywords slice [%d:%d]", st.KeywordsCNStart, st.KeywordsCNEnd)
+			}
+			if st.AbstractENEnd < st.AbstractENStart {
+				t.Fatalf("invalid EN abstract slice [%d:%d]", st.AbstractENStart, st.AbstractENEnd)
+			}
+			if st.KeywordsENEnd < st.KeywordsENStart {
+				t.Fatalf("invalid EN keywords slice [%d:%d]", st.KeywordsENStart, st.KeywordsENEnd)
+			}
+			if !strings.Contains(strings.Join(st.AbstractCNText, "\n"), tc.wantCN) {
+				t.Fatalf("AbstractCNText = %q, want substring %q", st.AbstractCNText, tc.wantCN)
+			}
+			if !strings.Contains(strings.Join(st.AbstractENText, "\n"), tc.wantEN) {
+				t.Fatalf("AbstractENText = %q, want substring %q", st.AbstractENText, tc.wantEN)
+			}
+			if tc.wantKWCN != "" {
+				found := false
+				for _, kw := range st.KeywordsCNList {
+					if strings.Contains(kw, tc.wantKWCN) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("KeywordsCNList = %v, want substring %q", st.KeywordsCNList, tc.wantKWCN)
+				}
+			}
+		})
+	}
+}

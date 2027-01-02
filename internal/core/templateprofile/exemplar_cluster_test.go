@@ -174,7 +174,7 @@ func TestExemplarClusterMultiSchoolCoreRoles(t *testing.T) {
 		rel  string
 		want []string
 	}{
-		{"CAU", filepath.Join("..", "..", "..", "output", "official-schools-20261007", "cau-template.docx"), []string{"heading_1", "heading_2", "heading_3", "body", "table_caption", "figure_caption"}},
+		{"CAU", filepath.Join("..", "..", "..", "output", "official-schools-20261007", "cau-template.docx"), []string{"heading_1", "heading_2", "heading_3", "body", "table_caption", "figure_caption", "references"}},
 		{"SDU_EX", filepath.Join("..", "..", "..", "output", "accuracy-20261004", "sdu-windpower-example-2.docx"), []string{"heading_1", "heading_2", "heading_3", "body", "figure_caption", "references"}},
 		{"SEU", filepath.Join("..", "..", "..", "output", "university-review-20261012", "东南大学", "作者公开原件", "（含AI说明表）东南大学本科毕业设计（论文）参考模板（2025年3月修订）.docx"), []string{"heading_1", "heading_2", "heading_3", "body", "table_caption", "figure_caption", "references"}},
 		{"JXUFE", filepath.Join("..", "..", "..", "output", "university-review-20261012", "江西财经大学", "转换副本", "硕士学位论文写作规范.docx"), []string{"heading_1", "heading_2", "heading_3", "body", "references"}},
@@ -278,6 +278,82 @@ func TestInferExemplarHeadingLevelDecimalSubheadingsNotSwallowedBySingleDot(t *t
 	for _, tc := range cases {
 		if got := inferExemplarHeadingLevelWithContext(tc.text, "", nil, true); got != tc.want {
 			t.Errorf("inferExemplarHeadingLevelWithContext(%q, hasDecimalH2=true) = %d, want %d", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestBuildExemplarStyleRoleMapExtractsCaptionTableAndReferenceStyles(t *testing.T) {
+	styleSet := styleDefinitionSet{
+		NameToID: map[string]string{
+			"TextofReference": "57",
+			"TableCaption":    "58",
+			"表题样式":            "Style27",
+			"图题样式":            "Style28",
+			"表格内容":            "Style26",
+			"中文摘要正文":          "Style19",
+			"英文摘要正文":          "Style18",
+		},
+	}
+	got := buildExemplarStyleRoleMap(styleSet)
+	wants := map[string]string{
+		"57":      "references",
+		"58":      "table_caption",
+		"Style27": "table_caption",
+		"Style28": "figure_caption",
+		"Style26": "table_body",
+		"Style19": "abstract_body",
+		"Style18": "abstract_en_body",
+	}
+	for id, want := range wants {
+		if got[id] != want {
+			t.Errorf("styleMap[%s] = %q, want %q", id, got[id], want)
+		}
+	}
+}
+
+func TestCoverInfoTableAndDateExtractExplicitUnbolded(t *testing.T) {
+	tplPath := filepath.Join(t.TempDir(), "cover_unbold.docx")
+	writeDocxEntries(t, tplPath, map[string]string{
+		"word/styles.xml": `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="a"><w:name w:val="Normal"/></w:style></w:styles>`,
+		"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+			`<w:p><w:r><w:t>本科毕业论文</w:t></w:r></w:p>` +
+			`<w:tbl>` +
+			`<w:tr><w:tc><w:p><w:pPr><w:rPr><w:rFonts w:ascii="宋体" w:eastAsia="宋体"/><w:sz w:val="32"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="宋体" w:eastAsia="宋体"/><w:sz w:val="32"/></w:rPr><w:t>学    院</w:t></w:r></w:p></w:tc>` +
+			`<w:tc><w:p><w:pPr><w:rPr><w:rFonts w:ascii="宋体" w:eastAsia="宋体"/><w:sz w:val="32"/><w:u w:val="single"/></w:rPr></w:pPr></w:p></w:tc></w:tr>` +
+			`<w:tr><w:tc><w:p><w:pPr><w:rPr><w:rFonts w:ascii="宋体" w:eastAsia="宋体"/><w:sz w:val="32"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="宋体" w:eastAsia="宋体"/><w:sz w:val="32"/></w:rPr><w:t>专    业</w:t></w:r></w:p></w:tc>` +
+			`<w:tc><w:p><w:pPr><w:rPr><w:rFonts w:ascii="宋体" w:eastAsia="宋体"/><w:sz w:val="32"/><w:u w:val="single"/></w:rPr></w:pPr></w:p></w:tc></w:tr>` +
+			`<w:tr><w:tc><w:p><w:pPr><w:rPr><w:rFonts w:ascii="宋体" w:eastAsia="宋体"/><w:sz w:val="32"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="宋体" w:eastAsia="宋体"/><w:sz w:val="32"/></w:rPr><w:t>指导教师</w:t></w:r></w:p></w:tc>` +
+			`<w:tc><w:p><w:pPr><w:rPr><w:rFonts w:ascii="宋体" w:eastAsia="宋体"/><w:sz w:val="32"/><w:u w:val="single"/></w:rPr></w:pPr></w:p></w:tc></w:tr>` +
+			`</w:tbl>` +
+			`<w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:sz w:val="28"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t>2022年 X 月 X 日</w:t></w:r></w:p>` +
+			`<w:p><w:r><w:t>摘要</w:t></w:r></w:p>` +
+			`</w:body></w:document>`,
+	})
+	prof, err := Build(context.Background(), tplPath, Options{})
+	if err != nil {
+		t.Fatalf("Build() error = %v", err)
+	}
+	for _, role := range []string{"cover_field_label", "cover_field", "cover_date"} {
+		rule, ok := prof.Styles[role]
+		if !ok {
+			t.Fatalf("missing %s in profile.Styles", role)
+		}
+		if !rule.BoldSet || rule.Bold {
+			t.Errorf("%s expected BoldSet=true Bold=false, got BoldSet=%v Bold=%v (%+v)", role, rule.BoldSet, rule.Bold, rule)
+		}
+	}
+
+	cqTpl := filepath.Join("..", "..", "..", "uploads", "cq", "template.docx")
+	if _, err := os.Stat(cqTpl); err == nil {
+		cqProf, err := Build(context.Background(), cqTpl, Options{})
+		if err != nil {
+			t.Fatalf("CQIE Build() error = %v", err)
+		}
+		for _, role := range []string{"cover_field_label", "cover_field", "cover_date"} {
+			rule := cqProf.Styles[role]
+			if !rule.BoldSet || rule.Bold {
+				t.Errorf("CQIE %s expected BoldSet=true Bold=false, got BoldSet=%v Bold=%v", role, rule.BoldSet, rule.Bold)
+			}
 		}
 	}
 }

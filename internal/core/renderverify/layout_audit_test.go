@@ -705,4 +705,165 @@ func TestAuditPDFPagesCatchesTOCOrphanLeaderLine(t *testing.T) {
 			t.Fatalf("unexpected rendered_toc_orphan_leader_line on clean wrapped TOC line: %+v", d)
 		}
 	}
+
+	// 情形 A：PyMuPDF 将同一视觉行横向拆成左右两块（Abstract 与 ........ II 同 Y0）不误报
+	pagesSplitHorizontal := []PageLayout{
+		{
+			Page: 13, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 250, Y0: 90, X1: 345, Y1: 110, Text: "目  录"},
+				{X0: 85, Y0: 140, X1: 510, Y1: 155, Text: "1 绪论..................................................................................1"},
+				{X0: 85, Y0: 680, X1: 135, Y1: 696, Text: "Abstract"},
+				{X0: 140, Y0: 682, X1: 510, Y1: 696, Text: "............................................................................................ II"},
+			},
+		},
+	}
+	repHoriz := AuditPDFPages(pagesSplitHorizontal, LayoutAuditOptions{CheckTOCPageConsistency: true})
+	for _, d := range repHoriz.Defects {
+		if d.Kind == "rendered_toc_orphan_leader_line" {
+			t.Fatalf("unexpected rendered_toc_orphan_leader_line on horizontally split same visual line: %+v", d)
+		}
+	}
+
+	// 情形 B：块内极短单词前驱（因大字号基线差拆成两行文本）不误报
+	pagesSplitShortPrev := []PageLayout{
+		{
+			Page: 13, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 250, Y0: 90, X1: 345, Y1: 110, Text: "目  录"},
+				{X0: 85, Y0: 140, X1: 510, Y1: 155, Text: "1 绪论..................................................................................1"},
+				{X0: 85, Y0: 680, X1: 510, Y1: 698, Text: "Abstract\n............................................................................................ II"},
+			},
+		},
+	}
+	repShort := AuditPDFPages(pagesSplitShortPrev, LayoutAuditOptions{CheckTOCPageConsistency: true})
+	for _, d := range repShort.Defects {
+		if d.Kind == "rendered_toc_orphan_leader_line" {
+			t.Fatalf("unexpected rendered_toc_orphan_leader_line on short word baseline split: %+v", d)
+		}
+	}
+
+	// 块内满行长标题后孤立引导点行仍必须 100% 触发告警
+	pagesLongInBlock := []PageLayout{
+		{
+			Page: 13, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 250, Y0: 90, X1: 345, Y1: 110, Text: "目  录"},
+				{X0: 85, Y0: 140, X1: 510, Y1: 155, Text: "1 绪论..................................................................................1"},
+				{X0: 105, Y0: 165, X1: 510, Y1: 198, Text: "1.1 柔性直流输电技术在多端电网中的应用研究现状（Research Status）\n.................................................................................................... 1"},
+			},
+		},
+	}
+	repLongInBlock := AuditPDFPages(pagesLongInBlock, LayoutAuditOptions{CheckTOCPageConsistency: true})
+	foundLong := false
+	for _, d := range repLongInBlock.Defects {
+		if d.Kind == "rendered_toc_orphan_leader_line" {
+			foundLong = true
+			break
+		}
+	}
+	if !foundLong {
+		t.Fatalf("expected rendered_toc_orphan_leader_line for wrapped long title + orphan leader inside same block, got %+v", repLongInBlock.Defects)
+	}
+}
+
+func TestAuditEnhancedLayoutRulesTableMultiColBottomRowAndAsymmetricFooter(t *testing.T) {
+	// 1. 多列表格最后一行（同水平行横向多个块）不得误报 rendered_bottom_orphan_heading
+	pagesTbl := []PageLayout{
+		{
+			Page: 13, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 75, Y0: 700, X1: 145, Y1: 726, Text: "特殊饮食习\n惯"},
+				{X0: 155, Y0: 706, X1: 175, Y1: 720, Text: "是"},
+				{X0: 210, Y0: 706, X1: 230, Y1: 720, Text: "80"},
+				{X0: 260, Y0: 706, X1: 320, Y1: 720, Text: "52(42.62)"},
+				{X0: 495, Y0: 706, X1: 520, Y1: 720, Text: "0.548"},
+			},
+		},
+		{
+			Page: 14, Width: 595, Height: 842, Extractor: "pymupdf",
+			Blocks: []PageBlock{{X0: 75, Y0: 100, X1: 520, Y1: 200, Text: "下一页正文。"}},
+		},
+	}
+	repTbl := AuditPDFPages(pagesTbl, LayoutAuditOptions{CheckBottomOrphanHeading: true})
+	for _, d := range repTbl.Defects {
+		if d.Kind == "rendered_bottom_orphan_heading" {
+			t.Fatalf("unexpected orphan heading for multi-column table bottom row: %+v", d)
+		}
+	}
+
+	// 2. 非对称装订线的少字残尾页（参照全篇正文版心中点 314.3）页脚中心在 314.3 不得误报 rendered_footer_off_center
+	pagesFooter := []PageLayout{
+		{
+			Page: 2, Width: 595.28, Height: 841.89, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 90, Y0: 100, X1: 538.6, Y1: 600, Text: "宽正文页内容"},
+				{X0: 309, Y0: 785, X1: 319, Y1: 798, Text: "I"},
+			},
+		},
+		{
+			Page: 3, Width: 595.28, Height: 841.89, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 90, Y0: 100, X1: 150, Y1: 115, Text: "the disease."},
+				{X0: 309, Y0: 785, X1: 319, Y1: 798, Text: "II"},
+			},
+		},
+		{
+			Page: 4, Width: 595.28, Height: 841.89, Extractor: "pymupdf",
+			Blocks: []PageBlock{
+				{X0: 90, Y0: 100, X1: 538.6, Y1: 600, Text: "另一宽正文页内容"},
+				{X0: 309, Y0: 785, X1: 319, Y1: 798, Text: "1"},
+			},
+		},
+	}
+	repFooter := AuditPDFPages(pagesFooter, LayoutAuditOptions{CheckHeaderFooterVisual: true})
+	for _, d := range repFooter.Defects {
+		if d.Kind == "rendered_footer_off_center" {
+			t.Fatalf("unexpected footer off-center on asymmetric binding short tail page: %+v", d)
+		}
+	}
+}
+
+func TestAuditDrawingTextOverflow(t *testing.T) {
+	opts := LayoutAuditOptions{CheckDrawingTextOverflow: true}
+
+	// 1. 文本完全位于绘图框内 -> 0 缺陷
+	okPages := []PageLayout{{
+		Page: 4, Width: 595.28, Height: 841.89, Extractor: "pymupdf",
+		Drawings: []PageRect{{X0: 150, Y0: 200, X1: 300, Y1: 240}},
+		Blocks:   []PageBlock{{X0: 165, Y0: 210, X1: 280, Y1: 230, Text: "查阅文献"}},
+	}}
+	if rep := AuditPDFPages(okPages, opts); len(rep.Defects) != 0 {
+		t.Fatalf("expected 0 defects for text inside box, got %+v", rep.Defects)
+	}
+
+	// 2. 短文本明显溢出绘图框（模拟流程图方框裁字）-> 精准上报 rendered_drawing_text_overflow
+	overflowPages := []PageLayout{{
+		Page: 4, Width: 595.28, Height: 841.89, Extractor: "pymupdf",
+		Drawings: []PageRect{{X0: 150, Y0: 200, X1: 240, Y1: 226}},
+		Blocks:   []PageBlock{{X0: 155, Y0: 202, X1: 268, Y1: 244, Text: "发放和回收调查问卷"}},
+	}}
+	repOver := AuditPDFPages(overflowPages, opts)
+	found := false
+	for _, d := range repOver.Defects {
+		if d.Kind == "rendered_drawing_text_overflow" && d.Page == 4 && d.Severity == SeverityWarning {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected rendered_drawing_text_overflow warning on page 4, got %+v", repOver.Defects)
+	}
+
+	// 3. 外层分组大框完整包裹内层文本 -> 不误报
+	groupedPages := []PageLayout{{
+		Page: 4, Width: 595.28, Height: 841.89, Extractor: "pymupdf",
+		Drawings: []PageRect{
+			{X0: 120, Y0: 180, X1: 420, Y1: 340}, // 外层分组大框
+			{X0: 150, Y0: 200, X1: 240, Y1: 226}, // 内层小框
+		},
+		Blocks: []PageBlock{{X0: 155, Y0: 202, X1: 268, Y1: 244, Text: "发放和回收调查问卷"}},
+	}}
+	if rep := AuditPDFPages(groupedPages, opts); len(rep.Defects) != 0 {
+		t.Fatalf("expected 0 defects when outer group box contains text, got %+v", rep.Defects)
+	}
 }

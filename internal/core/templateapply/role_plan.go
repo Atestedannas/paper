@@ -760,7 +760,12 @@ func shouldDefaultHeadingKeepNext(profile *templateprofile.Profile, assignments 
 	}
 	if item.RuleKey != "" && profile != nil {
 		if rule, found := rolePlanStyleRule(profile, item.Role, item.RuleKey); found && rule.KeepNextSet && !rule.KeepNext {
-			return false
+			ev := rule.PropertyEvidence["KeepNext"]
+			if ev.State == "resolved" && (strings.HasPrefix(ev.Source, "explicit_requirement:") ||
+				strings.HasPrefix(ev.Source, "callout_requirement:") ||
+				strings.HasPrefix(ev.Source, "user_reviewed_requirement:")) {
+				return false
+			}
 		}
 	}
 	for j := index + 1; j < len(assignments); j++ {

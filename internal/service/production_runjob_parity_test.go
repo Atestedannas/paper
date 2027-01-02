@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -338,7 +339,7 @@ func TestProductionRunJob_CQRWST_UserDocxMatchesTemplate(t *testing.T) {
 			t.Fatalf("LibreOffice RenderPDF failed: %v", renderErr)
 		}
 		pyScript := `
-import fitz, json
+import pymupdf as fitz, json
 doc = fitz.open(r'''` + artifact.Path + `''')
 blanks, ref_errors = [], 0
 toc_page_has_entries, toc_footer_has_page_num, toc_footer_text = False, False, ""
@@ -375,10 +376,25 @@ res = {
 doc.close()
 print(json.dumps(res))
 `
-		out, err := exec.Command("python", "-c", pyScript).CombinedOutput()
-		if err != nil {
-			t.Fatalf("render audit failed: %v (%s)", err, string(out))
+		pyBin := strings.TrimSpace(os.Getenv("PDF_TEXT_PYTHON"))
+		if pyBin == "" {
+			if p, lookErr := exec.LookPath("python3"); lookErr == nil {
+				pyBin = p
+			} else if p, lookErr := exec.LookPath("python"); lookErr == nil {
+				pyBin = p
+			}
 		}
+		if pyBin == "" {
+			t.Fatalf("no python3/python executable found for PyMuPDF render audit")
+		}
+		var stdoutBuf, stderrBuf bytes.Buffer
+		cmd := exec.Command(pyBin, "-c", pyScript)
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = &stderrBuf
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("render audit failed (%s): %v (stderr=%s stdout=%s)", pyBin, err, stderrBuf.String(), stdoutBuf.String())
+		}
+		out := stdoutBuf.Bytes()
 		var rr struct {
 			Pages               int   `json:"pages"`
 			Blanks              []int `json:"blanks"`
@@ -417,8 +433,16 @@ print(json.dumps(res))
 		}
 		if vr.RenderResult == nil || vr.RenderResult.LayoutAudit == nil {
 			t.Errorf("expected online render layout gate audit persisted in verify_result_json")
-		} else if !vr.RenderResult.LayoutAudit.Passed || len(vr.RenderResult.LayoutAudit.Defects) != 0 {
-			t.Errorf("expected online LayoutAudit to pass with 0 defects, got %+v", vr.RenderResult.LayoutAudit)
+		} else {
+			t.Logf("persisted LayoutAudit: extractor=%s pages=%d passed=%v defects=%d",
+				vr.RenderResult.LayoutAudit.Extractor,
+				vr.RenderResult.LayoutAudit.PageCount,
+				vr.RenderResult.LayoutAudit.Passed,
+				len(vr.RenderResult.LayoutAudit.Defects),
+			)
+			if !vr.RenderResult.LayoutAudit.Passed || len(vr.RenderResult.LayoutAudit.Defects) != 0 {
+				t.Errorf("expected online LayoutAudit to pass with 0 defects, got %+v", vr.RenderResult.LayoutAudit)
+			}
 		}
 	}
 }
@@ -478,5 +502,34 @@ func TestProductionRunJob_CQIE_UserDocxPassesStructurePreservation(t *testing.T)
 	}
 	if !sawDynHdr {
 		t.Errorf("expected CQIE dynamic chapter header in output, got slots=%+v", slots)
+	}
+
+	var jobRow model.PaperWorkflowJob
+	if err := db.Where("id = ?", created.ID).First(&jobRow).Error; err != nil {
+		t.Fatalf("load persisted CQIE workflow job: %v", err)
+	}
+	var vr verify.Result
+	if err := json.Unmarshal([]byte(jobRow.VerifyResultJSON), &vr); err != nil {
+		t.Fatalf("decode persisted CQIE verify_result_json: %v", err)
+	}
+	for _, iss := range vr.RepairableIssues {
+		if iss.Kind == "bookmark_pair_missing" || iss.Kind == "table_cell_style_mismatch" {
+			t.Errorf("CQIE unexpected repairable issue after R41 fix: kind=%s msg=%s", iss.Kind, iss.Message)
+		}
+	}
+	if hasLocalLibreOfficeBinary() {
+		if vr.RenderResult == nil || vr.RenderResult.LayoutAudit == nil {
+			t.Errorf("expected CQIE online render layout gate audit persisted in verify_result_json")
+		} else {
+			t.Logf("CQIE persisted LayoutAudit: extractor=%s pages=%d passed=%v defects=%d",
+				vr.RenderResult.LayoutAudit.Extractor,
+				vr.RenderResult.LayoutAudit.PageCount,
+				vr.RenderResult.LayoutAudit.Passed,
+				len(vr.RenderResult.LayoutAudit.Defects),
+			)
+			if !vr.RenderResult.LayoutAudit.Passed || len(vr.RenderResult.LayoutAudit.Defects) != 0 {
+				t.Errorf("expected CQIE online LayoutAudit to pass with 0 defects, got %+v", vr.RenderResult.LayoutAudit)
+			}
+		}
 	}
 }

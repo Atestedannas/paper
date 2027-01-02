@@ -14,18 +14,35 @@ import (
 )
 
 var (
-	sectPrHeaderFooterRefRegex = regexp.MustCompile(`<w:(?:headerReference|footerReference)\b[^>]*/>`)
-	sectPrInlineRegex          = regexp.MustCompile(`(?s)<w:sectPr\b[^>]*>.*?</w:sectPr>|<w:sectPr\b[^>]*/>`)
-	pageBreakBeforeInlineRegex = regexp.MustCompile(`<w:pageBreakBefore\b[^>]*/>`)
-	headerPlaceholderYearRegex          = regexp.MustCompile(`(?:20(?:2[Xx×]|[Xx×]{2})|[Xx×]{3,4})\s*届`)
-	headerPlaceholderMajorRegex         = regexp.MustCompile(`(?:[Xx×]{2,4}|某某|请填写)\s*专业`)
-	coverDatePlaceholderRegex           = regexp.MustCompile(`(?:20(?:2[Xx×]|[Xx×]{2})|二[〇○零O]二[Xx×]|[Xx×]{4})\s*年\s*(?:[Xx×]{1,2}|\d{0,2})?\s*月(?:\s*(?:[Xx×]{1,2}|\d{0,2})?\s*日)?`)
-	coverGenericPromptPlaceholderRegex  = regexp.MustCompile(`^(?:[（(\[【]\s*(?:请在此填写|请填写|此处填写|填写)[^）)\]】]{0,30}[）)\]】]|[Xx×]{4,})$`)
-	coverTextBoxContentRegex            = regexp.MustCompile(`(?s)<w:txbxContent\b[^>]*>.*?</w:txbxContent>`)
-	bookmarkStartTagRegex       = regexp.MustCompile(`<w:bookmarkStart\b[^>]*/>`)
-	bookmarkEndTagRegex         = regexp.MustCompile(`<w:bookmarkEnd\b[^>]*/>`)
-	bookmarkIDAttrRegex         = regexp.MustCompile(`\bw:id="(-?\d+)"`)
+	sectPrHeaderFooterRefRegex         = regexp.MustCompile(`<w:(?:headerReference|footerReference)\b[^>]*/>`)
+	sectPrInlineRegex                  = regexp.MustCompile(`(?s)<w:sectPr\b[^>]*>.*?</w:sectPr>|<w:sectPr\b[^>]*/>`)
+	pageBreakBeforeInlineRegex         = regexp.MustCompile(`<w:pageBreakBefore\b[^>]*/>`)
+	headerPlaceholderYearRegex         = regexp.MustCompile(`(?:20(?:2[Xx×]|[Xx×]{2})|[Xx×]{3,4})\s*届`)
+	headerPlaceholderMajorRegex        = regexp.MustCompile(`(?:[Xx×]{2,4}|某某|请填写)\s*专业`)
+	coverDatePlaceholderRegex          = regexp.MustCompile(`(?:20(?:2[Xx×]|[Xx×]{2})|二[〇○零O]二[Xx×]|[Xx×]{4})\s*年\s*(?:[Xx×]{1,2}|\d{0,2})?\s*月(?:\s*(?:[Xx×]{1,2}|\d{0,2})?\s*日)?`)
+	coverGenericPromptPlaceholderRegex = regexp.MustCompile(`^(?:[（(\[【]\s*(?:请在此填写|请填写|此处填写|填写)[^）)\]】]{0,30}[）)\]】]|[Xx×]{4,})$`)
+	coverTextBoxContentRegex           = regexp.MustCompile(`(?s)<w:txbxContent\b[^>]*>.*?</w:txbxContent>`)
+	bookmarkStartTagRegex              = regexp.MustCompile(`<w:bookmarkStart\b[^>]*/>`)
+	bookmarkEndTagRegex                = regexp.MustCompile(`<w:bookmarkEnd\b[^>]*/>`)
+	bookmarkStartFullRegex             = regexp.MustCompile(`<w:bookmarkStart\b[^>]*/>|<w:bookmarkStart\b[^>]*></w:bookmarkStart>`)
+	bookmarkEndFullRegex               = regexp.MustCompile(`<w:bookmarkEnd\b[^>]*/>|<w:bookmarkEnd\b[^>]*></w:bookmarkEnd>`)
+	bookmarkIDAttrRegex                = regexp.MustCompile(`\bw:id="(-?\d+)"`)
 )
+
+// stripImportedTemplateBookmarks 剥离从学校模板封面/声明页抽取来的全部书签标记，
+// 防止跨节/跨页截断的半截模板书签（如声明页末段未闭合的 _Toc*）污染学生论文并破坏目录刷新。
+func stripImportedTemplateBookmarks(blocks []string) []string {
+	if len(blocks) == 0 {
+		return blocks
+	}
+	out := make([]string, len(blocks))
+	for i, blk := range blocks {
+		next := bookmarkStartFullRegex.ReplaceAllString(blk, "")
+		next = bookmarkEndFullRegex.ReplaceAllString(next, "")
+		out[i] = next
+	}
+	return out
+}
 
 // GraftFrontMatter 执行“分区无损嫁接”：
 // 从模板无损抽取校徽/校名图、标准封面、声明页、摘要页标题、双样式摘要/关键词与目录骨架并嫁接到学生 .docx 前置区；
@@ -79,6 +96,7 @@ func GraftFrontMatter(ctx context.Context, templatePath string, studentOutputPat
 	// ── 1. 封面分区处理 ──
 	if skel.HasCover && (!student.HasCover || !student.CoverMatchesTemplateStructure) {
 		filledCover, missing := fillCoverElements(skel.CoverElements, skel, student.ExtractedFields)
+		filledCover = stripImportedTemplateBookmarks(filledCover)
 		mergedCover, mergeErr := transplant.MergeFrontMatterPackageResources(tplPkg, stuPkg, filledCover)
 		if mergeErr != nil {
 			return nil, fmt.Errorf("merge cover resources: %w", mergeErr)
@@ -112,6 +130,7 @@ func GraftFrontMatter(ctx context.Context, templatePath string, studentOutputPat
 	// ── 2. 声明/授权页处理 ──
 	if skel.HasDeclaration && !student.HasDeclaration {
 		declBlocks := sanitizeImportedSectionBoundaries(skel.DeclarationElements)
+		declBlocks = stripImportedTemplateBookmarks(declBlocks)
 		mergedDecl, mergeErr := transplant.MergeFrontMatterPackageResources(tplPkg, stuPkg, declBlocks)
 		if mergeErr != nil {
 			return nil, fmt.Errorf("merge declaration resources: %w", mergeErr)

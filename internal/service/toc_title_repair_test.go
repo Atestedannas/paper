@@ -31,8 +31,8 @@ func writeServiceTOCTitleDocx(t *testing.T, linkText, headingText, linkWrapperSt
 	path := filepath.Join(t.TempDir(), "toc-title-sync.docx")
 	writeWorkflowDocxPackage(t, path, map[string]string{
 		"[Content_Types].xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/contenttypes"><Default Extension="xml" ContentType="application/xml"/></Types>`,
-		"_rels/.rels":          `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`,
-		"word/document.xml":    docXML,
+		"_rels/.rels":         `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`,
+		"word/document.xml":   docXML,
 	})
 	return path
 }
@@ -196,6 +196,21 @@ func TestTOCTitleRepairWorkflowSyncsPunctuationAndAudits(t *testing.T) {
 		}}
 		if unauthorized := auditNodeWithTOCRepairs(finalAST, beforeAST, repairs[0].NodeID, wrongAfter); unauthorized != nil {
 			t.Fatalf("expected nil for mismatched AfterTitle, got %+v", unauthorized)
+		}
+	})
+
+	t.Run("syncs_equivalent_chapter_prefix_and_clears_mismatch", func(t *testing.T) {
+		path := writeServiceTOCTitleDocx(t, "1 绪 论", "第一章 绪 论", "", "")
+		_, repairs, err := repairWorkflowTOCTitles(path, nil)
+		if err != nil || len(repairs) != 1 || repairs[0].AfterTitle != "第一章 绪 论" {
+			t.Fatalf("expected equivalent chapter prefix repair, got repairs=%+v err=%v", repairs, err)
+		}
+		ast, err := paperast.Extract(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if issues := paperast.ValidateLinkedTOC(ast.Nodes); len(issues) != 0 {
+			t.Fatalf("expected 0 linked TOC issues after chapter prefix sync, got %+v", issues)
 		}
 	})
 }

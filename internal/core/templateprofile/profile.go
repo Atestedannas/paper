@@ -1178,6 +1178,9 @@ func Extract(templatePath string) (*Profile, error) {
 			}
 			coverStyle := extractEffectiveParagraphStyle(coverKey, para.XML, styleSet, profile.Numbering)
 			coverStyle = extractRepresentativeRunStyleWithDefinitions(coverKey, para.XML, coverStyle, styleDefinitions)
+			if coverKey == "cover_date" && !coverStyle.BoldSet {
+				coverStyle.Bold, coverStyle.BoldSet, coverStyle.BoldEvidence = resolveParagraphBold(para.XML, styleSet)
+			}
 			coverStyle = recordStyleSource(coverStyle, index, para)
 			if coverStyle.FontSizeHalfPt != "" || coverStyle.FontEastAsia != "" || coverStyle.FontASCII != "" {
 				if coverKey == "cover_date" {

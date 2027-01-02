@@ -248,3 +248,44 @@ func TestMatchingTOCTitleAllowsSpacedChineseTwoCharTitles(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanTOCTitleRepairsEquivalentChapterPrefix(t *testing.T) {
+	makeNodes := func(tocTitle, headingTitle string) []Node {
+		return []Node{
+			{
+				NodeID:           "p:toc1",
+				NodeType:         "paragraph",
+				SourcePart:       "word/document.xml",
+				SectionID:        "toc",
+				SemanticRole:     "toc_entry",
+				TOCFieldID:       1,
+				TOCLinkText:      tocTitle,
+				HyperlinkAnchors: []string{"_Toc1"},
+				Evidence:         []string{"ooxml:toc_field_result"},
+			},
+			{
+				NodeID:        "p:h1",
+				NodeType:      "paragraph",
+				SourcePart:    "word/document.xml",
+				SectionID:     "body",
+				SemanticRole:  "heading",
+				Confidence:    0.95,
+				Text:          headingTitle,
+				BookmarkNames: []string{"_Toc1"},
+			},
+		}
+	}
+	// 等价章号：应生成同步修复
+	repairs := PlanTOCTitleRepairs(makeNodes("1 绪 论", "第一章 绪 论"))
+	if len(repairs) != 1 || repairs[0].AfterTitle != "第一章 绪 论" {
+		t.Fatalf("expected equivalent chapter prefix repair, got %+v", repairs)
+	}
+	// 不同章号：严禁同步
+	if bad := PlanTOCTitleRepairs(makeNodes("1 绪 论", "第二章 绪 论")); len(bad) != 0 {
+		t.Fatalf("different chapter number must not repair, got %+v", bad)
+	}
+	// 核心标题不同：严禁同步
+	if bad := PlanTOCTitleRepairs(makeNodes("1 绪 论", "第一章 背景介绍")); len(bad) != 0 {
+		t.Fatalf("different heading text must not repair, got %+v", bad)
+	}
+}

@@ -71,6 +71,12 @@ func ApplyMultiSectionHeaderFooterAndPageNumbering(ctx context.Context, path str
 	if syncedXML, synced := ensureSectionsHaveTemplatePageSetup(docXML, profile.PageSetup); synced > 0 {
 		docXML = syncedXML
 	}
+	if tocBreakXML, tocBroken := ensureTOCTitlePageBreakBefore(docXML, assignments); tocBroken {
+		docXML = tocBreakXML
+	}
+	if backKeepXML, backKept := ensureBackmatterTitlesKeepNext(docXML, assignments); backKept {
+		docXML = backKeepXML
+	}
 	coverMeta := extractQuickCoverSlotsFromDocXML(docXML)
 	styleRefTarget := detectHeading1StyleRefTargetForDoc(pkg, docXML, assignments)
 	specs := buildSectionHeaderFooterSpecsWithStyleRef(profile, sectionKinds, coverMeta, styleRefTarget)
@@ -104,6 +110,114 @@ func ApplyMultiSectionHeaderFooterAndPageNumbering(ctx context.Context, path str
 		}
 	}
 	return changed, nil
+}
+
+// ensureBackmatterTitlesKeepNext 确保“参考文献”、“致谢”、“附录”等一级后置大节标题与紧随条目同页，
+// 防止即使模板未单独提取对应标题样式规则时，标题仍孤立落在页底（如 XJAU p17 / ZJU p19）。
+func ensureBackmatterTitlesKeepNext(documentXML string, assignments []roleclassify.Assignment) (string, bool) {
+	if strings.TrimSpace(documentXML) == "" {
+		return documentXML, false
+	}
+	locs := templateProfileDocElementPattern.FindAllStringIndex(documentXML, -1)
+	if len(locs) < 2 {
+		return documentXML, false
+	}
+	remapped := remapRoleAssignments(documentXML, assignments)
+	roleByIndex := make(map[int]string, len(remapped))
+	for _, a := range remapped {
+		if a.Index >= 0 && a.Role != "" {
+			roleByIndex[a.Index] = a.Role
+		}
+	}
+	var out strings.Builder
+	out.Grow(len(documentXML))
+	cursor := 0
+	changed := false
+	for i, loc := range locs {
+		out.WriteString(documentXML[cursor:loc[0]])
+		elem := documentXML[loc[0]:loc[1]]
+		if strings.HasPrefix(elem, "<w:p") &&
+			!strings.Contains(elem, "<w:sectPr") &&
+			!strings.Contains(elem, "PAGEREF") &&
+			!strings.Contains(elem, "TOC ") &&
+			!strings.Contains(elem, "<w:keepNext") {
+			txt := strings.Join(strings.Fields(paragraphPlainText(elem)), "")
+			role := roleByIndex[i]
+			isBackTitle := role == "references_title" || role == "acknowledgements_title" || role == "appendix_title" ||
+				txt == "参考文献" || txt == "致谢" || txt == "附录" || strings.EqualFold(txt, "References") || strings.EqualFold(txt, "Acknowledgements")
+			if isBackTitle && i+1 < len(locs) {
+				patched, _ := applyLegacyParagraphSpec(elem, ooxmlpatch.ParagraphPropertiesSpec{KeepNext: true, KeepNextSet: true})
+				if patched != elem {
+					elem = patched
+					changed = true
+				}
+			}
+		}
+		out.WriteString(elem)
+		cursor = loc[1]
+	}
+	if !changed {
+		return documentXML, false
+	}
+	out.WriteString(documentXML[cursor:])
+	return out.String(), true
+}
+
+// ensureTOCTitlePageBreakBefore 确保“目录”/“目次”标题在前文无分节符隔开时自动另起新页，
+// 防止摘要/Keywords 末尾直接紧接目录标题。
+func ensureTOCTitlePageBreakBefore(documentXML string, assignments []roleclassify.Assignment) (string, bool) {
+	if strings.TrimSpace(documentXML) == "" {
+		return documentXML, false
+	}
+	locs := templateProfileDocElementPattern.FindAllStringIndex(documentXML, -1)
+	if len(locs) < 2 {
+		return documentXML, false
+	}
+	remapped := remapRoleAssignments(documentXML, assignments)
+	roleByIndex := make(map[int]string, len(remapped))
+	for _, a := range remapped {
+		if a.Index >= 0 && a.Role != "" {
+			roleByIndex[a.Index] = a.Role
+		}
+	}
+	seenPrevNonEmpty := false
+	prevHasSectPr := false
+	for i, loc := range locs {
+		elem := documentXML[loc[0]:loc[1]]
+		if !strings.HasPrefix(elem, "<w:p") {
+			if strings.HasPrefix(elem, "<w:tbl") {
+				seenPrevNonEmpty = true
+				prevHasSectPr = false
+			}
+			continue
+		}
+		txt := strings.Join(strings.Fields(paragraphPlainText(elem)), "")
+		isTOCTitle := roleByIndex[i] == "toc_title" || txt == "目录" || txt == "目次"
+		if isTOCTitle && (txt == "目录" || txt == "目次") {
+			if !seenPrevNonEmpty || prevHasSectPr ||
+				strings.Contains(elem, "<w:pageBreakBefore") ||
+				strings.Contains(elem, `<w:br w:type="page"`) {
+				return documentXML, false
+			}
+			patched, _ := applyLegacyParagraphSpec(elem, ooxmlpatch.ParagraphPropertiesSpec{PageBreakBefore: true})
+			if patched == elem {
+				return documentXML, false
+			}
+			return documentXML[:loc[0]] + patched + documentXML[loc[1]:], true
+		}
+		if strings.Contains(elem, "<w:sectPr") {
+			prevHasSectPr = true
+			if txt != "" {
+				seenPrevNonEmpty = true
+			}
+			continue
+		}
+		if txt != "" || strings.Contains(elem, "<w:drawing") || strings.Contains(elem, "<w:pict") {
+			seenPrevNonEmpty = true
+			prevHasSectPr = false
+		}
+	}
+	return documentXML, false
 }
 
 // ensureTerminalSectionAfterElements 检查最后一个 <w:sectPr> 之后是否仍有顶层内容元素。

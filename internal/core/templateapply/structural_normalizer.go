@@ -843,16 +843,46 @@ func buildFormattedKeywordsENParagraph(paraXML, plainText string) string {
 	return `<w:p>` + pPr + prefixRun + bodyRun + `</w:p>`
 }
 
+var (
+	mergeTableBottomBorderPattern = regexp.MustCompile(`<w:bottom\b[^>]*/>`)
+	mergeTableTopBorderPattern    = regexp.MustCompile(`<w:top\b[^>]*/>`)
+)
+
+func stripRowCellBottomBorders(rowXML string) string {
+	return tblCellPattern.ReplaceAllStringFunc(rowXML, func(cell string) string {
+		return tblCellBordersPattern.ReplaceAllStringFunc(cell, func(bdrs string) string {
+			return mergeTableBottomBorderPattern.ReplaceAllString(bdrs, "")
+		})
+	})
+}
+
+func stripRowCellTopBorders(rowXML string) string {
+	return tblCellPattern.ReplaceAllStringFunc(rowXML, func(cell string) string {
+		return tblCellBordersPattern.ReplaceAllStringFunc(cell, func(bdrs string) string {
+			return mergeTableTopBorderPattern.ReplaceAllString(bdrs, "")
+		})
+	})
+}
+
 func mergeMainAndContinuationTables(mainTbl, subTbl string) string {
 	subRows := tblRowPattern.FindAllString(subTbl, -1)
 	if len(subRows) <= 1 {
 		return mainTbl
 	}
-	closeIdx := strings.LastIndex(mainTbl, "</w:tbl>")
+	cleanedMain := mainTbl
+	if mainRowLocs := tblRowPattern.FindAllStringIndex(cleanedMain, -1); len(mainRowLocs) > 0 {
+		last := mainRowLocs[len(mainRowLocs)-1]
+		// 合并后原主表末行转为中间数据行，清除其原封底底边框，避免表内残留横线
+		cleanedMain = cleanedMain[:last[0]] + stripRowCellBottomBorders(cleanedMain[last[0]:last[1]]) + cleanedMain[last[1]:]
+	}
+	// 合并后原续表首个数据行紧接主表末行，清除其原表头下顶边框，避免表内残留横线
+	dataRows := append([]string(nil), subRows[1:]...)
+	dataRows[0] = stripRowCellTopBorders(dataRows[0])
+	closeIdx := strings.LastIndex(cleanedMain, "</w:tbl>")
 	if closeIdx < 0 {
 		return mainTbl
 	}
-	merged := mainTbl[:closeIdx] + strings.Join(subRows[1:], "") + mainTbl[closeIdx:]
+	merged := cleanedMain[:closeIdx] + strings.Join(dataRows, "") + cleanedMain[closeIdx:]
 	// 注入首行 tblHeader 与全行 cantSplit
 	rowIdx := 0
 	return tblRowPattern.ReplaceAllStringFunc(merged, func(r string) string {
@@ -1159,6 +1189,13 @@ func PolishInPlaceParagraphsPreservingCount(
 	return rewrites, nil
 }
 
+// PostValidationLayoutPolishReport 记录后置布局净化的实际改动与被合并续表授权删除的续表标题文本。
+type PostValidationLayoutPolishReport struct {
+	RemovedBlanks              int
+	MergedTables               int
+	RemovedContinuationHeaders []string
+}
+
 // PolishPostValidationLayoutInPlace 在内容与结构保全校验通过之后执行纯布局级清理（不改变文章语义）：
 // 1. 清除正文与前后置区内多余的连续野生空回车（保留携带分节符的 sectPr 到前续非空段，零空白页）；
 // 2. 合并手工拆分的“表X + 续表X”跨页表格并重刷三线表/表头重复/<w:cantSplit/>。
@@ -1167,31 +1204,43 @@ func PolishPostValidationLayoutInPlace(
 	path string,
 	profile *templateprofile.Profile,
 ) (removedBlanks int, mergedTables int, err error) {
+	rep, err := PolishPostValidationLayoutInPlaceWithReport(ctx, path, profile)
+	return rep.RemovedBlanks, rep.MergedTables, err
+}
+
+// PolishPostValidationLayoutInPlaceWithReport 执行后置布局净化并返回被合并续表删除的续表标题清单，
+// 供终态内容保全校验对授权删除的续表标题做 1:1 精确扣除。
+func PolishPostValidationLayoutInPlaceWithReport(
+	ctx context.Context,
+	path string,
+	profile *templateprofile.Profile,
+) (PostValidationLayoutPolishReport, error) {
+	var report PostValidationLayoutPolishReport
 	if err := ctx.Err(); err != nil {
-		return 0, 0, err
+		return report, err
 	}
 	skeleton, err := roleclassify.AnalyzeDocumentSkeleton(path, profile)
 	if err != nil {
-		return 0, 0, err
+		return report, err
 	}
 	pkg, err := ooxmlpkg.Open(path)
 	if err != nil {
-		return 0, 0, err
+		return report, err
 	}
 	docBytes, ok := pkg.Get(documentTarget)
 	if !ok {
-		return 0, 0, fmt.Errorf("missing %s", documentTarget)
+		return report, fmt.Errorf("missing %s", documentTarget)
 	}
 	docXML := string(docBytes)
 	spans, err := roleclassify.ExtractBodyChildSpans(docXML)
 	if err != nil {
-		return 0, 0, err
+		return report, err
 	}
 	bodyOpenIdx := strings.Index(docXML, "<w:body")
 	bodyOpenEnd := strings.Index(docXML[bodyOpenIdx:], ">")
 	bodyCloseIdx := strings.LastIndex(docXML, "</w:body>")
 	if bodyOpenIdx < 0 || bodyOpenEnd < 0 || bodyCloseIdx < 0 {
-		return 0, 0, nil
+		return report, nil
 	}
 	docPrefix := docXML[:bodyOpenIdx+bodyOpenEnd+1]
 	docSuffix := docXML[bodyCloseIdx:]
@@ -1206,14 +1255,20 @@ func PolishPostValidationLayoutInPlace(
 		}
 	}
 	if len(contentSpans) != len(skeleton.Nodes) {
-		return 0, 0, nil
+		return report, nil
 	}
 
 	contByMain := map[int]roleclassify.ContinuationTableGroup{}
 	contDrop := map[int]bool{}
+	var removedContHeaders []string
 	for _, grp := range skeleton.ContinuationTables {
 		if grp.ContinueTblIndex < len(contentSpans) && len(tblRowPattern.FindAllString(contentSpans[grp.ContinueTblIndex].RawXML, -1)) > 1 {
 			contByMain[grp.MainTableIndex] = grp
+			if grp.ContinueCapIndex >= 0 && grp.ContinueCapIndex < len(contentSpans) {
+				if capText := strings.TrimSpace(paragraphPlainText(contentSpans[grp.ContinueCapIndex].RawXML)); capText != "" {
+					removedContHeaders = append(removedContHeaders, capText)
+				}
+			}
 			contDrop[grp.ContinueCapIndex] = true
 			contDrop[grp.ContinueTblIndex] = true
 		}
@@ -1237,7 +1292,7 @@ func PolishPostValidationLayoutInPlace(
 			continue
 		}
 		if n.Role == "wild_blank" && !containsProtectedNonTextMarkup(raw) {
-			removedBlanks++
+			report.RemovedBlanks++
 			if sect := docSectPrPattern.FindString(raw); sect != "" {
 				attachedToPrev := false
 				if len(outElems) > 0 && strings.HasPrefix(outElems[len(outElems)-1], "<w:p") && !strings.Contains(outElems[len(outElems)-1], "<w:sectPr") {
@@ -1256,29 +1311,31 @@ func PolishPostValidationLayoutInPlace(
 		if grp, isMain := contByMain[i]; isMain {
 			merged := mergeMainAndContinuationTables(raw, contentSpans[grp.ContinueTblIndex].RawXML)
 			outElems = append(outElems, merged)
-			mergedTables++
+			report.MergedTables++
 			continue
 		}
 		outElems = append(outElems, raw)
 	}
-	if removedBlanks == 0 && mergedTables == 0 {
-		return 0, 0, nil
+	if report.RemovedBlanks == 0 && report.MergedTables == 0 {
+		return report, nil
 	}
 
 	rebuilt := docPrefix + strings.Join(outElems, "") + finalSectPr + docSuffix
 	if err := pkg.Set(documentTarget, []byte(rebuilt)); err != nil {
-		return 0, 0, err
+		return PostValidationLayoutPolishReport{}, err
 	}
 	if err := pkg.Write(path); err != nil {
-		return 0, 0, err
+		return PostValidationLayoutPolishReport{}, err
 	}
-	if mergedTables > 0 {
+	if report.MergedTables > 0 {
 		if _, tblErr := ApplyTableFormatting(ctx, path, profile); tblErr != nil {
-			return removedBlanks, mergedTables, tblErr
+			report.RemovedContinuationHeaders = removedContHeaders
+			return report, tblErr
 		}
 	}
 	_, _ = ooxmlpkg.RepairPropertyOrder(path)
-	return removedBlanks, mergedTables, nil
+	report.RemovedContinuationHeaders = removedContHeaders
+	return report, nil
 }
 
 func attachSectPrIntoParagraph(paraXML, sectPr string) string {
@@ -1306,6 +1363,11 @@ func containsProtectedNonTextMarkup(raw string) bool {
 		"<w:object",
 		"<w:bookmarkStart",
 		"<w:bookmarkEnd",
+		"<w:vertAlign",
+		"<w:footnoteReference",
+		"<w:endnoteReference",
+		"<w:commentReference",
+		"<w:hyperlink",
 	} {
 		if strings.Contains(raw, marker) {
 			return true

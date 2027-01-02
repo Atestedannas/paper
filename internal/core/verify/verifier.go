@@ -80,6 +80,7 @@ type Result struct {
 type Verifier struct {
 	templateProfile     *templateprofile.Profile
 	closure             *ClosureArtifacts
+	mutationLedger      *repaircontract.MutationLedger
 	renderOptions       *renderverify.Options
 	goldenPath          string
 	skipSchoolSpecific  bool
@@ -110,6 +111,15 @@ func NewVerifierWithTemplateProfileAndClosure(profile *templateprofile.Profile, 
 		},
 	}
 	return verifier
+}
+
+// WithMutationLedger 注入统一授权变更账本，使表格宽表降档字号等检查以账本凭证为唯一真理来源。
+func (v *Verifier) WithMutationLedger(ledger *repaircontract.MutationLedger) *Verifier {
+	if v == nil {
+		return nil
+	}
+	v.mutationLedger = ledger
+	return v
 }
 
 func (v *Verifier) WithRenderGate(options renderverify.Options, goldenPath string) *Verifier {
@@ -240,7 +250,11 @@ func (v *Verifier) Verify(ctx context.Context, docxPath string) (Result, error) 
 	addCaptionNumberingIssues(document, &result)
 	addSectionHeaderFooterIssues(document, &result, profile)
 	addPageNumberingIssues(pkg, document, &result)
-	addTableFormattingIssues(document, &result, profile)
+	var ledger *repaircontract.MutationLedger
+	if v != nil {
+		ledger = v.mutationLedger
+	}
+	addTableFormattingIssuesWithLedger(document, &result, profile, ledger)
 	addImageFormulaReferenceIssues(document, &result, profile)
 	addAcademicConsistencyWarnings(pkg, document, &result, profile)
 	addFieldUpdateIssues(pkg, &result)
@@ -675,15 +689,20 @@ func footerPageNumberCentered(footerXML string) bool {
 }
 
 func addTableFormattingIssues(document string, result *Result, profiles ...*templateprofile.Profile) {
-	if result == nil {
-		return
-	}
 	var profile *templateprofile.Profile
 	if len(profiles) > 0 {
 		profile = profiles[0]
 	}
+	addTableFormattingIssuesWithLedger(document, result, profile, nil)
+}
+
+func addTableFormattingIssuesWithLedger(document string, result *Result, profile *templateprofile.Profile, ledger *repaircontract.MutationLedger) {
+	if result == nil {
+		return
+	}
 	tableStyle := templateTableStyle(profile)
-	for _, table := range verifyTablePattern.FindAllString(document, -1) {
+	tableHeaderStyle := templateTableHeaderStyle(profile)
+	for tableIdx, table := range verifyTablePattern.FindAllString(document, -1) {
 		if isCoverLayoutTable(table) || isProtectedFormulaOrCodeBoxTable(table) {
 			continue
 		}
@@ -696,7 +715,11 @@ func addTableFormattingIssues(document string, result *Result, profiles ...*temp
 		if len(verifyTableRowPattern.FindAllStringIndex(table, 2)) > 1 && !tableHasRepeatingHeader(table) {
 			appendRepairableIssueOnce(result, "table_repeating_header_missing", "long tables should mark the first row as a repeating header row.", documentTarget)
 		}
-		if tableStyle != nil && !tableCellsFollowStyle(table, tableStyle) {
+		approvedHalfPt := ""
+		if ledger != nil {
+			approvedHalfPt, _ = ledger.ApprovedTableHalfPt(tableIdx)
+		}
+		if tableStyle != nil && !tableCellsFollowStyleWithApprovedFont(table, approvedHalfPt, tableStyle, tableHeaderStyle) {
 			appendRepairableIssueOnce(result, "table_cell_style_mismatch", "table cell text does not match the table style extracted from the template.", documentTarget)
 		}
 	}
@@ -710,6 +733,16 @@ func templateTableStyle(profile *templateprofile.Profile) *templateprofile.Style
 		if style, ok := profile.Styles[key]; ok {
 			return &style
 		}
+	}
+	return nil
+}
+
+func templateTableHeaderStyle(profile *templateprofile.Profile) *templateprofile.StyleRule {
+	if profile == nil {
+		return nil
+	}
+	if style, ok := profile.Styles["table_header"]; ok {
+		return &style
 	}
 	return nil
 }
@@ -822,11 +855,64 @@ func verifyIsUseCaseOrLongTextTable(rows []string) bool {
 	return false
 }
 
+func mergeTableHeaderStyleRule(base, header *templateprofile.StyleRule) *templateprofile.StyleRule {
+	if header == nil {
+		return base
+	}
+	merged := *base
+	if header.Alignment != "" {
+		merged.Alignment = header.Alignment
+	}
+	if header.Line != "" {
+		merged.Line = header.Line
+	}
+	if header.FontASCII != "" {
+		merged.FontASCII = header.FontASCII
+	}
+	if header.FontEastAsia != "" {
+		merged.FontEastAsia = header.FontEastAsia
+	}
+	if header.FontSizeHalfPt != "" {
+		merged.FontSizeHalfPt = header.FontSizeHalfPt
+	}
+	return &merged
+}
+
+func tableCellMatchesExpectedFontSize(cell, expected string, isWideTable bool, approvedHalfPt string) bool {
+	if strings.Contains(cell, `<w:sz w:val="`+expected+`"`) {
+		return true
+	}
+	if approvedHalfPt != "" && strings.Contains(cell, `<w:sz w:val="`+approvedHalfPt+`"`) {
+		return true
+	}
+	if !isWideTable {
+		return false
+	}
+	expVal, err := strconv.Atoi(strings.TrimSpace(expected))
+	if err != nil || expVal <= 18 {
+		return false
+	}
+	for _, clamped := range []int{21, 18} {
+		if clamped < expVal && strings.Contains(cell, `<w:sz w:val="`+strconv.Itoa(clamped)+`"`) {
+			return true
+		}
+	}
+	return false
+}
+
 func tableCellsFollowStyle(table string, styles ...*templateprofile.StyleRule) bool {
+	return tableCellsFollowStyleWithApprovedFont(table, "", styles...)
+}
+
+func tableCellsFollowStyleWithApprovedFont(table, approvedHalfPt string, styles ...*templateprofile.StyleRule) bool {
 	if len(styles) == 0 || styles[0] == nil {
 		return true
 	}
-	style := styles[0]
+	bodyStyle := styles[0]
+	var headerStyle *templateprofile.StyleRule
+	if len(styles) > 1 {
+		headerStyle = styles[1]
+	}
 	rows := verifyTableRowPattern.FindAllString(table, -1)
 	if len(rows) == 0 {
 		cells := verifyTableCellPattern.FindAllString(table, -1)
@@ -835,10 +921,19 @@ func tableCellsFollowStyle(table string, styles ...*templateprofile.StyleRule) b
 		}
 		rows = []string{table}
 	}
+	colCount := len(regexp.MustCompile(`<w:gridCol\b`).FindAllStringIndex(table, -1))
+	if colCount == 0 && len(rows) > 0 {
+		colCount = len(verifyTableCellPattern.FindAllStringIndex(rows[0], -1))
+	}
+	isWideTable := colCount >= 6
 	multiRow := len(rows) > 1
 	isUseCase := verifyIsUseCaseOrLongTextTable(rows)
 	for rowIdx, row := range rows {
 		isHeaderRow := rowIdx == 0 && multiRow
+		effectiveStyle := bodyStyle
+		if isHeaderRow && headerStyle != nil {
+			effectiveStyle = mergeTableHeaderStyleRule(bodyStyle, headerStyle)
+		}
 		for _, cell := range verifyTableCellPattern.FindAllString(row, -1) {
 			cellText := strings.TrimSpace(verifyXMLText(cell))
 			if cellText == "" {
@@ -848,27 +943,27 @@ func tableCellsFollowStyle(table string, styles ...*templateprofile.StyleRule) b
 			cellTextLen := len([]rune(cellText))
 			preserveLeftForProse := !isHeaderRow && (cellTextLen >= 36 || (isUseCase && (multiParaInCell || cellTextLen >= 16)))
 
-			if style.Alignment != "" {
-				if preserveLeftForProse && style.Alignment == "center" {
+			if effectiveStyle.Alignment != "" {
+				if preserveLeftForProse && effectiveStyle.Alignment == "center" {
 					if !strings.Contains(cell, `<w:jc w:val="left"`) && !strings.Contains(cell, `<w:jc w:val="center"`) {
 						return false
 					}
-				} else if !strings.Contains(cell, `<w:jc w:val="`+style.Alignment+`"`) {
+				} else if !strings.Contains(cell, `<w:jc w:val="`+effectiveStyle.Alignment+`"`) {
 					return false
 				}
 			}
-			if style.Line != "" && (!strings.Contains(cell, `<w:spacing`) || !strings.Contains(cell, `w:line="`+style.Line+`"`)) {
+			if effectiveStyle.Line != "" && (!strings.Contains(cell, `<w:spacing`) || !strings.Contains(cell, `w:line="`+effectiveStyle.Line+`"`)) {
 				return false
 			}
-			if style.FontASCII != "" && templateprofile.FontSlotApplies("FontASCII", cellText) &&
-				!strings.Contains(cell, `w:ascii="`+style.FontASCII+`"`) && !strings.Contains(cell, `w:hAnsi="`+style.FontASCII+`"`) {
+			if effectiveStyle.FontASCII != "" && templateprofile.FontSlotApplies("FontASCII", cellText) &&
+				!strings.Contains(cell, `w:ascii="`+effectiveStyle.FontASCII+`"`) && !strings.Contains(cell, `w:hAnsi="`+effectiveStyle.FontASCII+`"`) {
 				return false
 			}
-			if style.FontEastAsia != "" && templateprofile.FontSlotApplies("FontEastAsia", cellText) &&
-				!strings.Contains(cell, `w:eastAsia="`+style.FontEastAsia+`"`) {
+			if effectiveStyle.FontEastAsia != "" && templateprofile.FontSlotApplies("FontEastAsia", cellText) &&
+				!strings.Contains(cell, `w:eastAsia="`+effectiveStyle.FontEastAsia+`"`) {
 				return false
 			}
-			if style.FontSizeHalfPt != "" && !strings.Contains(cell, `<w:sz w:val="`+style.FontSizeHalfPt+`"`) {
+			if effectiveStyle.FontSizeHalfPt != "" && !tableCellMatchesExpectedFontSize(cell, effectiveStyle.FontSizeHalfPt, isWideTable, approvedHalfPt) {
 				return false
 			}
 		}

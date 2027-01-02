@@ -147,3 +147,57 @@ func TestDisambiguateCoverBannerParagraph(t *testing.T) {
 		t.Fatalf("must not rewrite long body sentence")
 	}
 }
+
+func TestNormalizeCoverInfoTableUnifiesMinorityBoldValues(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:tbl>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>学院</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>护理学院</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>专业</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>护理学</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>班级</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>2022级护理学5班</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>学号</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>20220152192</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>姓名</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>冉怡琴</w:t></w:r></w:p></w:tc></w:tr>` +
+		`</w:tbl></w:body></w:document>`
+	profile := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"cover_field": {FontEastAsia: "宋体", FontSizeHalfPt: "28", Alignment: "center"},
+		},
+	}
+	out, count := normalizeCoverInfoTableAndDateInXML(docXML, profile)
+	if count == 0 {
+		t.Fatalf("expected cover info table normalized")
+	}
+	if strings.Contains(out, `<w:b/>`) {
+		t.Fatalf("expected minority dirty bold on 班级/学号 cleared: %s", out)
+	}
+	if _, again := normalizeCoverInfoTableAndDateInXML(out, profile); again != 0 {
+		t.Fatalf("expected idempotent 0 changes on second pass, got %d", again)
+	}
+}
+
+func TestNormalizeCoverDatePreservesTemplateRightTwipsAndComplexSize(t *testing.T) {
+	docXML := `<w:document><w:body>` +
+		`<w:p><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>2026年 5 月</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>摘 要</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+	profile := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"cover_date": {
+				FontEastAsia:      "宋体",
+				FontSizeHalfPt:    "32",
+				ComplexSizeHalfPt: "24",
+				Alignment:         "center",
+				RightTwips:        "140",
+			},
+		},
+	}
+	out, count := normalizeCoverInfoTableAndDateInXML(docXML, profile)
+	if count == 0 {
+		t.Fatal("expected cover date normalized")
+	}
+	if !strings.Contains(out, `w:right="140"`) || strings.Contains(out, `w:rightChars=`) {
+		t.Fatalf("expected template w:right=140 preserved without w:rightChars override, got: %s", out)
+	}
+	if !strings.Contains(out, `<w:szCs w:val="24"/>`) || !strings.Contains(out, `<w:sz w:val="32"/>`) {
+		t.Fatalf("expected sz=32 and template szCs=24 preserved, got: %s", out)
+	}
+}

@@ -37,15 +37,15 @@ func DetectStudentFrontMatter(ctx context.Context, studentPath string, fallbackT
 
 	elements := body.Elements
 	out := &StudentFrontMatter{
-		DeclarationStart: -1,
+		DeclarationStart:   -1,
 		AbstractTitleIndex: -1,
-		AbstractCNStart:  -1,
-		KeywordsCNStart:  -1,
-		AbstractENStart:  -1,
-		KeywordsENStart:  -1,
-		TOCStart:         -1,
-		BodyStartIndex:   len(elements),
-		ExtractedFields:  map[string]string{},
+		AbstractCNStart:    -1,
+		KeywordsCNStart:    -1,
+		AbstractENStart:    -1,
+		KeywordsENStart:    -1,
+		TOCStart:           -1,
+		BodyStartIndex:     len(elements),
+		ExtractedFields:    map[string]string{},
 	}
 
 	declIdx, absCNIdx, kwCNIdx, absENIdx, kwENIdx, tocIdx, bodyStartIdx := locateStudentAnchors(elements)
@@ -107,19 +107,19 @@ func DetectStudentFrontMatter(ctx context.Context, studentPath string, fallbackT
 	if declIdx >= 0 && declIdx < out.BodyStartIndex {
 		out.HasDeclaration = true
 		out.DeclarationStart = declIdx
-		out.DeclarationEnd = minPositiveIdx(out.BodyStartIndex, absCNIdx, absENIdx, tocIdx)
+		out.DeclarationEnd = minIdxAfter(declIdx, out.BodyStartIndex, absCNIdx, absENIdx, tocIdx)
 	}
 
 	// 中文摘要、关键词区间与内容
 	if absCNIdx >= 0 && absCNIdx < out.BodyStartIndex {
 		out.AbstractCNStart = absCNIdx
-		absEnd := minPositiveIdx(out.BodyStartIndex, kwCNIdx, absENIdx, kwENIdx, tocIdx)
+		absEnd := minIdxAfter(absCNIdx, out.BodyStartIndex, kwCNIdx, absENIdx, kwENIdx, tocIdx)
 		out.AbstractCNEnd = absEnd
 		out.AbstractCNText = collectSectionParagraphTexts(elements[absCNIdx:absEnd], "中文摘要", "摘要")
 	}
 	if kwCNIdx >= 0 && kwCNIdx < out.BodyStartIndex {
 		out.KeywordsCNStart = kwCNIdx
-		kwEnd := minPositiveIdx(out.BodyStartIndex, absENIdx, kwENIdx, tocIdx)
+		kwEnd := minIdxAfter(kwCNIdx, out.BodyStartIndex, absENIdx, kwENIdx, tocIdx)
 		// 关键词最多独占 2 段（标题段 + 内容段）
 		if kwEnd > kwCNIdx+2 {
 			kwEnd = kwCNIdx + 2
@@ -131,13 +131,13 @@ func DetectStudentFrontMatter(ctx context.Context, studentPath string, fallbackT
 	// 英文摘要、关键词区间与内容
 	if absENIdx >= 0 && absENIdx < out.BodyStartIndex {
 		out.AbstractENStart = absENIdx
-		absEnd := minPositiveIdx(out.BodyStartIndex, kwENIdx, tocIdx)
+		absEnd := minIdxAfter(absENIdx, out.BodyStartIndex, kwENIdx, tocIdx)
 		out.AbstractENEnd = absEnd
 		out.AbstractENText = collectSectionParagraphTexts(elements[absENIdx:absEnd], "abstract")
 	}
 	if kwENIdx >= 0 && kwENIdx < out.BodyStartIndex {
 		out.KeywordsENStart = kwENIdx
-		kwEnd := minPositiveIdx(out.BodyStartIndex, tocIdx)
+		kwEnd := minIdxAfter(kwENIdx, out.BodyStartIndex, tocIdx)
 		if kwEnd > kwENIdx+2 {
 			kwEnd = kwENIdx + 2
 		}

@@ -107,7 +107,7 @@ func ExtractTemplateSkeleton(ctx context.Context, templatePath string, preferred
 
 	// 3. 声明页（若存在）
 	if declIdx >= 0 {
-		declEnd := minPositiveIdx(len(elements), absCNIdx, absENIdx, tocIdx, bodyStartIdx)
+		declEnd := minIdxAfter(declIdx, len(elements), absCNIdx, absENIdx, tocIdx, bodyStartIdx)
 		if declEnd > declIdx {
 			// 如果封面后有分页/分节符归属声明之前，注意不重复吞摘要页标题
 			if absCNIdx > declIdx {
@@ -152,7 +152,10 @@ func ExtractTemplateSkeleton(ctx context.Context, templatePath string, preferred
 	// 5. 目录标题与目录收录无编号标题规则提取
 	if tocIdx >= 0 {
 		skel.HasTOC = true
-		skel.TOCHeadingElement = stripInlineTemplateInstructions(elements[tocIdx])
+		tocHeading := stripInlineTemplateInstructions(elements[tocIdx])
+		tocHeading = bookmarkStartFullRegex.ReplaceAllString(tocHeading, "")
+		tocHeading = bookmarkEndFullRegex.ReplaceAllString(tocHeading, "")
+		skel.TOCHeadingElement = tocHeading
 		tocEnd := bodyStartIdx
 		if tocEnd < tocIdx+1 || tocEnd > len(elements) {
 			tocEnd = len(elements)
@@ -440,6 +443,8 @@ func extractCleanTitleStyle(paraXML string, stripUnderline bool) (pPr string, rP
 
 func extractSectionSkeleton(paraXML string, defaultPrefix string, matchLabels ...string) InlineSectionSkeleton {
 	cleaned := stripInlineTemplateInstructions(paraXML)
+	cleaned = bookmarkStartFullRegex.ReplaceAllString(cleaned, "")
+	cleaned = bookmarkEndFullRegex.ReplaceAllString(cleaned, "")
 	plain := trailingNoteRegex.ReplaceAllString(extractPlainText(cleaned), "")
 	plain = strings.TrimSpace(plain)
 
@@ -639,6 +644,20 @@ func minPositiveIdx(limit int, values ...int) int {
 		if v >= 0 && v < best {
 			best = v
 		}
+	}
+	return best
+}
+
+// minIdxAfter 返回严格大于 start 且小于 limit 的最小候选索引；无合适候选时返回 limit（且保证不小于 start）。
+func minIdxAfter(start, limit int, values ...int) int {
+	best := limit
+	for _, v := range values {
+		if v > start && v < best {
+			best = v
+		}
+	}
+	if best < start {
+		return start
 	}
 	return best
 }

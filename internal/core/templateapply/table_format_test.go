@@ -927,3 +927,246 @@ func TestBindCaptionAndFigureKeepLinesForSameParagraphObjectAndCaption(t *testin
 		t.Fatalf("expected idempotent 0 changes, got %d", again)
 	}
 }
+
+func TestApplyTableFormattingCleansDirtyColumnBoldAndLooseSpacingWithoutTableBodyRule(t *testing.T) {
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="both"/></w:pPr><w:r><w:t>名称</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="both"/></w:pPr><w:r><w:t>选项</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="both"/></w:pPr><w:r><w:t>频数</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="both"/></w:pPr><w:r><w:t>百分比</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="both"/></w:pPr><w:r><w:t>性别</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="both"/></w:pPr><w:r><w:t>男</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="both"/></w:pPr><w:r><w:t>88</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="both"/><w:rPr><w:b/></w:rPr></w:pPr><w:r><w:rPr><w:b/><w:bCs/></w:rPr><w:t>46.3</w:t></w:r></w:p></w:tc></w:tr>` +
+		`</w:tbl></w:body></w:document>`
+
+	got, _ := ApplyTableFormattingToDocumentXML(docXML, &templateprofile.Profile{})
+	if strings.Contains(got, `<w:b/>`) || strings.Contains(got, `<w:bCs/>`) {
+		t.Fatalf("expected minority dirty bold on 46.3 stripped: %s", got)
+	}
+	if strings.Contains(got, `w:line="360"`) {
+		t.Fatalf("expected loose 1.5x spacing compacted to single spacing: %s", got)
+	}
+	if strings.Contains(got, `w:jc w:val="both"`) {
+		t.Fatalf("expected short table cell both alignment normalized: %s", got)
+	}
+	if !strings.Contains(paragraphContaining(got, "46.3"), `<w:jc w:val="center"/>`) {
+		t.Errorf("expected numeric 46.3 centered: %s", paragraphContaining(got, "46.3"))
+	}
+}
+
+func TestApplyTableFormattingRebalancesWideGridSpanTableAndClampsFontSizeWithoutTableBody(t *testing.T) {
+	// 与 user.docx 表 4-1 同构：8 列、表头含 gridSpan=2、原总宽 10757、sz=24，在 A4 版心 8306 下无 table_body 规则
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>` +
+		`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:tbl><w:tblPr><w:tblW w:w="10757" w:type="dxa"/></w:tblPr>` +
+		`<w:tblGrid><w:gridCol w:w="1795"/><w:gridCol w:w="1398"/><w:gridCol w:w="847"/><w:gridCol w:w="1450"/><w:gridCol w:w="1450"/><w:gridCol w:w="1519"/><w:gridCol w:w="1231"/><w:gridCol w:w="1067"/></w:tblGrid>` +
+		`<w:tr>` +
+		`<w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>因素</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>n</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>认知差组(n=122)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>认知一般组(n=53)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>认知良好组(n=15)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>χ²/Z</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>P</w:t></w:r></w:p></w:tc>` +
+		`</w:tr>` +
+		`<w:tr>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>家庭月收入</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>&lt;3000元</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>73</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>57(46.72)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>21(39.62)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>10(66.67)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>86.137</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>&lt;0.001</w:t></w:r><w:r><w:rPr><w:sz w:val="16"/></w:rPr><w:t>*</w:t></w:r></w:p></w:tc>` +
+		`</w:tr>` +
+		`<w:tr>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>性别</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>男</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>121</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><m:oMath><m:r><m:t>α</m:t></m:r></m:oMath></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>32(60.38)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>5(33.33)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>3.461</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>0.177</w:t></w:r></w:p></w:tc>` +
+		`</w:tr>` +
+		`</w:tbl></w:body></w:document>`
+
+	prof := &templateprofile.Profile{
+		PageSetup: templateprofile.PageSetupRule{
+			PageWidthTwips:   "11906",
+			MarginLeftTwips:  "1800",
+			MarginRightTwips: "1800",
+		},
+	}
+	got, _ := ApplyTableFormattingToDocumentXML(docXML, prof)
+	cols := parseGridWidths(got)
+	if len(cols) != 8 {
+		t.Fatalf("expected 8 gridCols, got %v", cols)
+	}
+	total := 0
+	for _, w := range cols {
+		total += w
+	}
+	if total != 8306 {
+		t.Errorf("expected gridCol sum 8306, got %d (%v)", total, cols)
+	}
+	// 短数字列 n（col[2]）必须明显小于原 847（或 <= 650），为数据列留出空间
+	if cols[2] >= 750 {
+		t.Errorf("expected short numeric col[2] ('n') narrowed below 750, got %d (cols=%v)", cols[2], cols)
+	}
+	if !strings.Contains(got, `<w:start w:w="40" w:type="dxa"/>`) || !strings.Contains(got, `<w:end w:w="40" w:type="dxa"/>`) {
+		t.Errorf("expected compact wide-table horizontal margins 40, got %s", got)
+	}
+	if strings.Contains(got, `<w:sz w:val="24"/>`) {
+		t.Errorf("expected wide-table sz=24 clamped down to 18: %s", got)
+	}
+	if !strings.Contains(got, `<w:sz w:val="18"/>`) {
+		t.Errorf("expected wide-table sz=18 applied: %s", got)
+	}
+	if !strings.Contains(got, `<w:sz w:val="16"/>`) {
+		t.Errorf("expected smaller sz=16 preserved without upscaling: %s", got)
+	}
+	if !strings.Contains(got, `<m:oMath><m:r><m:t>α</m:t></m:r></m:oMath>`) {
+		t.Errorf("expected oMath untouched: %s", got)
+	}
+	for _, txt := range []string{"家庭月收入", "57(46.72)", "21(39.62)", "10(66.67)", "&lt;0.001", "32(60.38)"} {
+		if !strings.Contains(got, txt) {
+			t.Errorf("missing preserved text %q", txt)
+		}
+	}
+	got2, _ := ApplyTableFormattingToDocumentXML(got, prof)
+	if got2 != got {
+		t.Errorf("expected idempotent wide-table formatting")
+	}
+}
+
+func TestApplyTableFormattingPhysicsFormulaXJAUAndRegular4ColUnchanged(t *testing.T) {
+	// 1. XJAU 场景：hasCellStyle=true, sz=24，8 列宽表在版心 8958 下物理溢出 → 自动降档至 21，且各列满足不可拆最小宽
+	doc8 := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:tbl><w:tblPr><w:tblW w:w="10757" w:type="dxa"/></w:tblPr>` +
+		`<w:tblGrid><w:gridCol w:w="1795"/><w:gridCol w:w="1398"/><w:gridCol w:w="847"/><w:gridCol w:w="1450"/><w:gridCol w:w="1450"/><w:gridCol w:w="1519"/><w:gridCol w:w="1231"/><w:gridCol w:w="1067"/></w:tblGrid>` +
+		`<w:tr>` +
+		`<w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>因素</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>n</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>认知差组(n=122)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>认知一般组(n=53)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>认知良好组(n=15)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>χ²/Z</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>P</w:t></w:r></w:p></w:tc>` +
+		`</w:tr>` +
+		`<w:tr>` +
+		`<w:tc><w:p><w:r><w:t>特殊饮食习惯</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>&lt;3000元</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>127</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>57(46.72)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>21(39.62)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>15(100.00)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>11.133</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>&lt;0.001</w:t></w:r></w:p></w:tc>` +
+		`</w:tr>` +
+		`<w:tr>` +
+		`<w:tc><w:p><w:r><w:t>性别</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>男</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>109</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>65(53.28)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>32(60.38)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>5(33.33)</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>3.379</w:t></w:r></w:p></w:tc>` +
+		`<w:tc><w:p><w:r><w:t>0.185</w:t></w:r></w:p></w:tc>` +
+		`</w:tr>` +
+		`</w:tbl></w:body></w:document>`
+
+	profXJAU := &templateprofile.Profile{
+		PageSetup: templateprofile.PageSetupRule{
+			PageWidthTwips:   "11906",
+			MarginLeftTwips:  "1474",
+			MarginRightTwips: "1474",
+		},
+		Styles: map[string]templateprofile.StyleRule{
+			"table_body": {FontEastAsia: "宋体", FontASCII: "Times New Roman", FontSizeHalfPt: "24", Alignment: "center"},
+		},
+	}
+	gotXJAU, _ := ApplyTableFormattingToDocumentXML(doc8, profXJAU)
+	cols := parseGridWidths(gotXJAU)
+	if len(cols) != 8 {
+		t.Fatalf("expected 8 cols, got %v", cols)
+	}
+	sum := 0
+	for _, w := range cols {
+		sum += w
+	}
+	if sum != 8958 {
+		t.Errorf("expected sum=8958, got %d (%v)", sum, cols)
+	}
+	if cols[2] < 480 || cols[6] < 780 || cols[7] < 780 {
+		t.Errorf("expected atomic min widths honored for n/χ²Z/P cols, got %v", cols)
+	}
+	if strings.Contains(gotXJAU, `<w:sz w:val="24"/>`) {
+		t.Errorf("expected XJAU overflowing 8-col sz=24 clamped down: %s", gotXJAU[:600])
+	}
+	if !strings.Contains(gotXJAU, `<w:sz w:val="21"/>`) && !strings.Contains(gotXJAU, `<w:sz w:val="18"/>`) {
+		t.Errorf("expected XJAU wide table clamped to 21 or 18")
+	}
+	if again, _ := ApplyTableFormattingToDocumentXML(gotXJAU, profXJAU); again != gotXJAU {
+		t.Errorf("expected idempotent XJAU wide table formatting")
+	}
+
+	// 2. 常规 4 列表（hasCellStyle=true, sz=24）：物理上放得下，绝不降档
+	doc4 := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+		`<w:tbl><w:tblPr><w:tblW w:w="8958" w:type="dxa"/></w:tblPr>` +
+		`<w:tblGrid><w:gridCol w:w="2240"/><w:gridCol w:w="2240"/><w:gridCol w:w="2240"/><w:gridCol w:w="2238"/></w:tblGrid>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>名称</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>选项</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>频数</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>百分比</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:p><w:r><w:t>性别</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>男</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>88</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>46.3</w:t></w:r></w:p></w:tc></w:tr>` +
+		`</w:tbl></w:body></w:document>`
+	got4, _ := ApplyTableFormattingToDocumentXML(doc4, profXJAU)
+	if !strings.Contains(got4, `<w:sz w:val="24"/>`) {
+		t.Errorf("regular 4-col table must keep sz=24: %s", got4)
+	}
+}
+
+func TestMergeMainAndContinuationTablesStripsInnerBottomBorder(t *testing.T) {
+	mainTbl := `<w:tbl><w:tblPr/><w:tr><w:tc><w:tcPr><w:tcBorders><w:top w:val="single" w:sz="12"/><w:bottom w:val="single" w:sz="8"/></w:tcBorders></w:tcPr><w:p><w:r><w:t>名称</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:tcPr><w:tcBorders><w:bottom w:val="single" w:sz="12"/></w:tcBorders></w:tcPr><w:p><w:r><w:t>职业</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+	subTbl := `<w:tbl><w:tblPr/><w:tr><w:tc><w:p><w:r><w:t>名称</w:t></w:r></w:p></w:tc></w:tr>` +
+		`<w:tr><w:tc><w:tcPr><w:tcBorders><w:top w:val="single" w:sz="8"/><w:bottom w:val="single" w:sz="12"/></w:tcBorders></w:tcPr><w:p><w:r><w:t>体力劳动</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+	merged := mergeMainAndContinuationTables(mainTbl, subTbl)
+	rows := tblRowPattern.FindAllString(merged, -1)
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 merged rows, got %d", len(rows))
+	}
+	if !strings.Contains(rows[0], `<w:top`) {
+		t.Errorf("expected header row top border preserved: %s", rows[0])
+	}
+	if strings.Contains(rows[1], `<w:bottom`) {
+		t.Errorf("expected old main table bottom border stripped from now-interior row: %s", rows[1])
+	}
+	if strings.Contains(rows[2], `<w:top`) {
+		t.Errorf("expected continuation first data row top border stripped: %s", rows[2])
+	}
+	if !strings.Contains(rows[2], `<w:bottom`) {
+		t.Errorf("expected final row bottom border preserved: %s", rows[2])
+	}
+}
+
+func TestContainsProtectedNonTextMarkupProtectsVertAlignAndReferences(t *testing.T) {
+	protected := []string{
+		`<w:p><w:r><w:rPr><w:vertAlign w:val="subscript"/></w:rPr></w:r></w:p>`,
+		`<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>`,
+		`<w:p><w:r><w:endnoteReference w:id="2"/></w:r></w:p>`,
+		`<w:p><w:r><w:commentReference w:id="3"/></w:r></w:p>`,
+		`<w:p><w:hyperlink r:id="rId1"/></w:p>`,
+	}
+	for _, raw := range protected {
+		if !containsProtectedNonTextMarkup(raw) {
+			t.Errorf("expected protected markup detected: %s", raw)
+		}
+	}
+	if containsProtectedNonTextMarkup(`<w:p><w:pPr/><w:r><w:t> </w:t></w:r></w:p>`) {
+		t.Error("plain blank paragraph should not be treated as protected markup")
+	}
+}

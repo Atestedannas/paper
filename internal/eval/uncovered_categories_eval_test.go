@@ -79,7 +79,7 @@ func TestUncoveredFourCategoriesAccuracy(t *testing.T) {
 			`<w:p w14:paraId="A002"><w:r><w:t>本文研究了自动化排版系统。</w:t></w:r></w:p>` +
 			`<w:p w14:paraId="T001"><w:r><w:t>目录</w:t></w:r></w:p>` +
 			`<w:p w14:paraId="T002"><w:r><w:t>1 绪论……1</w:t></w:r></w:p>` +
-			`<w:p w14:paraId="H001"><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
+			`<w:p w14:paraId="H001"><w:pPr><w:pStyle w:val="CustomChap"/></w:pPr><w:r><w:t>1 绪论</w:t></w:r></w:p>` +
 			`<w:p w14:paraId="B001"><w:r><w:t>正文第一段。</w:t></w:r></w:p>` +
 			`<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1000" w:right="1000" w:bottom="1000" w:left="1000"/></w:sectPr>`
 		styles := `<w:style w:type="paragraph" w:styleId="CustomChap"><w:name w:val="SchoolChapter"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>`

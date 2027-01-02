@@ -727,3 +727,45 @@ func TestValidateRoleFormatPlanExemptsFigureKeepNextCarrierBodyFromSampledKeepNe
 		t.Errorf("expected ordinary body P:B4 to still report keepNext violation, got %+v", issues)
 	}
 }
+
+func TestShouldDefaultHeadingKeepNextAppliesWithoutRuleAndOverridesSampledFalse(t *testing.T) {
+	assigns := []roleclassify.Assignment{
+		{NodeID: "P:R1", Index: 0, Role: "references_title", Text: "参考文献", Trusted: true},
+		{NodeID: "P:R2", Index: 1, Role: "references", Text: "[1] 示例文献", Trusted: true},
+		{NodeID: "P:A1", Index: 2, Role: "acknowledgements_title", Text: "致谢", Trusted: true},
+		{NodeID: "P:A2", Index: 3, Role: "acknowledgements", Text: "感谢导师。", Trusted: true},
+	}
+	prof := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"acknowledgements_title": {
+				FontEastAsia: "黑体", FontSizeHalfPt: "32", Alignment: "center",
+				KeepNext: false, KeepNextSet: true,
+				PropertyEvidence: map[string]templateprofile.PropertyEvidence{
+					"KeepNext": {Value: "false", State: "resolved", Source: "exemplar_majority:1/1"},
+				},
+			},
+		},
+	}
+	refItem := FormatPlanItem{NodeID: "P:R1", Role: "references_title", Trusted: true, Apply: false}
+	if shouldDefaultHeadingKeepNext(prof, assigns, 0, refItem) {
+		t.Errorf("expected role plan keepNext to preserve item.Apply=false boundary (backmatter keepNext handled in layout binding)")
+	}
+	ackItem := FormatPlanItem{NodeID: "P:A1", Role: "acknowledgements_title", RuleKey: "acknowledgements_title", Trusted: true, Apply: true}
+	if !shouldDefaultHeadingKeepNext(prof, assigns, 2, ackItem) {
+		t.Errorf("expected acknowledgements_title to enforce keepNext when KeepNext=false is only non-authoritative sample")
+	}
+	// 当模板存在显式权威条款要求 KeepNext=false 时，必须尊重模板
+	profAuth := &templateprofile.Profile{
+		Styles: map[string]templateprofile.StyleRule{
+			"acknowledgements_title": {
+				KeepNext: false, KeepNextSet: true,
+				PropertyEvidence: map[string]templateprofile.PropertyEvidence{
+					"KeepNext": {Value: "false", State: "resolved", Source: "explicit_requirement:致谢标题可独立成页"},
+				},
+			},
+		},
+	}
+	if shouldDefaultHeadingKeepNext(profAuth, assigns, 2, ackItem) {
+		t.Errorf("expected authoritative explicit KeepNext=false to be respected")
+	}
+}

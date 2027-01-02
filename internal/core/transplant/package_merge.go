@@ -39,6 +39,8 @@ var (
 	mergeRIDAttrPattern        = regexp.MustCompile(`\b(r:(?:id|embed|link))="(rId\d+)"`)
 	mergeBookmarkStartPattern  = regexp.MustCompile(`<w:bookmarkStart\b([^>]*)/>`)
 	mergeBookmarkEndPattern    = regexp.MustCompile(`<w:bookmarkEnd\b([^>]*)/>`)
+	mergeBookmarkStartFullPat  = regexp.MustCompile(`<w:bookmarkStart\b([^>]*)/>|<w:bookmarkStart\b([^>]*)></w:bookmarkStart>`)
+	mergeBookmarkEndFullPat    = regexp.MustCompile(`<w:bookmarkEnd\b([^>]*)/>|<w:bookmarkEnd\b([^>]*)></w:bookmarkEnd>`)
 	mergeAttrWIDPattern        = regexp.MustCompile(`\bw:id="(-?\d+)"`)
 	mergeFootnoteRefPattern    = regexp.MustCompile(`<w:footnoteReference\b([^>]*)/>`)
 	mergeEndnoteRefPattern     = regexp.MustCompile(`<w:endnoteReference\b([^>]*)/>`)
@@ -119,7 +121,8 @@ func MergeSourcePackageResources(srcPkg, dstPkg *ooxmlpkg.DocxPackage, xmlBlocks
 		}
 	}
 
-	// 4. 重映射书签 ID 防止与模板已有书签冲突
+	// 4. 先剥离跨切片截断的不成对孤立书签，再重映射成对书签 ID 防止与目标包已有书签冲突
+	out = stripUnpairedBookmarksInBlocks(out)
 	bookmarkMap := allocateBookmarkIDMap(dstPkg, out)
 	if len(bookmarkMap) > 0 {
 		for i, blk := range out {
@@ -161,7 +164,8 @@ func MergeFrontMatterPackageResources(srcPkg, dstPkg *ooxmlpkg.DocxPackage, xmlB
 		}
 	}
 
-	// 2. 重映射书签 ID 防止与目标包已有书签冲突
+	// 2. 先剥离跨切片截断的不成对孤立书签，再重映射成对书签 ID 防止与目标包已有书签冲突
+	out = stripUnpairedBookmarksInBlocks(out)
 	bookmarkMap := allocateBookmarkIDMap(dstPkg, out)
 	if len(bookmarkMap) > 0 {
 		for i, blk := range out {
@@ -487,6 +491,59 @@ func mergeNumberingDefinitions(srcPkg, dstPkg *ooxmlpkg.DocxPackage, xmlBlocks [
 	}
 	ensurePartRegisteredInDoc(dstPkg, numberingPart, numberingRelType, numberingContentType)
 	return numMap, nil
+}
+
+func stripUnpairedBookmarksInBlocks(blocks []string) []string {
+	if len(blocks) == 0 {
+		return blocks
+	}
+	startCount := map[string]int{}
+	endCount := map[string]int{}
+	extractID := func(sub []string) string {
+		attrs := ""
+		if len(sub) > 1 && sub[1] != "" {
+			attrs = sub[1]
+		} else if len(sub) > 2 {
+			attrs = sub[2]
+		}
+		if m := mergeAttrWIDPattern.FindStringSubmatch(attrs); len(m) == 2 {
+			return m[1]
+		}
+		return ""
+	}
+	for _, blk := range blocks {
+		for _, m := range mergeBookmarkStartFullPat.FindAllStringSubmatch(blk, -1) {
+			if id := extractID(m); id != "" {
+				startCount[id]++
+			}
+		}
+		for _, m := range mergeBookmarkEndFullPat.FindAllStringSubmatch(blk, -1) {
+			if id := extractID(m); id != "" {
+				endCount[id]++
+			}
+		}
+	}
+	out := make([]string, len(blocks))
+	for i, blk := range blocks {
+		next := mergeBookmarkStartFullPat.ReplaceAllStringFunc(blk, func(tag string) string {
+			m := mergeBookmarkStartFullPat.FindStringSubmatch(tag)
+			id := extractID(m)
+			if id == "" || startCount[id] != 1 || endCount[id] != 1 {
+				return ""
+			}
+			return tag
+		})
+		next = mergeBookmarkEndFullPat.ReplaceAllStringFunc(next, func(tag string) string {
+			m := mergeBookmarkEndFullPat.FindStringSubmatch(tag)
+			id := extractID(m)
+			if id == "" || startCount[id] != 1 || endCount[id] != 1 {
+				return ""
+			}
+			return tag
+		})
+		out[i] = next
+	}
+	return out
 }
 
 func allocateBookmarkIDMap(dstPkg *ooxmlpkg.DocxPackage, xmlBlocks []string) map[string]string {

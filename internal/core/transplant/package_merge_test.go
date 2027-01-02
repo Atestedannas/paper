@@ -21,9 +21,9 @@ func TestMergeSourcePackageResourcesLossless(t *testing.T) {
 			`<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.edu/paper" TargetMode="External"/>` +
 			`</Relationships>`,
 		"word/media/image1.png": "STUDENT_PNG_BYTES",
-		"word/footnotes.xml": `<?xml version="1.0" encoding="UTF-8"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:type="separator" w:id="-1"/><w:footnote w:type="continuationSeparator" w:id="0"/><w:footnote w:id="1"><w:p><w:r><w:t>学生脚注内容</w:t></w:r></w:p></w:footnote></w:footnotes>`,
-		"word/numbering.xml": `<?xml version="1.0" encoding="UTF-8"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="3"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum><w:num w:numId="5"><w:abstractNumId w:val="3"/></w:num></w:numbering>`,
-		"word/document.xml":  `<w:document><w:body><w:p/></w:body></w:document>`,
+		"word/footnotes.xml":    `<?xml version="1.0" encoding="UTF-8"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:type="separator" w:id="-1"/><w:footnote w:type="continuationSeparator" w:id="0"/><w:footnote w:id="1"><w:p><w:r><w:t>学生脚注内容</w:t></w:r></w:p></w:footnote></w:footnotes>`,
+		"word/numbering.xml":    `<?xml version="1.0" encoding="UTF-8"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="3"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum><w:num w:numId="5"><w:abstractNumId w:val="3"/></w:num></w:numbering>`,
+		"word/document.xml":     `<w:document><w:body><w:p/></w:body></w:document>`,
 	})
 
 	// 模板包：已有同名不同内容图片(media/image1.png)、已有 rId1、已有脚注(id=1)、已有书签(id=0)、已有 numId=1
@@ -93,5 +93,44 @@ func TestMergeSourcePackageResourcesLossless(t *testing.T) {
 	relsBytes, _ := dstPkg.Get("word/_rels/document.xml.rels")
 	if !strings.Contains(string(relsBytes), "https://example.edu/paper") || !strings.Contains(string(relsBytes), "image1_src_") {
 		t.Errorf("document.xml.rels missing merged media/hyperlink: %s", string(relsBytes))
+	}
+}
+
+func TestMergeFrontMatterStripsUnpairedBookmarksAndRemapsPaired(t *testing.T) {
+	srcPath := filepath.Join(t.TempDir(), "src.docx")
+	dstPath := filepath.Join(t.TempDir(), "dst.docx")
+	writeTestDocx(t, srcPath, map[string]string{
+		"[Content_Types].xml":          `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>`,
+		"_rels/.rels":                  `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`,
+		"word/_rels/document.xml.rels": `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`,
+		"word/document.xml":            `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:sectPr/></w:body></w:document>`,
+	})
+	writeTestDocx(t, dstPath, map[string]string{
+		"[Content_Types].xml":          `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>`,
+		"_rels/.rels":                  `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`,
+		"word/_rels/document.xml.rels": `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`,
+		"word/document.xml":            `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:bookmarkStart w:id="5" w:name="stu_bm"/><w:r><w:t>S</w:t></w:r><w:bookmarkEnd w:id="5"/></w:p><w:sectPr/></w:body></w:document>`,
+	})
+	srcPkg, err := ooxmlpkg.Open(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstPkg, err := ooxmlpkg.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := []string{
+		`<w:p><w:bookmarkStart w:id="1" w:name="_OrphanStart"/><w:bookmarkStart w:id="2" w:name="_Paired"/><w:r><w:t>A</w:t></w:r><w:bookmarkEnd w:id="2"/><w:bookmarkEnd w:id="9"/></w:p>`,
+	}
+	merged, err := MergeFrontMatterPackageResources(srcPkg, dstPkg, blocks)
+	if err != nil {
+		t.Fatalf("MergeFrontMatterPackageResources() error = %v", err)
+	}
+	got := strings.Join(merged, "")
+	if strings.Contains(got, "_OrphanStart") || strings.Contains(got, `w:id="9"`) {
+		t.Fatalf("expected unpaired bookmarks stripped, got %s", got)
+	}
+	if !strings.Contains(got, `<w:bookmarkStart w:id="6" w:name="_Paired"/>`) || !strings.Contains(got, `<w:bookmarkEnd w:id="6"/>`) {
+		t.Fatalf("expected paired bookmark remapped to id=6, got %s", got)
 	}
 }

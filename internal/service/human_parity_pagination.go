@@ -35,7 +35,10 @@ def lo_name(name):
     return name.replace("_", "5F")
 
 def source_bookmarks(data):
-    names = []
+    valid_map = {}
+    malformed_names = set()
+    non_ascii_names = set()
+    seen_names = Counter()
     with zipfile.ZipFile(io.BytesIO(data)) as pkg:
         for part in pkg.infolist():
             if not part.filename.startswith("word/") or not part.filename.endswith(".xml"):
@@ -48,10 +51,23 @@ def source_bookmarks(data):
             ids = Counter(node.get(W + "id") for node in starts)
             for node in starts:
                 name, mid = node.get(W + "name"), node.get(W + "id")
-                if not name or mid is None or ids[mid] != 1 or ends[mid] != 1:
-                    raise ValueError("malformed_source_bookmark")
-                names.append(name)
-    return dict(zip(names, [lo_name(n) for n in names]))
+                if not name:
+                    continue
+                seen_names[name] += 1
+                if mid is None or ids[mid] != 1 or ends[mid] != 1:
+                    malformed_names.add(name)
+                    continue
+                if not ASCII_BOOKMARK.fullmatch(name):
+                    non_ascii_names.add(name)
+                    continue
+                valid_map[name] = lo_name(name)
+    for name, count in seen_names.items():
+        if count > 1:
+            malformed_names.add(name)
+            valid_map.pop(name, None)
+    for bad in malformed_names:
+        valid_map.pop(bad, None)
+    return valid_map, malformed_names, non_ascii_names
 
 def extract_footer_label(page):
     h = page.rect.height
@@ -118,7 +134,7 @@ evidence = {
     "page_count": 0,
     "observations": [],
 }
-bookmarks = source_bookmarks(source)
+bookmarks, malformed_bookmarks, non_ascii_bookmarks = source_bookmarks(source)
 doc = fitz.open(stream=rendered, filetype="pdf")
 try:
     producer = str((doc.metadata or {}).get("producer", ""))
@@ -131,7 +147,12 @@ try:
     unverified = []
     for row in targets:
         try:
-            name = bookmarks.get(row["anchor"])
+            anchor = row["anchor"]
+            if anchor in malformed_bookmarks:
+                raise ValueError("malformed_source_bookmark")
+            if anchor in non_ascii_bookmarks:
+                raise ValueError("unsupported_source_bookmark_characters")
+            name = bookmarks.get(anchor)
             if name is None or name not in dests:
                 raise ValueError("exact_named_bookmark_destination_missing")
             physical = int(dests[name]["page"]) + 1

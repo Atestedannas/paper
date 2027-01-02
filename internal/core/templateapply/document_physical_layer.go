@@ -80,6 +80,10 @@ func NormalizeDocumentPhysicalLayer(
 		}
 		var affectedTOCStyles []string
 		var affectedTOCTabPos map[string]int
+		if normTabs, tc := collapseDuplicateTabsInNativeTOCParagraphs(updated); tc > 0 {
+			updated = normTabs
+			changes += tc
+		}
 		if normTOC, c, tocStyles, tocTabPos := applyLongTOCRightReserveIndentWithStyles(updated, profile); c > 0 {
 			updated = normTOC
 			affectedTOCStyles = tocStyles
@@ -96,6 +100,17 @@ func NormalizeDocumentPhysicalLayer(
 			if stylesBytes, hasStyles := pkg.Get("word/styles.xml"); hasStyles {
 				stylesXML := string(stylesBytes)
 				if nextStyles, sc := syncLongTOCRightReserveToStylesXML(stylesXML, affectedTOCStyles, longTOCRightReserveTwips, defaultTOCRightTabTwips(profile), affectedTOCTabPos); sc > 0 && nextStyles != stylesXML {
+					if err := pkg.Set("word/styles.xml", []byte(nextStyles)); err != nil {
+						return 0, err
+					}
+					changes += sc
+				}
+			}
+		}
+		if strings.Contains(currentDocXML, "PAGEREF") || strings.Contains(currentDocXML, "TOC ") {
+			if stylesBytes, hasStyles := pkg.Get("word/styles.xml"); hasStyles {
+				stylesXML := string(stylesBytes)
+				if nextStyles, sc := syncTemplateTOCStylesToStylesXML(stylesXML, profile); sc > 0 && nextStyles != stylesXML {
 					if err := pkg.Set("word/styles.xml", []byte(nextStyles)); err != nil {
 						return 0, err
 					}
@@ -133,12 +148,16 @@ func NormalizeDocumentPhysicalLayer(
 		}
 	}
 
-	// 清洗其余全部 word/*.xml 部件（comments/header/footer/footnotes 等）中的 WPS 复合分号字体名
+	// 仅清洗可渲染且允许修改的部件（header/footer/footnotes）中的 WPS 复合分号字体名；
+	// 显式跳过 word/comments*.xml、word/endnotes.xml 等受保护部件，避免触发 repaircontract 关系 SHA256 漂移。
 	for _, name := range pkg.Names() {
 		if name == documentTarget || name == "word/styles.xml" {
 			continue
 		}
-		if !strings.HasPrefix(name, "word/") || !strings.HasSuffix(name, ".xml") {
+		isMutableRenderedPart := (strings.HasPrefix(name, "word/header") ||
+			strings.HasPrefix(name, "word/footer") ||
+			name == "word/footnotes.xml") && strings.HasSuffix(name, ".xml")
+		if !isMutableRenderedPart {
 			continue
 		}
 		partBytes, ok := pkg.Get(name)
@@ -281,15 +300,62 @@ func setOrInsertXMLAttr(tag, attrName, newVal string) string {
 }
 
 var (
-	physTOCRightTabPattern   = regexp.MustCompile(`<w:tab\b[^>]*\bw:val="right"[^>]*>`)
-	physTOCTabPosAttrPattern = regexp.MustCompile(`\bw:pos="(\d+)"`)
-	physTOCIndTagPattern     = regexp.MustCompile(`<w:ind\b[^>]*/>`)
-	physTOCSzTagPattern      = regexp.MustCompile(`<w:sz\b[^>]*\bw:val="(\d+)"[^>]*/>`)
-	physTOCTrailingNumRe     = regexp.MustCompile(`\s*[IVXLC\d]+$`)
-	physTOCBookmarkStartRe   = regexp.MustCompile(`<w:bookmarkStart\b[^>]*\bw:name="([^"]+)"`)
-	physTOCPagerefAnchorRe   = regexp.MustCompile(`PAGEREF\s+([^\s\\<]+)`)
-	physTOCHyperlinkAttrRe   = regexp.MustCompile(`<w:hyperlink\b[^>]*\bw:anchor="([^"]+)"`)
+	physTOCRightTabPattern       = regexp.MustCompile(`<w:tab\b[^>]*\bw:val="right"[^>]*>`)
+	physTOCTabPosAttrPattern     = regexp.MustCompile(`\bw:pos="(\d+)"`)
+	physTOCLeftTabNoLeaderPat    = regexp.MustCompile(`<w:tab\b[^>]*\bw:val="left"[^>]*/>`)
+	physTOCTabsBlockPattern      = regexp.MustCompile(`(?s)<w:tabs\b[^>]*>.*?</w:tabs>`)
+	physTOCPureTabRunPattern     = regexp.MustCompile(`(?s)(<w:r(?:\s[^>]*)?>(?:<w:rPr\b[^>]*>.*?</w:rPr>)?<w:tab/></w:r>)`)
+	physTOCStyleItalicTagPattern = regexp.MustCompile(`<w:i(?:Cs)?(?:\s+w:val="(?:1|true)")?\s*/>`)
+	physTOCIndTagPattern         = regexp.MustCompile(`<w:ind\b[^>]*/>`)
+	physTOCSzTagPattern          = regexp.MustCompile(`<w:sz\b[^>]*\bw:val="(\d+)"[^>]*/>`)
+	physTOCTrailingNumRe         = regexp.MustCompile(`\s*[IVXLC\d]+$`)
+	physTOCBookmarkStartRe       = regexp.MustCompile(`<w:bookmarkStart\b[^>]*\bw:name="([^"]+)"`)
+	physTOCPagerefAnchorRe       = regexp.MustCompile(`PAGEREF\s+([^\s\\<]+)`)
+	physTOCHyperlinkAttrRe       = regexp.MustCompile(`<w:hyperlink\b[^>]*\bw:anchor="([^"]+)"`)
 )
+
+// collapseDuplicateTabsInNativeTOCParagraphs 将原生 TOC 段落（含 PAGEREF）中紧邻的连续纯 <w:tab/> run 折叠为单个，
+// 防止标题与引导点之间出现多余空白段（如英文目录 Abstract + 双 Tab），绝不修改任何 <w:t> 文字。
+func collapseDuplicateTabsInNativeTOCParagraphs(documentXML string) (string, int) {
+	if strings.TrimSpace(documentXML) == "" || !strings.Contains(documentXML, "PAGEREF") || !strings.Contains(documentXML, "<w:tab/>") {
+		return documentXML, 0
+	}
+	changes := 0
+	updated := tblParagraphPattern.ReplaceAllStringFunc(documentXML, func(pXML string) string {
+		if !strings.Contains(pXML, "PAGEREF") || !strings.Contains(pXML, "<w:tab/>") {
+			return pXML
+		}
+		cur := pXML
+		for {
+			locs := physTOCPureTabRunPattern.FindAllStringIndex(cur, -1)
+			merged := false
+			var b strings.Builder
+			cursor := 0
+			for i := 0; i < len(locs); i++ {
+				if i+1 < len(locs) && locs[i][1] == locs[i+1][0] {
+					b.WriteString(cur[cursor:locs[i][1]])
+					// 跳过紧邻的重复纯 tab run
+					cursor = locs[i+1][1]
+					changes++
+					merged = true
+					for i+2 < len(locs) && locs[i+1][1] == locs[i+2][0] {
+						i++
+						cursor = locs[i+1][1]
+						changes++
+					}
+					i++
+				}
+			}
+			if !merged {
+				break
+			}
+			b.WriteString(cur[cursor:])
+			cur = b.String()
+		}
+		return cur
+	})
+	return updated, changes
+}
 
 const longTOCRightReserveTwips = 900
 
@@ -548,6 +614,229 @@ func syncLongTOCRightReserveToStylesXML(stylesXML string, styleIDs []string, res
 		}
 		changes++
 		return block[:insertAt] + newPPr + block[insertAt:]
+	})
+	return updated, changes
+}
+
+// syncTemplateTOCStylesToStylesXML 治理 word/styles.xml 中的 TOC1..TOC3 段落样式定义：
+// 1. 若 <w:tabs> 同时存在 right dot 制表位与无 leader 的 left 制表位，移除多余前置 left 制表位（避免短标题如“参考文献”丢点线）；
+// 2. 若缺失 right dot 制表位，按版心宽补齐（绝不覆盖已有正值 w:right 留白）；
+// 3. 若对应模板层级未要求斜体，清理样式 <w:rPr> 中的脏 <w:i/>/<w:iCs/>；
+// 4. 若模板提取出正值层级左缩进（w:left/w:leftChars），同步写入样式以抵抗 LibreOffice 刷新域重置。
+func syncTemplateTOCStylesToStylesXML(stylesXML string, profile *templateprofile.Profile) (string, int) {
+	if strings.TrimSpace(stylesXML) == "" || profile == nil {
+		return stylesXML, 0
+	}
+	resolveLevelIndent := func(keys ...string) (leftTwips, leftChars string) {
+		for _, k := range keys {
+			rule, ok := profile.Styles[k]
+			if !ok {
+				continue
+			}
+			lt := strings.TrimSpace(rule.LeftTwips)
+			lc := strings.TrimSpace(rule.LeftChars)
+			if v, err := strconv.Atoi(lt); err == nil && v > 0 {
+				leftTwips = lt
+			}
+			if v, err := strconv.Atoi(lc); err == nil && v > 0 {
+				leftChars = lc
+			}
+			if leftTwips != "" || leftChars != "" {
+				return leftTwips, leftChars
+			}
+		}
+		return "", ""
+	}
+	levelKeys := map[int][]string{
+		1: {"toc_1", "toc_entry", "toc_entry_1"},
+		2: {"toc_2", "toc_entry_2"},
+		3: {"toc_3", "toc_entry_3"},
+	}
+	levelWantsItalic := func(level int) bool {
+		for _, k := range levelKeys[level] {
+			if rule, ok := profile.Styles[k]; ok && rule.Italic {
+				return true
+			}
+		}
+		return false
+	}
+	levelIndents := map[int][2]string{}
+	if lt, lc := resolveLevelIndent("toc_1", "toc_entry_1"); lt != "" || lc != "" {
+		levelIndents[1] = [2]string{lt, lc}
+	}
+	if lt, lc := resolveLevelIndent("toc_2", "toc_entry_2"); lt != "" || lc != "" {
+		levelIndents[2] = [2]string{lt, lc}
+	}
+	if lt, lc := resolveLevelIndent("toc_3", "toc_entry_3"); lt != "" || lc != "" {
+		levelIndents[3] = [2]string{lt, lc}
+	}
+	defaultRightTabPos := defaultTOCRightTabTwips(profile)
+	if defaultRightTabPos <= 0 {
+		defaultRightTabPos = 8296
+	}
+	changes := 0
+	updated := styleDefBlockPat.ReplaceAllStringFunc(stylesXML, func(block string) string {
+		openEnd := strings.Index(block, ">")
+		if openEnd < 0 {
+			return block
+		}
+		attrs := block[:openEnd]
+		if !strings.Contains(attrs, `w:type="paragraph"`) {
+			return block
+		}
+		styleID := ""
+		if m := styleDefIDAttrPat.FindStringSubmatch(attrs); len(m) == 2 {
+			styleID = strings.TrimSpace(m[1])
+		}
+		styleName := ""
+		if m := styleDefNameValPat.FindStringSubmatch(block); len(m) == 2 {
+			styleName = strings.TrimSpace(m[1])
+		}
+		level := 0
+		switch strings.ToLower(styleName) {
+		case "toc 1", "toc1":
+			level = 1
+		case "toc 2", "toc2":
+			level = 2
+		case "toc 3", "toc3":
+			level = 3
+		default:
+			switch strings.ToUpper(styleID) {
+			case "TOC1":
+				level = 1
+			case "TOC2":
+				level = 2
+			case "TOC3":
+				level = 3
+			}
+		}
+		if level == 0 {
+			return block
+		}
+		nextBlock := block
+		// A. 清除 TOC1..TOC3 脏斜体（仅当对应模板规则未要求斜体时）
+		if !levelWantsItalic(level) {
+			if rPrLoc := dirtyRPrBlockPattern.FindStringIndex(nextBlock); rPrLoc != nil {
+				// 确保命中样式自身的 <w:rPr>，而非 pPr 内的 <w:rPr>
+				pPrLoc := paragraphPropertiesPattern.FindStringIndex(nextBlock)
+				searchFrom := 0
+				if pPrLoc != nil {
+					searchFrom = pPrLoc[1]
+				}
+				if relLoc := dirtyRPrBlockPattern.FindStringIndex(nextBlock[searchFrom:]); relLoc != nil {
+					absStart := searchFrom + relLoc[0]
+					absEnd := searchFrom + relLoc[1]
+					oldRPr := nextBlock[absStart:absEnd]
+					newRPr := physTOCStyleItalicTagPattern.ReplaceAllString(oldRPr, "")
+					if newRPr != oldRPr {
+						nextBlock = nextBlock[:absStart] + newRPr + nextBlock[absEnd:]
+					}
+				}
+			}
+		}
+		// B. 制表位与缩进治理（在 <w:pPr> 内）
+		indPair, wantIndent := levelIndents[level]
+		leftTwips, leftChars := indPair[0], indPair[1]
+		applyIndAttrs := func(indTag string) string {
+			next := indTag
+			if leftTwips != "" {
+				next = setOrInsertXMLAttr(next, "w:left", leftTwips)
+			}
+			if leftChars != "" {
+				next = setOrInsertXMLAttr(next, "w:leftChars", leftChars)
+			}
+			next = setOrInsertXMLAttr(next, "w:firstLine", "0")
+			next = setOrInsertXMLAttr(next, "w:firstLineChars", "0")
+			return next
+		}
+		pPrLoc := paragraphPropertiesPattern.FindStringIndex(nextBlock)
+		if pPrLoc != nil {
+			pPr := nextBlock[pPrLoc[0]:pPrLoc[1]]
+			nextPPr := pPr
+			if strings.HasSuffix(nextPPr, "/>") {
+				nextPPr = "<w:pPr></w:pPr>"
+			}
+			// B1. 若已有 right dot tab，移除同 <w:tabs> 中无 w:leader 的前置 left tab
+			if physTOCRightTabPattern.FindString(nextPPr) != "" {
+				nextPPr = physTOCTabsBlockPattern.ReplaceAllStringFunc(nextPPr, func(tabs string) string {
+					if physTOCRightTabPattern.FindString(tabs) == "" {
+						return tabs
+					}
+					return physTOCLeftTabNoLeaderPat.ReplaceAllStringFunc(tabs, func(tabTag string) string {
+						if strings.Contains(tabTag, "w:leader=") {
+							return tabTag
+						}
+						return ""
+					})
+				})
+			} else {
+				// B2. 缺失 right dot tab 时补齐
+				tabXML := fmt.Sprintf(`<w:tab w:val="right" w:leader="dot" w:pos="%d"/>`, defaultRightTabPos)
+				if tabsIdx := strings.Index(nextPPr, "</w:tabs>"); tabsIdx >= 0 {
+					nextPPr = nextPPr[:tabsIdx] + tabXML + nextPPr[tabsIdx:]
+				} else {
+					tabsXML := `<w:tabs>` + tabXML + `</w:tabs>`
+					insertPos := -1
+					for _, marker := range []string{"<w:spacing", "<w:ind", "<w:jc", "<w:rPr"} {
+						if idx := strings.Index(nextPPr, marker); idx >= 0 && (insertPos < 0 || idx < insertPos) {
+							insertPos = idx
+						}
+					}
+					if insertPos < 0 {
+						insertPos = strings.LastIndex(nextPPr, "</w:pPr>")
+					}
+					if insertPos >= 0 {
+						nextPPr = nextPPr[:insertPos] + tabsXML + nextPPr[insertPos:]
+					}
+				}
+			}
+			// B3. 若模板提取了层级左缩进，同步写入 <w:ind>
+			if wantIndent {
+				if indLoc := physTOCIndTagPattern.FindStringIndex(nextPPr); indLoc != nil {
+					oldInd := nextPPr[indLoc[0]:indLoc[1]]
+					newInd := applyIndAttrs(oldInd)
+					if newInd != oldInd {
+						nextPPr = nextPPr[:indLoc[0]] + newInd + nextPPr[indLoc[1]:]
+					}
+				} else {
+					newInd := applyIndAttrs(`<w:ind/>`)
+					insertPos := -1
+					for _, marker := range []string{"<w:jc", "<w:rPr", "<w:sectPr", "<w:pPrChange"} {
+						if idx := strings.Index(nextPPr, marker); idx >= 0 && (insertPos < 0 || idx < insertPos) {
+							insertPos = idx
+						}
+					}
+					if insertPos < 0 {
+						insertPos = strings.LastIndex(nextPPr, "</w:pPr>")
+					}
+					if insertPos >= 0 {
+						nextPPr = nextPPr[:insertPos] + newInd + nextPPr[insertPos:]
+					}
+				}
+			}
+			if nextPPr != pPr {
+				nextBlock = nextBlock[:pPrLoc[0]] + nextPPr + nextBlock[pPrLoc[1]:]
+			}
+		} else {
+			tabsXML := fmt.Sprintf(`<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="%d"/></w:tabs>`, defaultRightTabPos)
+			indXML := ""
+			if wantIndent {
+				indXML = applyIndAttrs(`<w:ind/>`)
+			}
+			newPPr := `<w:pPr>` + tabsXML + indXML + `</w:pPr>`
+			insertAt := strings.Index(nextBlock, "<w:rPr")
+			if insertAt < 0 {
+				insertAt = strings.LastIndex(nextBlock, "</w:style>")
+			}
+			if insertAt >= 0 {
+				nextBlock = nextBlock[:insertAt] + newPPr + nextBlock[insertAt:]
+			}
+		}
+		if nextBlock == block {
+			return block
+		}
+		changes++
+		return nextBlock
 	})
 	return updated, changes
 }

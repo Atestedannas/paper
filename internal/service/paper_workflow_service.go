@@ -561,7 +561,7 @@ func (s *paperWorkflowService) CreatePaperJob(ctx context.Context, input CreateP
 		compiledSource = templatePath
 
 		var extractErr error
-		profile, extractErr = templateprofile.Extract(templatePath)
+		profile, extractErr = templateprofile.Build(ctx, templatePath, templateprofile.Options{})
 		if extractErr != nil {
 			return nil, fmt.Errorf("extract selected template DOCX: %w", extractErr)
 		}
@@ -941,7 +941,7 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 	}
 	fileprocessor.FormatLogPrintf(ctx, "输出文件：%s", outputPath)
 	// Always use the selected source DOCX; persisted profiles are diagnostic data.
-	profile, err := templateprofile.Extract(job.CompiledTemplate.SourceFilePath)
+	profile, err := templateprofile.Build(ctx, job.CompiledTemplate.SourceFilePath, templateprofile.Options{})
 	if err != nil {
 		return nil, fmt.Errorf("extract selected template DOCX: %w", err)
 	}
@@ -1238,12 +1238,16 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 	// 若分区无损嫁接改写了前置骨架（封面/校徽/声明/摘要重排/目录），需基于嫁接后的输出刷新 AST、
 	// 结构保全基线与 RoleAssignments，并冻结保护嫁接区不被后续 FormatPlan 用单一样式覆盖。
 	applyInPlacePostStages := !transplantEnabled || usedAutoSlotAssembly
+	mutationLedger := repaircontract.NewMutationLedger()
+	prePhase2AST := ast
+	phase2LayoutPolished := false
 	if applyInPlacePostStages && graftReport != nil && graftReport.Changed {
 		postGraftAST, postASTErr := paperast.Extract(outputPath)
 		if postASTErr != nil {
 			return nil, fmt.Errorf("extract post-graft AST: %w", postASTErr)
 		}
 		ast = postGraftAST
+		prePhase2AST = postGraftAST
 		if postCoverGraftStructure != nil {
 			sourceStructure = *postCoverGraftStructure
 		}
@@ -1253,6 +1257,36 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 		roleFormatPlan = templateapply.BuildRoleFormatPlan(profile, roleAssignments)
 		fileprocessor.FormatLogPrintf(ctx, "前置骨架分区嫁接完成：动作=%v；缺失字段=%v；已同步更新 AST 与保护前置双样式段落。",
 			graftReport.AppliedActions, graftReport.MissingCoverFields)
+	}
+	// Phase 2 拓扑锁定：在 RoleFreeze 与 ApplyRoleFormatPlan 之前执行纯结构手术（合并手工续表 + 清理野生空行），
+	// 并登记到全局 MutationLedger；后续阶段 14/15 与终态门禁统一消费该账本，避免后置删空行破坏角色保护状态。
+	if applyInPlacePostStages && !transplantEnabled {
+		phase2Polish, phase2Err := templateapply.PolishPostValidationLayoutInPlaceWithReport(ctx, outputPath, profile)
+		if phase2Err != nil {
+			return nil, fmt.Errorf("phase2 layout polish before role freeze: %w", phase2Err)
+		}
+		phase2LayoutPolished = true
+		if phase2Polish.RemovedBlanks > 0 || phase2Polish.MergedTables > 0 {
+			if phase2Polish.RemovedBlanks > 0 {
+				mutationLedger.RecordRemovedWildBlanks(phase2Polish.RemovedBlanks)
+			}
+			if phase2Polish.MergedTables > 0 {
+				mutationLedger.RecordMergedContinuationTable(phase2Polish.MergedTables, phase2Polish.RemovedContinuationHeaders)
+			}
+			if postPhase2AST, astErr := paperast.Extract(outputPath); astErr == nil {
+				ast = postPhase2AST
+				contract = repaircontract.Build(rules, ast)
+				if graftReport != nil && graftReport.Changed {
+					ast.Nodes = roleclassify.EnforceDocumentTree(ast.Nodes)
+					roleAssignments = protectGraftedFrontMatterAssignments(ast.Nodes, roleclassify.Freeze(ast.Nodes), outputPath, graftReport)
+				} else {
+					roleAssignments = syncRoleAssignmentsAfterLayoutPolish(postPhase2AST, roleAssignments)
+				}
+				roleFormatPlan = templateapply.BuildRoleFormatPlan(profile, roleAssignments)
+			}
+			fileprocessor.FormatLogPrintf(ctx, "Phase 2 拓扑前置结构净化：清理野生空行=%d；合并手工续表=%d；已登记 MutationLedger 并同步冻结角色。",
+				phase2Polish.RemovedBlanks, phase2Polish.MergedTables)
+		}
 	}
 	contractBackup := outputPath + ".contract-backup"
 	if applyInPlacePostStages && contract.Blocks("visible_content_rewrite") {
@@ -1390,11 +1424,14 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 			}
 		}
 
-		tableChanges, tableErr := templateapply.ApplyTableFormatting(ctx, outputPath, profile)
+		tableReport, tableErr := templateapply.ApplyTableFormattingWithReport(ctx, outputPath, profile)
 		if tableErr != nil {
 			return nil, fmt.Errorf("apply table formatting: %w", tableErr)
 		}
-		fileprocessor.FormatLogPrintf(ctx, "模板表格格式化（三线表/列宽/表头/字号）：实际修改=%d", tableChanges)
+		for _, ws := range tableReport.WideTableShrinks {
+			mutationLedger.RecordWideTableShrink(ws.TableIndex, ws.ApprovedHalfPt, ws.Reason)
+		}
+		fileprocessor.FormatLogPrintf(ctx, "模板表格格式化（三线表/列宽/表头/字号）：实际修改=%d；宽表降档授权=%d", tableReport.Changed, len(tableReport.WideTableShrinks))
 
 		figChanges, figErr := templateapply.NormalizeStandaloneFigureParagraphs(ctx, outputPath, roleAssignments, profile)
 		if figErr != nil {
@@ -1454,8 +1491,12 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 		return nil, fmt.Errorf("normalize final OOXML: %w", err)
 	}
 	if applyInPlacePostStages {
-		if _, tableErr := templateapply.ApplyTableFormatting(ctx, outputPath, profile); tableErr != nil {
+		if tableReport, tableErr := templateapply.ApplyTableFormattingWithReport(ctx, outputPath, profile); tableErr != nil {
 			return nil, fmt.Errorf("re-apply table formatting after normalize: %w", tableErr)
+		} else {
+			for _, ws := range tableReport.WideTableShrinks {
+				mutationLedger.RecordWideTableShrink(ws.TableIndex, ws.ApprovedHalfPt, ws.Reason)
+			}
 		}
 	}
 	// 属性顺序修复：确保 OOXML 元素属性按规范顺序排列（兼容不同解析器的序列化差异）
@@ -1478,8 +1519,8 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 	if err := fileprocessor.RepairRunningHeaders(outputPath); err != nil {
 		return nil, fmt.Errorf("resolve running-header styles: %w", err)
 	}
-	// 构建验证器：基于模板 Profile、规则集、AST、修复合同
-	verifier := verify.NewVerifierWithTemplateProfileAndClosure(profile, rules, ast, contract)
+	// 构建验证器：基于模板 Profile、规则集、AST、修复合同与统一变更账本
+	verifier := verify.NewVerifierWithTemplateProfileAndClosure(profile, rules, ast, contract).WithMutationLedger(mutationLedger)
 	// The role plan is applied and re-read by stable NodeID below.  Its exact
 	// per-node validation is authoritative; the legacy whole-document profile
 	// heuristic otherwise reclassifies untouched cover fields and creates a
@@ -1564,8 +1605,18 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 			}
 			return nil, extractErr
 		}
-		// 对比原始 AST 与最终 AST，检查可见内容是否被删除或改写（仅放行经模板规则授权且学术核心词守恒的编号/引用重写）
-		contentIssues := repaircontract.ValidateVisibleContentPreservedWithAuthorizedRewrites(ast, finalAST, authorizedTextRewrites)
+		// 对比原始 AST 与最终 AST，检查可见内容是否被删除或改写（仅放行经 MutationLedger 授权的续表标题与编号/引用重写）
+		beforeGateAST := filterSnapshotNodes(prePhase2AST, false, mutationLedger.MergedTables, mutationLedger.RemovedContinuationHeaders)
+		afterGateAST := filterSnapshotNodes(finalAST, false, mutationLedger.MergedTables, nil)
+		contentIssues := repaircontract.ValidateVisibleContentPreservedWithAuthorizedRewrites(beforeGateAST, afterGateAST, authorizedTextRewrites)
+		if mutationLedger.MergedTables {
+			if missingTokens := validateMergedTableTokensPreserved(prePhase2AST.Nodes, finalAST.Nodes); len(missingTokens) > 0 {
+				contentIssues = append(contentIssues, repaircontract.ValidationIssue{
+					Kind:    "merged_table_content_loss",
+					Message: fmt.Sprintf("merged table lost cell content token(s): %s", strings.Join(missingTokens, ", ")),
+				})
+			}
+		}
 		if transplantEnabled {
 			// 分支 A 额外检查：确保模板自身内容也未丢失
 			templateAST, templateErr := paperast.Extract(job.CompiledTemplate.SourceFilePath)
@@ -1582,7 +1633,15 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 			return nil, fmt.Errorf("repair contract violation: %s", contentIssues[0].Message)
 		}
 		if graftReport != nil && graftReport.Changed && sourceParsedForGate != nil {
-			if missing := missingSourceContentAfterFrontMatterGraft(ctx, sourceParsedForGate, outputPath, authorizedTextRewrites); len(missing) > 0 {
+			graftAuthorized := append([]repaircontract.AuthorizedTextRewrite(nil), authorizedTextRewrites...)
+			for _, hdr := range mutationLedger.RemovedContinuationHeaders {
+				graftAuthorized = append(graftAuthorized, repaircontract.AuthorizedTextRewrite{
+					Before: hdr,
+					After:  "",
+					Reason: "merge_continued_table",
+				})
+			}
+			if missing := missingSourceContentAfterFrontMatterGraft(ctx, sourceParsedForGate, outputPath, graftAuthorized); len(missing) > 0 {
 				return nil, fmt.Errorf("front-matter skeleton graft lost source content: %s", missing[0])
 			}
 		}
@@ -1597,7 +1656,13 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 		structureErr = captureErr
 		if structureErr == nil {
 			if issues := repaircontract.ValidateStructurePreserved(sourceStructure, finalStructure); len(issues) > 0 {
-				structureErr = fmt.Errorf("repair contract violation: %s", issues[0].Message)
+				for _, iss := range issues {
+					if mutationLedger.MergedTables && (iss.Kind == "structure_table_topology" || iss.Kind == "structure_table_content") {
+						continue
+					}
+					structureErr = fmt.Errorf("repair contract violation: %s", iss.Message)
+					break
+				}
 			}
 		}
 	}
@@ -1833,11 +1898,12 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 	prePostMutationStructure, prePostStructErr := repaircontract.CaptureStructure(outputPath)
 	prePostMutationAST, prePostASTErr := paperast.Extract(outputPath)
 	postDocMutated := false
-	postMergedTables := false
-	postRebuiltNativeTOC := false
-	postRefreshedTOCPageCache := false
+	postRolesUpdated := false
 	tocRewrittenNodeIDs := map[string]bool{}
-	postAuthorizedRewrites := make([]repaircontract.AuthorizedTextRewrite, 0)
+	postLedger := repaircontract.NewMutationLedger()
+	for _, rw := range authorizedTextRewrites {
+		mutationLedger.RecordTextRewrite(rw)
+	}
 
 	var tocNumberRepairs []paperast.TOCNumberRepair
 	if !transplantEnabled && len(paperast.PlanTOCNumberRepairs(ast.Nodes)) > 0 {
@@ -1849,6 +1915,8 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 		tocNumberRepairs = numericRepairs
 		if len(numericRepairs) > 0 {
 			postDocMutated = true
+			postLedger.RecordTOCNumberRepairs(numericRepairs)
+			mutationLedger.RecordTOCNumberRepairs(numericRepairs)
 			for _, nr := range numericRepairs {
 				tocRewrittenNodeIDs[nr.NodeID] = true
 			}
@@ -1863,6 +1931,8 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 		}
 		if len(tcSourceRepairs) > 0 {
 			postDocMutated = true
+			postLedger.RecordTCNumberRepairs(tcSourceRepairs)
+			mutationLedger.RecordTCNumberRepairs(tcSourceRepairs)
 		}
 		fileprocessor.FormatLogPrintf(ctx, "目录TC源域数字修复：依据原稿正文编号修复 %d 项，避免目录重建恢复旧数字", len(tcSourceRepairs))
 	}
@@ -1876,6 +1946,8 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 			tocTitleRepairs = titleRepairs
 			if len(titleRepairs) > 0 {
 				postDocMutated = true
+				postLedger.RecordTOCTitleRepairs(titleRepairs)
+				mutationLedger.RecordTOCTitleRepairs(titleRepairs)
 				for _, tr := range titleRepairs {
 					tocRewrittenNodeIDs[tr.NodeID] = true
 				}
@@ -1897,11 +1969,13 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 				}
 				preText := preTextByID[n.NodeID]
 				if preText != "" && n.Text != "" && preText != n.Text {
-					postAuthorizedRewrites = append(postAuthorizedRewrites, repaircontract.AuthorizedTextRewrite{
+					rw := repaircontract.AuthorizedTextRewrite{
 						Before: preText,
 						After:  n.Text,
 						Reason: "toc_text_sync",
-					})
+					}
+					postLedger.RecordTextRewrite(rw)
+					mutationLedger.RecordTextRewrite(rw)
 				}
 			}
 		}
@@ -1917,19 +1991,25 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 		}
 		fileprocessor.FormatLogPrintf(ctx, "封面真实题名独立计划：%d 项；横幅、表单题名与段落布局保留独立复核", len(coverTitlePlan))
 	}
-	postRolesUpdated := false
 	if !transplantEnabled {
-		if removedBlanks, mergedTables, polishErr := templateapply.PolishPostValidationLayoutInPlace(ctx, outputPath, profile); polishErr != nil {
-			return nil, fmt.Errorf("polish post-validation layout: %w", polishErr)
-		} else if removedBlanks > 0 || mergedTables > 0 {
-			postDocMutated = true
-			if mergedTables > 0 {
-				postMergedTables = true
-			}
-			fileprocessor.FormatLogPrintf(ctx, "后置布局净化：清理野生空行=%d；合并手工续表=%d", removedBlanks, mergedTables)
-			if postAST, astErr := paperast.Extract(outputPath); astErr == nil {
-				roleAssignments = roleclassify.Freeze(roleclassify.EnforceDocumentTree(postAST.Nodes))
-				postRolesUpdated = true
+		if !phase2LayoutPolished {
+			if polishReport, polishErr := templateapply.PolishPostValidationLayoutInPlaceWithReport(ctx, outputPath, profile); polishErr != nil {
+				return nil, fmt.Errorf("polish post-validation layout: %w", polishErr)
+			} else if polishReport.RemovedBlanks > 0 || polishReport.MergedTables > 0 {
+				postDocMutated = true
+				if polishReport.RemovedBlanks > 0 {
+					postLedger.RecordRemovedWildBlanks(polishReport.RemovedBlanks)
+					mutationLedger.RecordRemovedWildBlanks(polishReport.RemovedBlanks)
+				}
+				if polishReport.MergedTables > 0 {
+					postLedger.RecordMergedContinuationTable(polishReport.MergedTables, polishReport.RemovedContinuationHeaders)
+					mutationLedger.RecordMergedContinuationTable(polishReport.MergedTables, polishReport.RemovedContinuationHeaders)
+				}
+				fileprocessor.FormatLogPrintf(ctx, "后置布局净化：清理野生空行=%d；合并手工续表=%d", polishReport.RemovedBlanks, polishReport.MergedTables)
+				if postAST, astErr := paperast.Extract(outputPath); astErr == nil {
+					roleAssignments = syncRoleAssignmentsAfterLayoutPolish(postAST, roleAssignments)
+					postRolesUpdated = true
+				}
 			}
 		}
 		builtTOCEntries, updatedAssigns, rebuildTOCErr := templateapply.RebuildManualTOCToNativeField(ctx, outputPath, profile, roleAssignments)
@@ -1939,8 +2019,12 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 		roleAssignments = updatedAssigns
 		if builtTOCEntries > 0 {
 			postDocMutated = true
-			postRebuiltNativeTOC = true
+			postLedger.RecordTOCRebuild(builtTOCEntries)
+			mutationLedger.RecordTOCRebuild(builtTOCEntries)
 			postRolesUpdated = true
+			if postTOCAST, astErr := paperast.Extract(outputPath); astErr == nil {
+				roleAssignments = syncRoleAssignmentsAfterLayoutPolish(postTOCAST, roleAssignments)
+			}
 			fileprocessor.FormatLogPrintf(ctx, "手敲目录已转换为标准原生 Word TOC 域：生成条目=%d；已启用 updateFields 双重兜底", builtTOCEntries)
 		}
 		if profile != nil && profile.RulePack.DynamicChapterHeader {
@@ -1985,7 +2069,8 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 	}
 	if tocReport.Changed {
 		postDocMutated = true
-		postRefreshedTOCPageCache = true
+		postLedger.RecordTOCPageCacheRefresh()
+		mutationLedger.RecordTOCPageCacheRefresh()
 	}
 	logReason := tocReport.Reason
 	if logReason == "" && tocErr != nil {
@@ -2009,20 +2094,18 @@ func (s *paperWorkflowService) runJobInternal(ctx context.Context, id string, us
 	}
 	if !transplantEnabled && postDocMutated {
 		verifyFinalPostMutationDeliverable(ctx, postMutationGuardInput{
-			OutputPath:             outputPath,
-			Profile:                profile,
-			Contract:               contract,
-			RoleAssignments:        roleAssignments,
-			PreStruct:              prePostMutationStructure,
-			PreStructErr:           prePostStructErr,
-			PreAST:                 prePostMutationAST,
-			PreASTErr:              prePostASTErr,
-			MergedTables:           postMergedTables,
-			RebuiltNativeTOC:       postRebuiltNativeTOC,
-			RefreshedTOCPageCache:  postRefreshedTOCPageCache,
-			AuthorizedTextRewrites: postAuthorizedRewrites,
+			OutputPath:      outputPath,
+			Profile:         profile,
+			Contract:        contract,
+			Ledger:          postLedger,
+			RoleAssignments: roleAssignments,
+			PreStruct:       prePostMutationStructure,
+			PreStructErr:    prePostStructErr,
+			PreAST:          prePostMutationAST,
+			PreASTErr:       prePostASTErr,
 		}, &result)
 	}
+	fileprocessor.FormatLogPrintf(ctx, "授权变更账本（MutationLedger SSOT）：%s", mutationLedger.SummaryJSON())
 	// No document mutations are allowed beyond this point. Bind all final
 	// evidence to the exact bytes offered for download.
 	if err := collectWorkflowFinalPDF(ctx, outputPath, &result); err != nil {
@@ -3961,6 +4044,64 @@ func syncRoleAssignmentsAcrossInPlaceTextRewrite(beforeAST, afterAST paperast.Sn
 		if ck, hasCK := afterCtxKeys[nextNode.Index]; hasCK {
 			updated[i].ContextKey = ck
 		}
+	}
+	return updated
+}
+
+// syncRoleAssignmentsAfterLayoutPolish 在后置布局净化（删空行/合并续表）或原生 TOC 重建后，
+// 按稳定 NodeID（非 P: 前缀兜底 ID 时按顺序匹配同文本）保留原有 roleAssignments 的语义角色与保护决策，
+// 仅更新 Index、Text 与 ContextKey，并丢弃已被合法删除的段落。
+func syncRoleAssignmentsAfterLayoutPolish(postAST paperast.Snapshot, prev []roleclassify.Assignment) []roleclassify.Assignment {
+	if len(prev) == 0 {
+		return prev
+	}
+	afterCtxKeys := paperast.ParagraphContextKeys(postAST.Nodes)
+	byNodeID := make(map[string]paperast.Node, len(postAST.Nodes))
+	byText := make(map[string][]paperast.Node)
+	for _, n := range postAST.Nodes {
+		if n.NodeType != "paragraph" || (n.SourcePart != "" && n.SourcePart != "word/document.xml") {
+			continue
+		}
+		upperID := strings.ToUpper(strings.TrimSpace(n.NodeID))
+		if upperID != "" {
+			byNodeID[upperID] = n
+		}
+		if !strings.HasPrefix(upperID, "P:") {
+			byText[n.Text] = append(byText[n.Text], n)
+		}
+	}
+	usedIDs := make(map[string]bool, len(prev))
+	updated := make([]roleclassify.Assignment, 0, len(prev))
+	for _, a := range prev {
+		upperID := strings.ToUpper(strings.TrimSpace(a.NodeID))
+		var nextNode paperast.Node
+		ok := false
+		if upperID != "" {
+			if candidate, found := byNodeID[upperID]; found && !usedIDs[upperID] {
+				nextNode = candidate
+				ok = true
+			}
+		}
+		if !ok && !strings.HasPrefix(upperID, "P:") {
+			if queue := byText[a.Text]; len(queue) > 0 {
+				nextNode = queue[0]
+				byText[a.Text] = queue[1:]
+				ok = true
+			}
+		}
+		if !ok {
+			continue
+		}
+		if idKey := strings.ToUpper(strings.TrimSpace(nextNode.NodeID)); idKey != "" {
+			usedIDs[idKey] = true
+		}
+		a.NodeID = nextNode.NodeID
+		a.Index = nextNode.Index
+		a.Text = nextNode.Text
+		if ck, hasCK := afterCtxKeys[nextNode.Index]; hasCK {
+			a.ContextKey = ck
+		}
+		updated = append(updated, a)
 	}
 	return updated
 }

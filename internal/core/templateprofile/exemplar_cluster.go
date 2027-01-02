@@ -699,6 +699,8 @@ func extractExemplarTableAndNumberingRules(
 			if strings.Contains(txt, "指导教师") || strings.Contains(txt, "导师") || (strings.Contains(txt, "学号") && strings.Contains(txt, "姓名")) || (strings.Contains(txt, "学院") && strings.Contains(txt, "专业")) {
 				rows := clusterRowPattern.FindAllString(tbl, -1)
 				if len(rows) >= 2 {
+					var emptyValueParas []string
+					tableValSamplesBefore := len(coverFieldValueSamples)
 					for _, rowXML := range rows {
 						cells := cellPat.FindAllString(rowXML, -1)
 						if len(cells) != 2 {
@@ -710,15 +712,37 @@ func extractExemplarTableAndNumberingRules(
 								continue
 							}
 							eff := extractEffectiveParagraphStyle("cover_field_label", pXML, styleSet, numbering)
+							eff.Bold, eff.BoldSet, eff.BoldEvidence = resolveParagraphBold(pXML, styleSet)
 							recoverDominantRunProperties(&eff)
 							coverFieldLabelSamples = append(coverFieldLabelSamples, eff)
 						}
 						for _, pXML := range paraPat.FindAllString(cells[1], -1) {
 							cellTxt := strings.TrimSpace(extractText(pXML))
-							if cellTxt == "" || IsInstructionCalloutText(cellTxt) {
+							if cellTxt == "" {
+								if strings.Contains(pXML, "<w:pPr") && (strings.Contains(pXML, "<w:rFonts") || strings.Contains(pXML, "<w:sz")) {
+									emptyValueParas = append(emptyValueParas, pXML)
+								}
+								continue
+							}
+							if IsInstructionCalloutText(cellTxt) {
 								continue
 							}
 							eff := extractEffectiveParagraphStyle("cover_field", pXML, styleSet, numbering)
+							eff.Bold, eff.BoldSet, eff.BoldEvidence = resolveParagraphBold(pXML, styleSet)
+							recoverDominantRunProperties(&eff)
+							coverFieldValueSamples = append(coverFieldValueSamples, eff)
+						}
+					}
+					// 若该封面信息表右列全为留白填值格（如 CQIE 模板），仅在内存中用占位 run 测量其 pPr/rPr 默认字号、字体与字重
+					if len(coverFieldValueSamples) == tableValSamplesBefore && len(emptyValueParas) > 0 {
+						for _, pXML := range emptyValueParas {
+							closeIdx := strings.LastIndex(pXML, "</w:p>")
+							if closeIdx < 0 {
+								continue
+							}
+							syntheticValP := pXML[:closeIdx] + `<w:r><w:t>示例</w:t></w:r>` + pXML[closeIdx:]
+							eff := extractEffectiveParagraphStyle("cover_field", syntheticValP, styleSet, numbering)
+							eff.Bold, eff.BoldSet, eff.BoldEvidence = resolveParagraphBold(syntheticValP, styleSet)
 							recoverDominantRunProperties(&eff)
 							coverFieldValueSamples = append(coverFieldValueSamples, eff)
 						}
@@ -2629,22 +2653,34 @@ func syncHeading1AndBodyStart(styles map[string]StyleRule) {
 func buildExemplarStyleRoleMap(styleSet styleDefinitionSet) map[string]string {
 	out := map[string]string{}
 	for name, id := range styleSet.NameToID {
-		lower := strings.ToLower(strings.TrimSpace(name))
+		lower := strings.ToLower(normalizeLabel(name))
 		switch lower {
-		case "heading1", "heading 1", "标题1", "标题 1":
+		case "heading1", "标题1":
 			out[id] = "heading_1"
-		case "heading2", "heading 2", "标题2", "标题 2":
+		case "heading2", "标题2":
 			out[id] = "heading_2"
-		case "heading3", "heading 3", "标题3", "标题 3":
+		case "heading3", "标题3":
 			out[id] = "heading_3"
-		case "heading4", "heading 4", "标题4", "标题 4":
+		case "heading4", "标题4":
 			out[id] = "heading_4"
-		case "toc1", "toc 1", "目录1", "目录 1":
+		case "toc1", "目录1":
 			out[id] = "toc_1"
-		case "toc2", "toc 2", "目录2", "目录 2":
+		case "toc2", "目录2":
 			out[id] = "toc_2"
-		case "toc3", "toc 3", "目录3", "目录 3":
+		case "toc3", "目录3":
 			out[id] = "toc_3"
+		case "textofreference", "references", "reference", "bibliography", "参考文献内容", "参考文献正文", "参考文献条目":
+			out[id] = "references"
+		case "中文摘要正文", "中文摘要内容", "摘要正文", "摘要内容", "abstracttext", "abstractbody":
+			out[id] = "abstract_body"
+		case "英文摘要正文", "英文摘要内容", "englishabstracttext", "abstractenbody":
+			out[id] = "abstract_en_body"
+		case "表格标题", "表标题", "表题", "表题样式", "tablecaption":
+			out[id] = "table_caption"
+		case "图片标题", "图标题", "图题", "图题样式", "figurecaption":
+			out[id] = "figure_caption"
+		case "表格内容", "表体", "tablebody", "tablecontent":
+			out[id] = "table_body"
 		}
 	}
 	return out
@@ -2931,7 +2967,7 @@ func supplementMissingRolesFromGuideAndStyleDefs(
 		profile.Styles = map[string]StyleRule{}
 	}
 
-	coreTargets := []string{"abstract_body", "heading_1", "heading_2", "heading_3", "body", "table_caption", "figure_caption", "references"}
+	coreTargets := []string{"abstract_body", "abstract_en_body", "heading_1", "heading_2", "heading_3", "body", "table_caption", "figure_caption", "table_body", "references"}
 	needGuide := map[string]bool{}
 	need := map[string]bool{}
 	for _, r := range coreTargets {

@@ -274,3 +274,35 @@ func TestApplyInlineBracketCitationSuperscriptsInsideInternalHyperlinkAndNestedF
 		t.Fatalf("unclosed field in H0 must not block H5 citation [9]:\n%s", got)
 	}
 }
+
+func TestInlineSuperscriptsSkipRunsWithControlChildren(t *testing.T) {
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    <w:p w14:paraId="C1"><w:r><w:br/><w:t>正文①[1]含软换行</w:t></w:r></w:p>
+    <w:p w14:paraId="C2"><w:r><w:tab/><w:t>正文②[2]含制表符</w:t></w:r></w:p>
+    <w:p w14:paraId="C3"><w:r><w:sym w:font="Symbol" w:char="F0B7"/><w:t>正文③[3]含符号</w:t></w:r></w:p>
+    <w:p w14:paraId="C4"><w:r><w:cr/><w:t>正文④[4]含回车</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+	assigns := []roleclassify.Assignment{
+		{NodeID: "p:C1", Role: "body", Trusted: true, Index: 0},
+		{NodeID: "p:C2", Role: "body", Trusted: true, Index: 1},
+		{NodeID: "p:C3", Role: "body", Trusted: true, Index: 2},
+		{NodeID: "p:C4", Role: "body", Trusted: true, Index: 3},
+	}
+	prof := &templateprofile.Profile{RulePack: templateprofile.RulePack{CitationStyle: "superscript_bracket"}}
+
+	gotCircled, ch1 := ApplyInlineCircledNoteSuperscriptsInDocumentXML(doc, assigns)
+	if ch1 != 0 || gotCircled != doc {
+		t.Fatalf("circled superscript must skip runs with br/tab/sym/cr, changed=%d:\n%s", ch1, gotCircled)
+	}
+	gotBracket, ch2 := ApplyInlineBracketCitationSuperscriptsInDocumentXML(doc, prof, assigns)
+	if ch2 != 0 || gotBracket != doc {
+		t.Fatalf("bracket citation superscript must skip runs with br/tab/sym/cr, changed=%d:\n%s", ch2, gotBracket)
+	}
+	for _, marker := range []string{`<w:br/>`, `<w:tab/>`, `<w:sym `, `<w:cr/>`} {
+		if !strings.Contains(gotBracket, marker) {
+			t.Fatalf("expected control child %s preserved", marker)
+		}
+	}
+}

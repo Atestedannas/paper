@@ -61,6 +61,7 @@ type LayoutAuditOptions struct {
 	CheckBottomOrphanHeading  bool                 `json:"check_bottom_orphan_heading,omitempty"`
 	CheckHeaderFooterVisual   bool                 `json:"check_header_footer_visual,omitempty"`
 	CheckCoverOverflow        bool                 `json:"check_cover_overflow,omitempty"`
+	CheckDrawingTextOverflow  bool                 `json:"check_drawing_text_overflow,omitempty"`
 	ExpectBodyPageStart       int                  `json:"expect_body_page_start,omitempty"`
 	MarginMinPt               float64              `json:"margin_min_pt,omitempty"`
 	FigureLandmarks           []FigureLandmarkRule `json:"figure_landmarks,omitempty"`
@@ -770,6 +771,9 @@ func AuditPDFPages(pages []PageLayout, opts LayoutAuditOptions) LayoutAuditRepor
 
 	// 7~9. 人工级增强视觉检查（均按开关启用，且仅在具备结构化坐标提取时执行以防 rsc 误报）
 	auditEnhancedLayoutRules(pages, opts, &report)
+	if opts.CheckDrawingTextOverflow {
+		auditDrawingTextOverflow(pages, &report)
+	}
 
 	report.Passed = len(report.Defects) == 0
 	return report
@@ -1101,22 +1105,46 @@ func auditEnhancedLayoutRules(pages []PageLayout, opts LayoutAuditOptions, repor
 			if !info.structured || !info.isTOCPage {
 				continue
 			}
-			for _, b := range info.bodyBlocks {
+			for bi, b := range info.bodyBlocks {
 				foundOrphan := false
-				for _, line := range strings.Split(b.Text, "\n") {
+				lines := strings.Split(b.Text, "\n")
+				prevNonEmpty := ""
+				for _, line := range lines {
 					trimmedLine := strings.TrimSpace(line)
-					if layoutTOCOrphanLeaderLinePat.MatchString(trimmedLine) {
-						report.Defects = append(report.Defects, LayoutDefect{
-							Kind:        "rendered_toc_orphan_leader_line",
-							Severity:    SeverityWarning,
-							Page:        info.page.Page,
-							Message:     fmt.Sprintf("第 %d 页目录存在孤立引导点行（仅剩点线与页码 %q）", info.page.Page, trimmedLine),
-							AutoFixable: true,
-							Target:      fmt.Sprintf("page:%d", info.page.Page),
-						})
-						foundOrphan = true
-						break
+					if trimmedLine == "" {
+						continue
 					}
+					if layoutTOCOrphanLeaderLinePat.MatchString(trimmedLine) {
+						isFalseSplit := false
+						if prevNonEmpty == "" {
+							// 情形 A：独立块/块首行，检查同页是否存在同一视觉行左侧的标题块（PyMuPDF 横向拆块）
+							for oj, other := range info.bodyBlocks {
+								if oj == bi || strings.TrimSpace(other.Text) == "" {
+									continue
+								}
+								if abs(other.Y0-b.Y0) <= 8.0 && other.X1 <= b.X0+8.0 {
+									isFalseSplit = true
+									break
+								}
+							}
+						} else if len([]rune(prevNonEmpty)) < 14 {
+							// 情形 B：块内非首行且前驱行极短（如 Abstract/Contents 因大字号基线差被拆行）
+							isFalseSplit = true
+						}
+						if !isFalseSplit {
+							report.Defects = append(report.Defects, LayoutDefect{
+								Kind:        "rendered_toc_orphan_leader_line",
+								Severity:    SeverityWarning,
+								Page:        info.page.Page,
+								Message:     fmt.Sprintf("第 %d 页目录存在孤立引导点行（仅剩点线与页码 %q）", info.page.Page, trimmedLine),
+								AutoFixable: true,
+								Target:      fmt.Sprintf("page:%d", info.page.Page),
+							})
+							foundOrphan = true
+							break
+						}
+					}
+					prevNonEmpty = trimmedLine
 				}
 				if foundOrphan {
 					break
@@ -1161,6 +1189,21 @@ func auditEnhancedLayoutRules(pages []PageLayout, opts LayoutAuditOptions, repor
 					break
 				}
 			}
+			if !looksLikeTableBottomRow {
+				// 若末块同一水平行还存在 >= 1 个横向分离的非空块（共 >= 2 块，多列表格典型特征），判定为表格数据行
+				sameRowPeers := 0
+				for oj, other := range info.bodyBlocks {
+					if oj == len(info.bodyBlocks)-1 || strings.TrimSpace(other.Text) == "" {
+						continue
+					}
+					if abs(other.Y0-last.Y0) <= 10.0 && (other.X0 >= last.X1-2.0 || last.X0 >= other.X1-2.0) {
+						sameRowPeers++
+					}
+				}
+				if sameRowPeers >= 1 {
+					looksLikeTableBottomRow = true
+				}
+			}
 			if !looksLikeTableBottomRow && last.X0 > info.width*0.28 {
 				blockCenter := (last.X0 + last.X1) / 2.0
 				if abs(blockCenter-info.width/2.0) > 20.0 {
@@ -1190,6 +1233,34 @@ func auditEnhancedLayoutRules(pages []PageLayout, opts LayoutAuditOptions, repor
 
 	// 规则 11：页眉/页脚视觉体检（占位符、折行压正文、水平居中偏移、页脚贴底裁切）
 	if opts.CheckHeaderFooterVisual {
+		// 预先计算整篇文档宽正文页的版心中点中位数，避免非对称装订线的少字残尾页（如摘要尾页仅剩 2 行）误报页脚偏心
+		var bodyCenters []float64
+		for _, inf := range infos {
+			if !inf.structured || inf.isTOCPage || len(inf.bodyBlocks) == 0 {
+				continue
+			}
+			minX0, maxX1 := inf.width, 0.0
+			for _, bb := range inf.bodyBlocks {
+				if bb.X1-bb.X0 < 20 {
+					continue
+				}
+				if bb.X0 < minX0 {
+					minX0 = bb.X0
+				}
+				if bb.X1 > maxX1 {
+					maxX1 = bb.X1
+				}
+			}
+			if maxX1-minX0 >= inf.width*0.45 && minX0 >= 18.0 && maxX1 <= inf.width-18.0 {
+				bodyCenters = append(bodyCenters, (minX0+maxX1)/2.0)
+			}
+		}
+		hasDocBodyCenter := len(bodyCenters) >= 2
+		docBodyCenter := 0.0
+		if hasDocBodyCenter {
+			sort.Float64s(bodyCenters)
+			docBodyCenter = bodyCenters[len(bodyCenters)/2]
+		}
 		for _, info := range infos {
 			if !info.structured {
 				continue
@@ -1266,6 +1337,14 @@ func auditEnhancedLayoutRules(pages []PageLayout, opts LayoutAuditOptions, repor
 					} else {
 						paperCenter := info.width / 2.0
 						minOffset := minCenterOffsetFromPaperOrBody(center, info.width, info.bodyBlocks)
+						if hasDocBodyCenter {
+							if off := abs(center - docBodyCenter); off < minOffset {
+								minOffset = off
+							}
+							if mirrorOff := abs(center - (info.width - docBodyCenter)); mirrorOff < minOffset {
+								minOffset = mirrorOff
+							}
+						}
 						if minOffset > 18.0 {
 							report.Defects = append(report.Defects, LayoutDefect{
 								Kind:        "rendered_footer_off_center",
@@ -1490,4 +1569,110 @@ func looksLikeProseNotHeading(text string) bool {
 		}
 	}
 	return false
+}
+
+// auditDrawingTextOverflow 基于 PyMuPDF 几何坐标检测流程图/文本框等中等尺寸封闭绘图框内的短文本是否越界裁切。
+// 仅在不存在更大外框完整包裹该文本块时上报 warning，防止误报外层分组大框内的子标签。
+func auditDrawingTextOverflow(pages []PageLayout, report *LayoutAuditReport) {
+	if report == nil {
+		return
+	}
+	const tol = 4.0
+	for _, p := range pages {
+		if !strings.EqualFold(strings.TrimSpace(p.Extractor), "pymupdf") || len(p.Drawings) == 0 || len(p.Blocks) == 0 {
+			continue
+		}
+		w := p.Width
+		if w <= 0 {
+			w = 595.28
+		}
+		h := p.Height
+		if h <= 0 {
+			h = 841.89
+		}
+		hCut := h * 0.085
+		fCut := h * 0.905
+
+		var boxes []PageRect
+		for _, d := range p.Drawings {
+			dw := d.X1 - d.X0
+			dh := d.Y1 - d.Y0
+			if dw < 40 || dw > w*0.85 || dh < 14 || dh > 140 {
+				continue
+			}
+			if d.Y1 <= hCut || d.Y0 >= fCut {
+				continue
+			}
+			boxes = append(boxes, d)
+		}
+		if len(boxes) == 0 {
+			continue
+		}
+
+		for _, b := range p.Blocks {
+			txt := compactAuditText(b.Text)
+			runes := []rune(txt)
+			if len(runes) == 0 || len(runes) > 40 || strings.Contains(txt, "。") {
+				continue
+			}
+			if b.Y1 <= hCut || b.Y0 >= fCut {
+				continue
+			}
+			bw := b.X1 - b.X0
+			bh := b.Y1 - b.Y0
+			if bw <= 0 || bh <= 0 {
+				continue
+			}
+			bcx := (b.X0 + b.X1) / 2.0
+			bcy := (b.Y0 + b.Y1) / 2.0
+
+			// 若存在任意中等或大绘图框完整包裹该文本块，则不视为裁切越界
+			containedByAny := false
+			for _, d := range p.Drawings {
+				dw := d.X1 - d.X0
+				dh := d.Y1 - d.Y0
+				if dw < 40 || dh < 14 || dw > w*0.92 || dh > h*0.85 {
+					continue
+				}
+				if b.X0 >= d.X0-tol && b.X1 <= d.X1+tol && b.Y0 >= d.Y0-tol && b.Y1 <= d.Y1+tol {
+					containedByAny = true
+					break
+				}
+			}
+			if containedByAny {
+				continue
+			}
+
+			for _, d := range boxes {
+				// 文本中心落在框内，或双向重叠比例 >= 60%
+				centerInside := bcx >= d.X0 && bcx <= d.X1 && bcy >= d.Y0 && bcy <= d.Y1
+				ovX := min(b.X1, d.X1) - max(b.X0, d.X0)
+				ovY := min(b.Y1, d.Y1) - max(b.Y0, d.Y0)
+				if !centerInside && (ovX <= 0 || ovY <= 0) {
+					continue
+				}
+				if !centerInside {
+					textArea := bw * bh
+					boxArea := (d.X1 - d.X0) * (d.Y1 - d.Y0)
+					if (ovX*ovY)/textArea < 0.60 && (ovX*ovY)/boxArea < 0.60 {
+						continue
+					}
+				}
+				if b.X0 < d.X0-tol || b.X1 > d.X1+tol || b.Y0 < d.Y0-tol || b.Y1 > d.Y1+tol {
+					excerpt := txt
+					if len(runes) > 24 {
+						excerpt = string(runes[:24]) + "…"
+					}
+					report.Defects = append(report.Defects, LayoutDefect{
+						Kind:       "rendered_drawing_text_overflow",
+						Severity:   SeverityWarning,
+						Page:       p.Page,
+						Message:    fmt.Sprintf("第 %d 页绘图框内短文本 %q 疑似越界裁切", p.Page, excerpt),
+						AnchorText: excerpt,
+					})
+					break
+				}
+			}
+		}
+	}
 }
